@@ -81,7 +81,7 @@ export FIRECRAWL_CLOUD=off
 
 You should see `fcb 0.3.0` followed by the Blood homepage as Markdown. The executable stays in this directory and does not replace `firecrawl-local`.
 
-No Windows or Intel Mac binary is available.
+There is no Windows or Intel Mac download. fcb does [build and run on Windows](GUIDE.md#windows), on x64 and ARM64.
 
 ## Try it
 

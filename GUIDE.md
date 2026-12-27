@@ -80,6 +80,19 @@ blood build         # writes ./fcb (optimized; about 4 s on an M5 Max, 36 s on a
 
 On a pre-Haswell x86-64 CPU, build with `BLOOD_CPU=generic blood build`.
 
+### Windows
+
+Blood calls its own Windows support experimental. Install it with [its Windows notes](https://github.com/anomalyco/blood/blob/41b020de0f8213cccfbd1d538d937ca0eb4b9c1a/docs/windows-bootstrap.md#install-it), which also list the LLVM and Visual Studio parts it needs. Then, from the repository root:
+
+```powershell
+blood pkg fetch
+blood test
+blood build -o fcb.exe
+blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, from the x64 compiler
+```
+
+[CI](.github/workflows/test.yml) builds fcb on Windows x64 and ARM64, then scrapes a page over HTTPS and runs the crawl and serve tests with the result. [@WissiW](https://github.com/WissiW) and [@arditiyanto-rgb](https://github.com/arditiyanto-rgb) got it working on their own machines first ([#4](https://github.com/kllymx/firecrawl-blood/issues/4)).
+
 ## Layout
 
 | File | What it does |
