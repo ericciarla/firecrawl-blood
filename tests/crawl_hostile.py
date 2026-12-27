@@ -32,7 +32,7 @@ class Site:
         threading.Thread(target=self.s.serve_forever, daemon=True).start()
 def links(*to): return "<main><p>page</p>" + "".join(f'<a href="{x}">{i}</a>' for i, x in enumerate(to)) + "</main>"
 def run(*a, timeout=25):
-    try: return subprocess.run([FCB, *a], capture_output=True, text=True, errors="replace", env=ENV, timeout=timeout)
+    try: return subprocess.run([FCB, *a], capture_output=True, encoding="utf-8", errors="replace", env=ENV, timeout=timeout)
     except subprocess.TimeoutExpired as e: return subprocess.CompletedProcess(a, "HUNG", "", "killed")
 def crawl(s, *a, **k): return run("crawl", s.url + "/", *a, **k)
 
@@ -84,6 +84,10 @@ def gz():
 def accept():
     s = Site(lambda p: (404, {}, "no") if "markdown" in s.accept else {"/": "<main><p>hello</p><a href='/a'>a</a></main>", "/a": "<p>more</p>"}.get(p)); a, b, c = run("scrape", s.url + "/", "--markdown"), crawl(s), run("map", s.url + "/")
     check("a site that answers 404 to anyone who takes markdown is scraped, crawled and mapped", "hello" in a.stdout and '"total":2' in b.stdout and "/a" in c.stdout, (a.stdout, b.stdout, c.stdout))
+def charsets():
+    ja = "<title>阿部 寛</title><main><p>日本語のページ</p></main>"; kinds = {"/header": ("text/html; charset=Shift_JIS", ja.encode("cp932")), "/meta": ("text/html", b"<meta charset=euc-jp>" + ja.encode("euc-jp")), "/bom": ("text/html", ja.encode("utf-16")), "/utf8": ("text/html", ja.encode())}
+    s = Site({p: (200, {"Content-Type": t}, b) for p, (t, b) in kinds.items()} | {"/": links(*kinds)}); r = {p: run("scrape", s.url + p).stdout for p in kinds}; c = crawl(s).stdout
+    check("pages in other charsets are read", all("日本語のページ" in x and "阿部 寛" in x for x in r.values()) and c.count("日本語のページ") == len(kinds), (r, c))
 def fuzz():
     r = random.Random(7); bad = []
     base = [b"User-agent: *\nDisallow: /a*b$\nSitemap: /s.xml\n", b"<urlset><url><loc>/x</loc></url><url><loc><![CDATA[/y?a=%zz]]></loc></url></urlset>", '<main><a href="/ñ?q=%C3">x</a><a href="//">y</a></main><title>é</title>'.encode()]
@@ -106,7 +110,7 @@ def fuzz():
     check("150 damaged sites: no crash, no hang", not bad, bad[:2])
 
 if __name__ == "__main__":
-    jobs = [lambda a=a: robots(*a) for a in ROBOTS] + [start_page, big_robots, chain, bare, flags, sitemap, neighbours, numbers, gz, accept, fuzz]
+    jobs = [lambda a=a: robots(*a) for a in ROBOTS] + [start_page, big_robots, chain, bare, flags, sitemap, neighbours, numbers, gz, accept, charsets, fuzz]
     with concurrent.futures.ThreadPoolExecutor(8) as ex:
         for f in [ex.submit(j) for j in jobs]:
             try: f.result()

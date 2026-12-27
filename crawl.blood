@@ -234,7 +234,7 @@ pub fn filter_target(u: str) -> str {
 pub fn load_robots(origin: str) -> Robots needs { Web } {
     let r = fetch("$origin/robots.txt", 10_000) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return Robots {} }
     if !r.is_ok() { return Robots {} }
-    parse_robots(body_text(r))
+    parse_robots(body_text(mut r) ?? "")
 }
 
 /// A sitemap, as long as it and its redirects stay on the site: a stranger's robots.txt does not
@@ -265,7 +265,7 @@ pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64) -> Vec<str> needs { 
         qi += 1
         if !seen_files.insert(sm.clone()) { continue }
         let .Some(r) = fetch_sitemap(sm, domain) else { continue }
-        let xml = body_text(r)
+        let xml = body_text(mut r) ?? ""
         let is_index = xml.contains("<sitemapindex")
         for u in move locs(xml) {
             if is_index { if queue.len() < 1000 { queue.push(u) } } else if out.len() < cap { out.push(u) }
@@ -286,7 +286,7 @@ pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web } {
     if r.is_ok() {
         let final_url = if r.url.len() > 0 { r.url.clone() } else { start.clone() }
         candidates.push(final_url.clone())
-        let page = to_markdown(body_text(r), final_url, false)
+        let page = to_markdown(body_text(mut r) ?? "", final_url, false)
         for l in page.links { candidates.push(l.clone()) }
     }
     let needle = std.text.lower(search)
@@ -415,11 +415,11 @@ priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web } {
         return Visit { redirect: next.href() }
     }
     if status >= 400 { return Visit { error: "$u: HTTP $status" } }
-    if plain_body(r, MAX_BODY * 2) is .Some(b) { r = with_plain_body(r, b) } else { return Visit { error: "$u: the compressed body is damaged or too large" } }
     let ctype = r.header("Content-Type") ?? ""
     let lc = std.text.lower(ctype)
     if !(lc.len() == 0 || lc.contains("html") || lc.contains("text/")) { return Visit { error: "$u: $ctype skipped" } }
-    let page = page_of(body_text(r), lc, u, o.main_only, job.depth < o.max_depth)
+    let .Some(body) = body_text(mut r) else { return Visit { error: "$u: the compressed body is damaged or too large" } }
+    let page = page_of(body, lc, u, o.main_only, job.depth < o.max_depth)
     let out = CrawlPage { url: u.clone(), title: page.title.clone() }
     if o.want_json {
         let d = Doc {

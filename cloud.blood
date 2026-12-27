@@ -104,7 +104,7 @@ pub fn cloud_scrape(url: str, main_only: bool, cfg: CloudCfg) -> CloudResult nee
         e => return CloudResult { error: "could not reach Firecrawl cloud: ${std.text.show(e)}" },
     }
     let status = resp.status.to_u64()
-    let text = body_text(resp)
+    let text = body_text(mut resp) ?? ""
     let v = std.json.Value.parse(text) catch {
         std.json.Bad { .. } => return CloudResult { error: "Firecrawl cloud returned $status" },
     }

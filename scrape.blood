@@ -67,9 +67,10 @@ pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -
             http.ClientResponse { status: 0 }
         }
     }
-    if local_err.len() == 0 {
-        // The converter wants the bytes the server meant, not their gzip.
-        if plain_body(r, MAX_BODY * 2) is .Some(b) { r = with_plain_body(r, b) } else { local_err = "the compressed body is damaged or too large" }
+    let ctype = r.header("Content-Type") ?? ""
+    let body = ""
+    if local_err.len() == 0 && is_text_type(ctype) {
+        if body_text(mut r) is .Some(text) { body = text } else { local_err = "the compressed body is damaged or too large" }
     }
     let refused = local_err.contains("not allowed") || local_err.contains("bad url")
     let blocked = local_err.len() > 0 && !refused
@@ -77,9 +78,8 @@ pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -
     let status = r.status.to_u64()
     if local_err.len() == 0 {
         let final_url = if r.url.len() > 0 { r.url.clone() } else { url.clone() }
-        let ctype = r.header("Content-Type") ?? ""
         if is_text_type(ctype) {
-            let page = page_of(body_text(r), std.text.lower(ctype), final_url, main_only, false)
+            let page = page_of(body, std.text.lower(ctype), final_url, main_only, false)
             blocked = looks_blocked(status, page.markdown)
             let d = Doc {
                 markdown: page.markdown.clone(),
