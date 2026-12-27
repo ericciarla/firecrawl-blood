@@ -99,4 +99,4 @@ export FIRECRAWL_CLOUD=off
 
 [AGPL-3.0](LICENSE). I ported the cleaning rules and file layout from [Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/main/apps/local).
 
-Binaries include the Blood standard library and `http` package (MIT, Copyright (c) 2026 Anomaly), Mozilla's CA certificate list (MPL-2.0, from [curl.se/ca](https://curl.se/docs/caextract.html)), and the Public Suffix List (MPL-2.0, from [publicsuffix.org](https://publicsuffix.org/list/)). Notices are in [licenses/](licenses/).
+Binaries include the Blood standard library and `http` package (MIT, Copyright (c) 2026 Anomaly), Mozilla's CA certificate list (MPL-2.0, from [curl.se/ca](https://curl.se/docs/caextract.html)), the Public Suffix List (MPL-2.0, from [publicsuffix.org](https://publicsuffix.org/list/)), and tables from the [WHATWG Encoding Standard](https://encoding.spec.whatwg.org/) (BSD 3-Clause, Copyright (c) WHATWG). Notices are in [licenses/](licenses/).

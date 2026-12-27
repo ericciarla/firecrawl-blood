@@ -80,7 +80,7 @@ sh install.sh --version 0.0.24          # about 230 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch     # the http package, pinned to v0.0.24 in package.lock
-blood test          # ok ... passed=31 failed=0
+blood test          # ok ... passed=43 failed=0
 blood build         # writes ./fcb (optimized; about 4 s on an M5 Max, 36 s on a 4-core VM)
 ```
 
