@@ -408,7 +408,7 @@ priv struct Visit {
 
 priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web } {
     let u = job.url.clone()
-    let r = Web.send(request(u, 30_000), false) catch { e => return Visit { error: "$u: ${std.text.show(e)}" } }
+    let r = fetch_page(u, 30_000, false) catch { e => return Visit { error: "$u: ${std.text.show(e)}" } }
     let status = r.status.to_u64()
     if status >= 300 && status < 400 {
         let next = std.url.resolve(u, r.header("Location") ?? "") catch { std.Malformed { .. } => return Visit { error: "$u: bad redirect" } }

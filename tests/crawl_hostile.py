@@ -19,7 +19,7 @@ class Site:
             protocol_version = "HTTP/1.1"
             def log_message(self, *a): pass
             def do_GET(self):
-                site.log.append(self.path); time.sleep(delay)
+                site.log.append(self.path); site.accept = self.headers["Accept"]; time.sleep(delay)
                 p = pages(self.path) if callable(pages) else pages.get(self.path)
                 st, h, b = p if isinstance(p, tuple) else (200, {}, p) if p is not None else (404, {}, "no")
                 b = b if isinstance(b, bytes) else b.encode()
@@ -81,6 +81,9 @@ def gz():
     c = run("scrape", s2.url + "/plain", "--markdown"); check("a plain body that claims to be gzip is read", "hello" in c.stdout, c.stderr)
     check("a coding that is no coding is ignored, a real one that was not asked for is an error", "hello" in a.stdout and b.returncode == 1, (a.stderr, b.stdout))
     check("a damaged or enormous gzip body is an error, not text", r["/cut"].returncode == 1 and r["/bomb"].returncode == 1 and "hello" in r["/ok"].stdout, {k: (v.returncode, v.stdout[:60]) for k, v in r.items()})
+def accept():
+    s = Site(lambda p: (404, {}, "no") if "markdown" in s.accept else {"/": "<main><p>hello</p><a href='/a'>a</a></main>", "/a": "<p>more</p>"}.get(p)); a, b, c = run("scrape", s.url + "/", "--markdown"), crawl(s), run("map", s.url + "/")
+    check("a site that answers 404 to anyone who takes markdown is scraped, crawled and mapped", "hello" in a.stdout and '"total":2' in b.stdout and "/a" in c.stdout, (a.stdout, b.stdout, c.stdout))
 def fuzz():
     r = random.Random(7); bad = []
     base = [b"User-agent: *\nDisallow: /a*b$\nSitemap: /s.xml\n", b"<urlset><url><loc>/x</loc></url><url><loc><![CDATA[/y?a=%zz]]></loc></url></urlset>", '<main><a href="/ñ?q=%C3">x</a><a href="//">y</a></main><title>é</title>'.encode()]
@@ -103,7 +106,7 @@ def fuzz():
     check("150 damaged sites: no crash, no hang", not bad, bad[:2])
 
 if __name__ == "__main__":
-    jobs = [lambda a=a: robots(*a) for a in ROBOTS] + [start_page, big_robots, chain, bare, flags, sitemap, neighbours, numbers, gz, fuzz]
+    jobs = [lambda a=a: robots(*a) for a in ROBOTS] + [start_page, big_robots, chain, bare, flags, sitemap, neighbours, numbers, gz, accept, fuzz]
     with concurrent.futures.ThreadPoolExecutor(8) as ex:
         for f in [ex.submit(j) for j in jobs]:
             try: f.result()
