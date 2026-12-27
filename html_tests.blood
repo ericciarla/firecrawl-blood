@@ -89,3 +89,21 @@ test "named references are decoded in titles, descriptions, alt texts and code" 
     assert p.description == "déjà vu"
     assert p.markdown == "![niño](https://e.com/i)\n\n```\nα ≤ β\n```"
 }
+
+test "a page that leaves out its </head> is read from where the content starts" {
+    let head = "<!doctype html><html><head><title>T</title><meta name=description content=D><link rel=x href=y><style>p{}</style><script>a='</head>'</script><!-- </head> -->"
+    for rest in ["<body><p>Hello</p>", "<p>Hello</p>", "Hello", "\n<main>Hello</main></body></html>", "<noscript>x</noscript><header>top</header><p>Hello</p>"] {
+        let p = to_markdown("$head$rest", "https://e.com/", true)
+        assert p.markdown == "Hello"
+        assert p.title == "T"
+        assert p.description == "D"
+    }
+    // The tag that ends the head keeps its attributes.
+    assert to_markdown("$head<a href='/x'>Hello</a>", "https://e.com/", true).markdown == "[Hello](https://e.com/x)"
+    assert to_markdown("$head<p hidden>Gone</p><p>Hello</p>", "https://e.com/", true).markdown == "Hello"
+    assert to_markdown(head, "https://e.com/", true).markdown == ""
+}
+
+test "a head that is closed ends there, whatever strays into it" {
+    assert to_markdown("<head><title>T</title>--><div>stray</div></head><body><p>Hello</p></body>", "https://e.com/", true).markdown == "Hello"
+}
