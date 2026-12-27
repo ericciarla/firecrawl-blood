@@ -51,6 +51,13 @@ try:
             if not b: b = bytearray(b"x")
         codes.add(ask("/v1/scrape" if i % 2 == 0 else "/v2/scrape", bytes(b))[0])
     check("serve: 400 damaged requests are answered", srv.poll() is None and codes <= {200, 400, 502}, (srv.poll(), codes))
+    again = []
+    for _ in range(5):
+        srv.kill(); srv.wait(); srv = subprocess.Popen([FCB, "serve", "--port", str(port)], env=ENV, stderr=subprocess.PIPE, text=True)
+        again.append(srv.stderr.readline().strip()); ask("/v2/scrape", q)
+    check("serve: starts again on the port it has just left", all("serving" in x for x in again), again)
+    t = time.time(); second = subprocess.run([FCB, "serve", "--port", str(port)], env=ENV, capture_output=True, text=True, timeout=30)
+    check("serve: a port that stays taken is an error", second.returncode == 1 and "could not listen" in second.stderr and time.time() - t < 10, second)
 finally:
     for s in (srv, named): s.kill(); s.wait()
 print(f"{sum(results)}/{len(results)} passed"); sys.exit(0 if all(results) else 1)

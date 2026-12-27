@@ -79,15 +79,26 @@ pub fn cmd_serve(port: u16, allowed: Vec<str>) -> u8 needs { Web, http.HostLooku
     0
 }
 
+/// Linux keeps the port of a server that has just stopped for some milliseconds, until it has wound
+/// up its io_uring, so a port that is taken is tried again for a second.
+priv fn listen(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net, std.sys.Clock } fails { ServeError } {
+    let tries: u64 = 20
+    loop {
+        let e = try { return http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, max_conns: SERVE_QUEUE })? } catch { e => e }
+        let taken = e.kind is .Other { code } && code == std.os.EADDRINUSE
+        if !taken || tries == 0 { fail ServeError { message: "could not listen on 127.0.0.1:$port: ${e.kind.message()}" } }
+        tries -= 1
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
 priv fn serve_api(port: u16, cloud: CloudCfg, allowed: Vec<str>) needs { Web, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
     let workers = std.num.min(SERVE_WORKERS, http.WorkerPool.max_workers())
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: SERVE_QUEUE }, workers }) catch {
         http.WorkerLimitExceeded { .. } => fail ServeError { message: "could not start $workers workers" },
     }
     defer pool.release()
-    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, max_conns: SERVE_QUEUE }) catch {
-        std.sys.IoError { .. } => fail ServeError { message: "could not listen on 127.0.0.1:$port" },
-    }
+    let (srv, handle) = listen(port)?
     defer handle.release()
     std.sys.Stdio.eprintln("fcb $VERSION serving the Firecrawl v2 scrape API on http://127.0.0.1:$port")
     let fault = provide { http.SseHub.None, ScrapeApi(cloud, allowed) } {
