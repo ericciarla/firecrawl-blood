@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+**Fixed**
+
+- Every named entity is decoded, so `&eacute;` comes out as é. fcb knew 28 of HTML 4's 252.
+- A page that leaves out its `</head>`, as HTML allows, is read instead of coming out empty.
+- `crawl` no longer stops for seconds at a time when a DNS reply goes missing. It looked the site's address up for every page; now it asks once a minute at most.
+
+**Changed**
+
+- Built with Blood 0.0.25.
+
 ## 0.3.1
 
 Every issue reported against 0.3.0 is fixed. Thank you to everyone who sent one, and to the people who sent code.

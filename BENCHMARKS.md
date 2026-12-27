@@ -76,7 +76,7 @@ December 26, 2026. Same M5 Max and same saved pages, with 0.3.0, 0.3.1 (Blood 0.
 The API row is the median of ten rounds of 1,478 requests, and the saved-page crawls of nine runs. The live full crawl is the median of ten runs, the shorter one of five. [All results](bench/results/0.3.1/macos-m5max/).
 
 - **The live full crawl is about half a second slower than 0.3.0.** Most of that seems to be the second request for a missing page: a build without it took 4.7 s, against 4.6 s for 0.3.0 and 5.1 s for 0.3.1 in the same eight rounds. The second request is what makes sites like react.dev work.
-- **A few live crawls stalled.** Three of 66 by fcb, two with 0.3.0 and one with 0.3.1, waited about 30 s on one request before they finished with every page. The cause isn't known yet. Local had none in 15.
+- **A few live crawls stalled.** Three of 66 by fcb, two with 0.3.0 and one with 0.3.1, waited about 30 s on one request before they finished with every page. Local had none in 15. Later runs with a request log point to the site, which is sometimes slow to answer for a missing page. A plain Python client asking at the same moment waits too. fcb gives up on a request after 30 s.
 - **Homepages vary from run to run.** An earlier run gave 147, 144 and 166. The rule also counts error pages with enough text. Without those, the second run gives 123, 135 and 153. 0.3.0 sent its User-Agent header twice, and some servers, such as bing.com, answer 400 to that.
 - **Builds** took 6.0 to 8.0 s clean and 2.2 to 2.4 s after a one-line edit.
 
