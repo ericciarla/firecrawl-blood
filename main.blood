@@ -8,7 +8,8 @@ usage:
   fcb crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--concurrency N]
                   [--out DIR] [--ignore-robots] [--full-page] [--public-only]
   fcb map <url> [--limit N] [--search TEXT] [--public-only]
-  fcb serve [--port 3002] [--allow-private]   POST /v2/scrape on 127.0.0.1
+  fcb serve [--port 3002] [--allow-private] [--allowed-host NAME]...
+                  POST /v2/scrape on 127.0.0.1
 
 Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried
 through Firecrawl cloud, as Firecrawl Local does. FIRECRAWL_CLOUD=off turns that off;
@@ -22,6 +23,7 @@ priv struct Args {
     full: bool = false
     public_only: bool = false
     allow_private: bool = false
+    allowed_hosts: Vec<str> = []
     timeout_ms: u64 = 30_000
     limit: u64 = 0
     max_depth: u64 = 1000000
@@ -50,6 +52,12 @@ priv fn port_flag(mut a: Args, text: str) -> u16 {
     n.to_u16()
 }
 
+priv fn host_flag(mut a: Args, text: str) {
+    let name = host_name(text)
+    if (name.len() == 0 || text.contains("/") || text.contains("*")) && a.bad.len() == 0 { a.bad = "--allowed-host $text: give one host name, such as host.docker.internal" }
+    a.allowed_hosts.push(name)
+}
+
 priv const MS_MAX: u64 = 3_600_000
 priv const COUNT_MAX: u64 = 100_000_000
 
@@ -75,6 +83,7 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         else if (x == "--out" || x == "-o") && has_next { a.out = next; i += 1 }
         else if x == "--search" && has_next { a.search = next; i += 1 }
         else if (x == "--port" || x == "-p") && has_next { a.port = port_flag(mut a, next); i += 1 }
+        else if x == "--allowed-host" && has_next { host_flag(mut a, next); i += 1 }
         else if x == "--repeat" && has_next { a.repeat = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
         else if x.starts_with("-") && x != "-" { if a.bad.len() == 0 { a.bad = "unknown flag $x" } }
         else if a.cmd.len() == 0 { a.cmd = x }
@@ -225,7 +234,7 @@ priv fn run(a: Args) -> u8 needs { Web, std.sys.Stdio, std.sys.Fs, std.sys.Env, 
     if a.cmd == "crawl" { return cmd_crawl(a) }
     if a.cmd == "map" { return cmd_map(a) }
     if a.cmd == "file" { return cmd_file(a) }
-    if a.cmd == "serve" { return cmd_serve(a.port) }
+    if a.cmd == "serve" { return cmd_serve(a.port, a.allowed_hosts) }
     std.sys.Stdio.eprintln("unknown command ${a.cmd}")
     say(HELP)
     2

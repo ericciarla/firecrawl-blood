@@ -156,10 +156,18 @@ test "a robots.txt that is cut short is cut at a line" {
 }
 
 test "only programs on this machine may use serve" {
-    for h in ["127.0.0.1:3002", "localhost", "LOCALHOST.:80", "[::1]:3002", ""] { assert local_caller(h, "") }
-    for h in ["example.org", "127.0.0.1.example.org", "localhost.example.org", "[::1].example.org", "10.0.0.1"] { assert !local_caller(h, "") }
-    for o in ["http://localhost:5173", "https://localhost"] { assert local_caller("localhost", o) }
-    for o in ["null", "file://", "https://example.org", "http://localhost.example.org"] { assert !local_caller("localhost", o) }
+    for h in ["127.0.0.1:3002", "localhost", "LOCALHOST.:80", "[::1]:3002", ""] { assert local_caller(h, "", []) }
+    for h in ["example.org", "127.0.0.1.example.org", "localhost.example.org", "[::1].example.org", "10.0.0.1"] { assert !local_caller(h, "", []) }
+    for o in ["http://localhost:5173", "https://localhost"] { assert local_caller("localhost", o, []) }
+    for o in ["null", "file://", "https://example.org", "http://localhost.example.org"] { assert !local_caller("localhost", o, []) }
+}
+
+test "serve answers to a name given with --allowed-host, and only to that name" {
+    let docker: Vec<str> = [host_name("Host.Docker.Internal:3002")]
+    for h in ["host.docker.internal:3002", "HOST.docker.internal.", "localhost:3002"] { assert local_caller(h, "", docker) }
+    for h in ["docker.internal", "host.docker.internal.example.org", "example.org"] { assert !local_caller(h, "", docker) }
+    assert local_caller("host.docker.internal", "http://host.docker.internal:8080", docker)
+    assert !local_caller("host.docker.internal", "https://example.org", docker)
 }
 
 test "what a site wrote is printed without control characters, C1 included" {
