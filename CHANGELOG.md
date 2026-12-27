@@ -11,9 +11,9 @@ Every issue reported against 0.3.0 is fixed. Thank you to everyone who sent one,
 - Pages in Shift_JIS, GBK, windows-1251 and other older charsets come out as text instead of garbage. ([#3](https://github.com/kllymx/firecrawl-blood/issues/3), reported by [@Farisarditiyanto](https://github.com/Farisarditiyanto))
 - `crawl` obeys robots.txt rules with wildcards, `$` and query strings, and checks the start page too. ([#5](https://github.com/kllymx/firecrawl-blood/issues/5), reported by [@arditiyanto-rgb](https://github.com/arditiyanto-rgb), fixed by [@popisec22](https://github.com/popisec22) in [#7](https://github.com/kllymx/firecrawl-blood/pull/7))
 - `javascript:` and similar links no longer reach the Markdown, however they are spelled, and a crafted address can't end its link early and start another. ([#6](https://github.com/kllymx/firecrawl-blood/issues/6), reported by [@arditiyanto-rgb](https://github.com/arditiyanto-rgb))
-- Some sites that 0.3.0 could not read now work, such as apple.com and bing.com. It sent its User-Agent header twice, which some servers refuse, and it rejected some valid replies. Blood 0.0.24 fixes both.
-- A URL that only your machine or network knows is never sent to Firecrawl Cloud, even when it fails locally.
-- Endless redirects stop after 10. A damaged gzip body is an error instead of garbage. Huge `--limit` values no longer crash, and control characters stay out of listings and files. ([#7](https://github.com/kllymx/firecrawl-blood/pull/7) by [@popisec22](https://github.com/popisec22))
+- Some sites that 0.3.0 could not read now work, such as apple.com and bing.com. It sent its User-Agent header twice, which some servers refuse, and it rejected some valid replies. Blood 0.0.24 fixes both. A few sites behind Cloudflare, such as medium.com and apnews.com, now refuse fcb when it runs from a server.
+- A URL that only your machine or network knows is no longer sent to Firecrawl Cloud when it fails locally. A company host name that doesn't resolve at that moment still is.
+- Endless redirects stop after 10. A damaged gzip body is an error instead of garbage. Huge `--limit` values no longer crash, and control characters stay out of crawl listings and file headers. ([#7](https://github.com/kllymx/firecrawl-blood/pull/7) by [@popisec22](https://github.com/popisec22))
 
 **Changed**
 
