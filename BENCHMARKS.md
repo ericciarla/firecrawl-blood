@@ -1,6 +1,8 @@
 # Benchmarks
 
-[README](README.md) · [Guide](GUIDE.md) · [Measurements](bench/results/0.3.0/)
+[README](README.md) · [Guide](GUIDE.md) · [Measurements](bench/results/)
+
+The charts and the main tables are from 0.3.0. [0.3.1 is measured next to it](#031-next-to-030) below.
 
 **11.2× the throughput on saved pages. Less than a second apart on the live docs.** The first test sends one API request per page. The second discovers links, fetches pages over the internet and writes Markdown to disk.
 
@@ -52,6 +54,31 @@ These are different implementations, not a language benchmark. fcb uses a simple
 | One-line rebuild | 2.46 s | 90.43 s |
 
 [Build measurements](bench/results/0.3.0/macos-m5max/build.txt). fcb's clean time is the mean of two runs after dependency fetch; its rebuild is the median of three. Local uses one measurement per profile from the same unchanged Rust revision. Its shipped release profile uses fat LTO. Without LTO, Local took 95.08 s clean and 5.38 s to rebuild. File sizes use decimal MB.
+
+## 0.3.1 next to 0.3.0
+
+December 26, 2026. Same M5 Max and same saved pages, with 0.3.0, 0.3.1 (Blood 0.0.24) and Local 0.1.1 taking turns. **Other work was running on the machine this time.** That slows Local more than fcb, because Local uses about 15 times the CPU per page, so compare the two fcb columns here and use the tables above for Local.
+
+| M5 Max, busy | fcb 0.3.0 | fcb 0.3.1 | Local 0.1.1 |
+|---|---:|---:|---:|
+| Scrape API, 64 in flight | 10,516 pages/s | 10,638 pages/s | 758 pages/s |
+| Scrape API, 16 in flight | 9,113 pages/s | 10,029 pages/s | 756 pages/s |
+| Server RSS, idle | 8.5 MiB | 6.0 MiB | 10.6 MiB |
+| Server RSS, after load | 52.3 MiB | 39.5 MiB | 957.2 MiB |
+| Crawl to disk, 8 workers | 0.27 s | 0.27 s | 2.78 s |
+| Crawl to disk, 32 workers | 0.26 s | 0.27 s | 1.67 s |
+| Peak RSS, 8-worker crawl | 52 MiB | 45 MiB | 274 MiB |
+| Live, full docs crawl, 32 workers | 4.4 s | 4.9 s | 4.9 s |
+| Live, first 100 pages, 8 workers | 1.10 s | 1.16 s | 1.17 s |
+| Usable homepages out of 300 | 145 | 147 | 165 |
+| Binary | 3.0 MB | 3.4 MB | 19.9 MB |
+
+The API row is the median of ten rounds of 1,478 requests, and the saved-page crawls of nine runs. The live full crawl is the median of ten runs, the shorter one of five. [All results](bench/results/0.3.1/macos-m5max/).
+
+- **The live full crawl is about half a second slower than 0.3.0.** Most of that seems to be the second request for a missing page: a build without it took 4.7 s, against 4.6 s for 0.3.0 and 5.1 s for 0.3.1 in the same eight rounds. The second request is what makes sites like react.dev work.
+- **A few live crawls stalled.** Three of 66 by fcb, two with 0.3.0 and one with 0.3.1, waited about 30 s on one request before they finished with every page. The cause isn't known yet. Local had none in 15.
+- **Homepages vary from run to run.** An earlier run gave 147, 144 and 166. The rule also counts error pages with enough text. Without those, the second run gives 123, 135 and 153. 0.3.0 sent its User-Agent header twice, and some servers, such as bing.com, answer 400 to that.
+- **Builds** took 6.0 to 8.0 s clean and 2.2 to 2.4 s after a one-line edit.
 
 ## Run it yourself
 

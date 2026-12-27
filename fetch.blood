@@ -1,9 +1,11 @@
-/// Fetching: request shape, redirects, gzip, and the link-local and metadata guard.
+/// Fetching: request shape, redirects, gzip, charsets, and the link-local and metadata guard.
 namespace fcb
 
-pub const VERSION: str = "0.3.0"
-priv const UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 FirecrawlBlood/0.3.0 (+https://firecrawl.dev/local)"
-priv const ACCEPT: str = "text/html,application/xhtml+xml,application/xml;q=0.9,text/markdown;q=0.9,*/*;q=0.8"
+pub const VERSION: str = "0.3.1"
+priv const UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 FirecrawlBlood/0.3.1 (+https://firecrawl.dev/local)"
+/// Pages may come as markdown. Some sites answer 404 to any request that says so.
+priv const ACCEPT_PAGE: str = "text/html,application/xhtml+xml,application/xml;q=0.9,text/markdown;q=0.9,*/*;q=0.8"
+priv const ACCEPT_HTML: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
 pub const MAX_BODY: u64 = 33554432
 
 /// WHATWG serialisation: Unicode paths go out percent-encoded and Unicode hosts as punycode.
@@ -12,19 +14,21 @@ pub fn wire_url(url: str) -> str {
     p.href()
 }
 
-/// A GET with the same headers Firecrawl Local sends, plus gzip.
-pub fn request(url: str, timeout_ms: u64) -> http.ClientRequest {
+/// A GET with a browser's headers.
+pub fn request(url: str, timeout_ms: u64) -> http.ClientRequest { request_for(url, timeout_ms, ACCEPT_HTML) }
+
+priv fn request_for(url: str, timeout_ms: u64, accept: str) -> http.ClientRequest {
     let target = wire_url(url)
     let base = http.ClientRequest.get(target)
         .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
         .with_max_response_bytes(MAX_BODY)
     try {
         base.with_header("User-Agent", UA)?
-            .with_header("Accept", ACCEPT)?
+            .with_header("Accept", accept)?
             .with_header("Accept-Language", "en-US,en;q=0.9")?
             .with_header("Accept-Encoding", "gzip")?
     } catch {
-        _ => http.ClientRequest.get(target),
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(target),
     }
 }
 
@@ -33,14 +37,31 @@ pub fn fetch(url: str, timeout_ms: u64) -> http.ClientResponse needs { Web } fai
     Web.send(request(url, timeout_ms), true)?
 }
 
-/// The body as text, gunzipped when the server sent gzip.
-pub fn body_text(r: http.ClientResponse) -> str {
+/// GET of a page to convert, markdown welcome. A site that refuses with a 4xx is asked once more
+/// for HTML alone, unless it said to slow down; if that is refused too, the first reply stands.
+pub fn fetch_page(url: str, timeout_ms: u64, follow: bool) -> http.ClientResponse needs { Web } fails { http.ClientError } {
+    let r = Web.send(request_for(url, timeout_ms, ACCEPT_PAGE), follow)?
+    if r.status < 400 || r.status >= 500 || r.status == 429 { return r }
+    let html = Web.send(request(url, timeout_ms), follow) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return r }
+    if html.status < 400 { html } else { r }
+}
+
+/// The body as text, with any gzip undone and in the charset the page declares. `None` when it is
+/// damaged, unpacks to more than twice `MAX_BODY` or is coded some other way. Empties `r.body`.
+pub fn body_text(mut r: http.ClientResponse) -> Option<str> {
     let enc = std.text.lower(r.header("Content-Encoding") ?? "")
-    if enc.contains("gzip") {
-        let raw = std.compress.gzip.decompress(r.bytes(), MAX_BODY * 2) catch { _ => return std.text.from_utf8_lossy(r.bytes()) }
-        return std.text.from_utf8_lossy(raw.view_of())
+    let ctype = r.header("Content-Type") ?? ""
+    let b = std.mem.take(mut r.body)
+    if b.len() == 0 { return .Some("") }
+    if !enc.contains("gzip") {
+        // Servers write all sorts here ("none", "utf-8") over a body that is not coded at all.
+        if enc.contains("br") || enc.contains("deflate") || enc.contains("zstd") || enc.contains("compress") { return .None }
+        return .Some(charset.text(move b, ctype))
     }
-    std.text.from_utf8_lossy(r.bytes())
+    // Some say gzip and send the page as it is.
+    if b.len() < 2 || b[0] != 0x1f || b[1] != 0x8b { return .Some(charset.text(move b, ctype)) }
+    let raw = std.compress.gzip.decompress(b, MAX_BODY * 2) catch { std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => return .None }
+    .Some(charset.text(move raw, ctype))
 }
 
 priv fn v4_never(a: u32) -> bool {

@@ -1,0 +1,297 @@
+/// Text from bytes in any encoding a page may declare, as the WHATWG Encoding Standard has it.
+namespace fcb.charset
+
+@derive(Copy, Eq)
+priv enum Charset {
+    Utf8
+    Utf16Be
+    Utf16Le
+    /// One byte a character, looked up from this place in the index on.
+    Single { table: u64 }
+    Gb18030
+    Big5
+    EucKr
+    EucJp
+    ShiftJis
+    Iso2022Jp
+}
+
+/// What the last of `LABELS` name.
+priv const OTHERS: [Charset; 9] = [.Utf8, .Utf16Be, .Utf16Le, .Gb18030, .Big5, .EucKr, .EucJp, .ShiftJis, .Iso2022Jp]
+
+/// Stands for bytes that mean nothing, and for a hole in the index.
+priv const BAD: u32 = 0xfffd
+
+/// Lays `INDEX_TEXT` out for lookups. This runs when fcb is built, not when it starts, and reads
+/// UTF-8 by hand because std's decoder allocates more than a build may.
+@budget(max_steps: 60000000)
+priv fn unpack_index(text: str) -> Index {
+    let out = Index {}
+    let at: u64 = 0
+    let plane2 = PLANE2
+    let skip: u64 = 0
+    let run = false
+    let last: u32 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i).to_u32()
+        i += 1
+        if c >= 0xc0 {
+            let more: u32 = if c >= 0xf0 { 3 } else if c >= 0xe0 { 2 } else { 1 }
+            c = c & (0x3f >> more)
+            for _ in 0..more { c = (c << 6) | (text.byte(i).to_u32() & 0x3f); i += 1 }
+        }
+        if c >= '0' && c <= '9' { skip = skip * 10 + (c - '0').to_u64(); continue }
+        at += skip
+        skip = 0
+        if c == '\n' { continue }
+        if c == '-' { run = true; continue }
+        for x in (if run { last + 1 } else { c })..(c + 1) {
+            if x > 0xffff {
+                out.at[at] = 0xd800 + (plane2 - PLANE2).to_u16()
+                out.at[plane2] = x.to_u16()
+                plane2 += 1
+            } else { out.at[at] = x.to_u16() }
+            at += 1
+        }
+        run = false
+        last = c
+    }
+    out
+}
+
+priv fn named(label: str) -> Option<Charset> {
+    if label.len() == 0 { return .None }
+    if label == "utf-8" { return .Some(.Utf8) }
+    let singles = LABELS.len() - OTHERS.len()
+    for i in 0..LABELS.len() {
+        if LABELS[i].contains(" $label ") { return .Some(if i < singles { .Single(SINGLE + i * 128) } else { OTHERS[i - singles] }) }
+    }
+    .None
+}
+
+priv fn past_spaces(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+    i
+}
+
+/// The label after `key=` in `s`, which is in lower case, without its quotes.
+priv fn label_after(s: str, key: str) -> str {
+    let i: u64 = 0
+    loop {
+        i = past_spaces(s, (s.find_from(key, i) ?? return "") + key.len())
+        if i < s.len() && s.byte(i) == '=' { break }
+    }
+    i = past_spaces(s, i + 1)
+    if i < s.len() && (s.byte(i) == '"' || s.byte(i) == '\'') { i = past_spaces(s, i + 1) }
+    let end = i
+    while end < s.len() && !std.text.is_ascii_space(s.byte(end)) && !"\"';>/?".contains(s[end..(end + 1)]) { end += 1 }
+    s[i..end].clone()
+}
+
+/// The charset an HTML or XML page names in its `<meta>` tags or its XML declaration.
+priv fn named_in(head: str) -> Option<Charset> {
+    let i: u64 = 0
+    loop {
+        i = head.find_from("<", i) ?? break
+        let tag = head[i..]
+        if tag.starts_with("<!--") { i = head.find_from("-->", i + 2) ?? break; continue }
+        i += 1
+        if !tag.starts_with("<meta") { continue }
+        tag = tag[..(tag.find(">") ?? break)]
+        // Other tags may mention a charset in their text.
+        if tag.contains("content=") && !tag.contains("content-type") { continue }
+        if named(label_after(tag, "charset")) is .Some(c) { return .Some(c) }
+    }
+    if !head.starts_with("<?xml") { return .None }
+    named(label_after(head[..(head.find(">") ?? 0)], "encoding"))
+}
+
+/// The charset of `b`: the one its Content-Type names, else the one the page does, else UTF-8.
+priv fn declared(b: [u8], ctype: str) -> Charset {
+    let kind = std.text.ascii_lower_str(ctype)
+    if named(label_after(kind, "charset")) is .Some(c) { return c }
+    if kind.len() > 0 && !kind.contains("html") && !kind.contains("xml") { return .Utf8 }
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(b[..std.num.min(b.len(), 4096)]))
+    let c = named_in(head) ?? .Utf8
+    // Tags that can be read one byte at a time are not in UTF-16, whatever they say.
+    if c is .Utf16Be | .Utf16Le { .Utf8 } else { c }
+}
+
+/// `b` as text, in the charset of its byte-order mark or else of `declared`.
+pub fn text(move b: Vec<u8>, ctype: str) -> str {
+    let n = b.len()
+    if n >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { return std.text.from_utf8_lossy(b[3..]) }
+    if n >= 2 && b[0] == 0xfe && b[1] == 0xff { return decode(b[2..], .Utf16Be) }
+    if n >= 2 && b[0] == 0xff && b[1] == 0xfe { return decode(b[2..], .Utf16Le) }
+    let c = declared(b, ctype)
+    if c is .Utf8 { std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move b)) } else { decode(b, c) }
+}
+
+priv fn decode(b: [u8], c: Charset) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len() + b.len() / 2)
+    if c is .Iso2022Jp { iso2022jp(b, mut out) }
+    else if c is .Utf16Be | .Utf16Le { utf16(b, c is .Utf16Be, mut out) }
+    else {
+        let i: u64 = 0
+        while i < b.len() {
+            if b[i] < 0x80 {
+                let end = std.bytes.find_non_ascii(b, i, b.len())
+                out.push_bytes(b[i..end])
+                i = end
+                continue
+            }
+            i += match c {
+                .Gb18030 => gb18030(b, i, mut out),
+                .Big5 => big5(b, i, mut out),
+                .EucKr => euc_kr(b, i, mut out),
+                .EucJp => euc_jp(b, i, mut out),
+                .ShiftJis => shift_jis(b, i, mut out),
+                .Single(table) => put(mut out, INDEX[table + (b[i] - 0x80).to_u64()].to_u32(), 1),
+                .Utf8 | .Utf16Be | .Utf16Le | .Iso2022Jp => put(mut out, BAD, 1),
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Adds `c`, which took `n` bytes.
+priv fn put(mut out: std.bytes.Bytes, c: u32, n: u64) -> u64 {
+    out.push_scalar(c)
+    n
+}
+
+/// Adds a character of `n` bytes that ends in `trail`. One that means nothing gives an ASCII
+/// `trail` back, so a stray lead byte cannot swallow the start of a tag.
+priv fn put_pair(mut out: std.bytes.Bytes, c: u32, trail: u8, n: u64) -> u64 {
+    put(mut out, c, if c == BAD && trail < 0x80 { n - 1 } else { n })
+}
+
+priv fn within(b: u8, lo: u8, hi: u8) -> bool { b >= lo && b <= hi }
+
+// Each of these adds the character at `b[i]`, which is not ASCII, and returns its length.
+
+priv fn gb18030(b: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let lead = b[i]
+    if lead == 0x80 { return put(mut out, 0x20ac, 1) }
+    if lead == 0xff || i + 1 == b.len() { return put(mut out, BAD, 1) }
+    let trail = b[i + 1]
+    if within(trail, '0', '9') { return gb18030_four(b, i, mut out) }
+    if !within(trail, 0x40, 0x7e) && !within(trail, 0x80, 0xfe) { return put_pair(mut out, BAD, trail, 2) }
+    let at = (lead - 0x81).to_u64() * 190 + (trail - (if trail < 0x7f { 0x40 } else { 0x41 })).to_u64()
+    put(mut out, INDEX[GB18030 + at].to_u32(), 2)
+}
+
+priv fn gb18030_four(b: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let left = b.len() - i
+    if (left > 2 && !within(b[i + 2], 0x81, 0xfe)) || (left > 3 && !within(b[i + 3], '0', '9')) { return put(mut out, BAD, 1) }
+    if left < 4 { return put(mut out, BAD, left) }
+    let n = (((b[i] - 0x81).to_u32() * 10 + (b[i + 1] - '0').to_u32()) * 126 + (b[i + 2] - 0x81).to_u32()) * 10 + (b[i + 3] - '0').to_u32()
+    if n == 7457 { return put(mut out, 0xe7c7, 4) }
+    if (n > 39419 && n < 189000) || n > 1237575 { return put(mut out, BAD, 4) }
+    let r = GB18030_RANGES.len() - 1
+    while GB18030_RANGES[r].0 > n { r -= 1 }
+    put(mut out, GB18030_RANGES[r].1 + (n - GB18030_RANGES[r].0), 4)
+}
+
+priv fn big5(b: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let lead = b[i]
+    if lead == 0x80 || lead == 0xff || i + 1 == b.len() { return put(mut out, BAD, 1) }
+    let trail = b[i + 1]
+    if !within(trail, 0x40, 0x7e) && !within(trail, 0xa1, 0xfe) { return put_pair(mut out, BAD, trail, 2) }
+    let at = (lead - 0x81).to_u64() * 157 + (trail - (if trail < 0x7f { 0x40 } else { 0x62 })).to_u64()
+    // Four places hold a letter and an accent.
+    if at == 1133 || at == 1135 { out.push_scalar(0xca); return put(mut out, if at == 1133 { 0x304 } else { 0x30c }, 2) }
+    if at == 1164 || at == 1166 { out.push_scalar(0xea); return put(mut out, if at == 1164 { 0x304 } else { 0x30c }, 2) }
+    let c = if at < BIG5_FIRST { BAD } else { INDEX[BIG5 + at - BIG5_FIRST].to_u32() }
+    if c >= 0xd800 && c < 0xe000 { c = 0x20000 + INDEX[PLANE2 + (c - 0xd800).to_u64()].to_u32() }
+    put_pair(mut out, c, trail, 2)
+}
+
+priv fn euc_kr(b: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let lead = b[i]
+    if lead == 0x80 || lead == 0xff || i + 1 == b.len() { return put(mut out, BAD, 1) }
+    let trail = b[i + 1]
+    if !within(trail, 0x41, 0xfe) { return put_pair(mut out, BAD, trail, 2) }
+    put_pair(mut out, INDEX[EUC_KR + (lead - 0x81).to_u64() * 190 + (trail - 0x41).to_u64()].to_u32(), trail, 2)
+}
+
+priv fn euc_jp(b: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let lead = b[i]
+    let left = b.len() - i
+    if (lead != 0x8e && lead != 0x8f && !within(lead, 0xa1, 0xfe)) || left == 1 { return put(mut out, BAD, 1) }
+    let trail = b[i + 1]
+    if lead == 0x8e && within(trail, 0xa1, 0xdf) { return put(mut out, 0xff61 + (trail - 0xa1).to_u32(), 2) }
+    if lead < 0xa1 && !(lead == 0x8f && within(trail, 0xa1, 0xfe)) { return put_pair(mut out, BAD, trail, 2) }
+    if lead == 0x8f {
+        if left == 2 { return put(mut out, BAD, 2) }
+        return put_pair(mut out, jis(JIS0212, trail, b[i + 2]), b[i + 2], 3)
+    }
+    put_pair(mut out, jis(JIS0208, lead, trail), trail, 2)
+}
+
+/// The character at `row` and `cell` of one of the JIS indexes, both counted from 0xa1.
+priv fn jis(table: u64, row: u8, cell: u8) -> u32 {
+    if !within(cell, 0xa1, 0xfe) { return BAD }
+    INDEX[table + (row - 0xa1).to_u64() * 94 + (cell - 0xa1).to_u64()].to_u32()
+}
+
+priv fn shift_jis(b: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let lead = b[i]
+    if lead == 0x80 { return put(mut out, 0x80, 1) }
+    if within(lead, 0xa1, 0xdf) { return put(mut out, 0xff61 + (lead - 0xa1).to_u32(), 1) }
+    if lead == 0xa0 || lead > 0xfc || i + 1 == b.len() { return put(mut out, BAD, 1) }
+    let trail = b[i + 1]
+    if !within(trail, 0x40, 0x7e) && !within(trail, 0x80, 0xfc) { return put_pair(mut out, BAD, trail, 2) }
+    let at = (lead - (if lead < 0xa0 { 0x81 } else { 0xc1 })).to_u64() * 188 + (trail - (if trail < 0x7f { 0x40 } else { 0x41 })).to_u64()
+    if at >= 8836 && at <= 10715 { return put(mut out, 0xe000 + (at - 8836).to_u32(), 2) }
+    put_pair(mut out, INDEX[JIS0208 + at].to_u32(), trail, 2)
+}
+
+/// ISO-2022-JP is seven-bit: escape sequences say what the bytes after them are.
+priv fn iso2022jp(b: [u8], mut out: std.bytes.Bytes) {
+    let mode: u8 = 'B'
+    // Whether anything came out since the last escape: two in a row are an error.
+    let fresh = true
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == 0x1b {
+            let a = if i < b.len() { b[i] } else { 0 }
+            let z = if i + 1 < b.len() { b[i + 1] } else { 0 }
+            if (a == '(' && (z == 'B' || z == 'I' || z == 'J')) || (a == '$' && (z == '@' || z == 'B')) {
+                mode = if a == '$' { '$' } else { z }
+                i += 2
+                if !fresh { out.push_scalar(BAD) }
+                fresh = false
+            } else { fresh = true; out.push_scalar(BAD) }
+            continue
+        }
+        fresh = true
+        if mode == '$' {
+            if !within(c, 0x21, 0x7e) { out.push_scalar(BAD); continue }
+            if i == b.len() || b[i] == 0x1b { out.push_scalar(BAD); continue }
+            out.push_scalar(if within(b[i], 0x21, 0x7e) { jis(JIS0208, c + 0x80, b[i] + 0x80) } else { BAD })
+            i += 1
+        } else if mode == 'I' {
+            out.push_scalar(if within(c, 0x21, 0x5f) { 0xff61 + (c - 0x21).to_u32() } else { BAD })
+        } else if c >= 0x80 || c == 0x0e || c == 0x0f {
+            out.push_scalar(BAD)
+        } else {
+            out.push_scalar(if mode == 'J' && c == 0x5c { 0xa5 } else if mode == 'J' && c == 0x7e { 0x203e } else { c.to_u32() })
+        }
+    }
+}
+
+priv fn utf16(b: [u8], big: bool, mut out: std.bytes.Bytes) {
+    let units: Vec<u16> = Vec.with_capacity(b.len() / 2)
+    for k in 0..(b.len() / 2) {
+        let (x, y) = (b[k * 2].to_u16(), b[k * 2 + 1].to_u16())
+        units.push(if big { (x << 8) | y } else { (y << 8) | x })
+    }
+    out.push_str(std.utf16.utf16_to_utf8_lossy(units))
+    // An odd byte at the end is an error of its own unless half a pair before it already was.
+    if b.len() % 2 == 1 && (units.len() == 0 || !std.utf16.is_high_surrogate(units[units.len() - 1])) { out.push_str("\u{fffd}") }
+}

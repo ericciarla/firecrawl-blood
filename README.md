@@ -12,7 +12,7 @@
 
 Couldn't wait.
 
-I rewrote four commands from [Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/main/apps/local) in [Blood](https://blood-lang.org/): `scrape`, `crawl`, `map` and `serve`. The result is `fcb`, a 3 MB binary on Apple Silicon. Naturally, I used it to scrape Blood.
+I rewrote four commands from [Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/main/apps/local) in [Blood](https://blood-lang.org/): `scrape`, `crawl`, `map` and `serve`. The result is `fcb`, a 3.4 MB binary on Apple Silicon. Naturally, I used it to scrape Blood.
 
 ```sh
 FIRECRAWL_CLOUD=off ./fcb scrape https://blood-lang.org --markdown
@@ -28,6 +28,8 @@ This is a personal experiment, not an official release. **For the supported Rust
 
 The bars replay [request timestamps](bench/results/0.3.0/macos-m5max/crawl_c8.json) from the local server. The clocks stop when each process exits. Local also writes the site's 404 pages. At 32 workers the gap narrows to 1.53 s vs 0.25 s.
 
+The video, the chart and the speeds here are from 0.3.0. On the same saved pages, 0.3.1 is just as fast and uses less memory: [both side by side](BENCHMARKS.md#031-next-to-030).
+
 ## What about the live web?
 
 The Scrape API hit **10,993 pages/s** on saved pages served from memory with 64 requests in flight. On the live site, the full docs crawls finished **0.8 seconds apart**. For 100 live pages, Rust Local finished just ahead: 1.34 s vs 1.38 s.
@@ -40,7 +42,7 @@ This compares two implementations, not two languages. `fcb` has a simpler HTML c
 
 Blood is pre-alpha and its TLS stack is unaudited. Use public pages only. **Cloud fallback is on by default.** `scrape` and `serve` may send the full URL to Firecrawl Cloud on retry. The examples below turn it off. Read the [safety notes](GUIDE.md#safety) before using it.
 
-Download the file for your platform and `SHA256SUMS` from [the v0.3.0 release](https://github.com/kllymx/firecrawl-blood/releases/tag/v0.3.0). No Blood compiler or API key is needed for the local demo.
+Download the file for your platform and `SHA256SUMS` from [the v0.3.1 release](https://github.com/kllymx/firecrawl-blood/releases/tag/v0.3.1). [What changed](CHANGELOG.md). No Blood compiler or API key is needed for the local demo.
 
 | Platform | File | Needs |
 |---|---|---|
@@ -79,9 +81,9 @@ export FIRECRAWL_CLOUD=off
 ./fcb scrape https://blood-lang.org --markdown
 ```
 
-You should see `fcb 0.3.0` followed by the Blood homepage as Markdown. The executable stays in this directory and does not replace `firecrawl-local`.
+You should see `fcb 0.3.1` followed by the Blood homepage as Markdown. The executable stays in this directory and does not replace `firecrawl-local`.
 
-No Windows or Intel Mac binary is available.
+There is no Windows or Intel Mac download. fcb does [build and run on Windows](GUIDE.md#windows), on x64 and ARM64.
 
 ## Try it
 
@@ -99,4 +101,4 @@ export FIRECRAWL_CLOUD=off
 
 [AGPL-3.0](LICENSE). I ported the cleaning rules and file layout from [Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/main/apps/local).
 
-Binaries include the Blood standard library and `http` package (MIT, Copyright (c) 2026 Anomaly), and Mozilla's CA certificate list (MPL-2.0, from [curl.se/ca](https://curl.se/docs/caextract.html)). Notices are in [licenses/](licenses/).
+Binaries include the Blood standard library and `http` package (MIT, Copyright (c) 2026 Anomaly), Mozilla's CA certificate list (MPL-2.0, from [curl.se/ca](https://curl.se/docs/caextract.html)), the Public Suffix List (MPL-2.0, from [publicsuffix.org](https://publicsuffix.org/list/)), and tables from the [WHATWG Encoding Standard](https://encoding.spec.whatwg.org/) (BSD 3-Clause, Copyright (c) WHATWG). Notices are in [licenses/](licenses/).

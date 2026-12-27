@@ -1,0 +1,63 @@
+namespace fcb
+
+priv fn link_md(html: str) -> str { to_markdown("<main><p>$html</p></main>", "https://e.com/d/", true).markdown }
+
+test "a link leads to http, https, mailto or tel, however its scheme is spelled" {
+    for href in ["JavaScript:alert(1)", "java&#9;script:alert(1)", "java&#10;script:alert(1)", "&#1;javascript:alert(1)", "vbscript:x", "DATA:text/html,x", "blob:https://e.com/1", "file:///etc/passwd", "ftp://e.com/x"] {
+        let p = to_markdown("<main><p>a <a href='$href'>b</a> c</p></main>", "https://e.com/d/", true)
+        assert p.markdown == "a b c"
+        assert p.links.len() == 0
+    }
+    assert link_md("<a href='HTTPS://E.com/x'>b</a>") == "[b](https://e.com/x)"
+    assert link_md("<a href='mailto:a@b.com'>b</a>") == "[b](mailto:a@b.com)"
+    assert link_md("<a href='MAILTO:a@b.com'>b</a>") == "[b](mailto:a@b.com)"
+    assert link_md("<a href='tel:+1555'>b</a>") == "[b](tel:+1555)"
+}
+
+test "links to follow and images are http or https only" {
+    let p = to_markdown("<main><p><a href='MAILTO:a@b.com'>a</a> <a href='tel:1'>b</a> <a href='/c'>c</a></p></main>", "https://e.com/", true)
+    assert p.links.len() == 1
+    assert p.links[0] == "https://e.com/c"
+    for src in ["DATA:image/png;base64,AAA", "JavaScript:alert(1)", "vbscript:x", "blob:https://e.com/1", "tel:1"] {
+        assert link_md("a <img src='$src' alt='b'> c") == "a c"
+    }
+}
+
+test "the first base counts, and one that is not http or https changes nothing" {
+    let rest = "<main><a href='x'>a</a> <a href='#f'>b</a> <img src='i.png' alt='c'></main>"
+    for href in ["JavaScript:alert(1)//", "DATA:text/html,x", "ftp://f.com/d/"] {
+        assert to_markdown("<base href='$href'>$rest", "https://e.com/d/", true).markdown == "[a](https://e.com/d/x) b ![c](https://e.com/d/i.png)"
+    }
+    let two = "<base target='_top'><base href='https://one.org/'><base href='https://two.org/'>$rest"
+    assert to_markdown(two, "https://e.com/d/", true).markdown == "[a](https://one.org/x) b ![c](https://one.org/i.png)"
+}
+
+test "a link's address cannot end the link early" {
+    assert link_md("<a href='/x)[b](javascript:alert(1)'>a</a>") == "[a](https://e.com/x%29[b]%28javascript:alert%281%29)"
+    assert link_md("<img src='/x)[b](javascript:alert(1)' alt='a'>") == "![a](https://e.com/x%29[b]%28javascript:alert%281%29)"
+    assert link_md("<a href='/?q=`|\\'>a</a>") == "[a](https://e.com/?q=%60%7C%5C)"
+    assert link_md("<a href='mailto:a b<c>@d.com?subject=x)'>a</a>") == "[a](mailto:a%20b%3Cc%3E@d.com?subject=x%29)"
+    let p = to_markdown("<main><a href='/wiki/A_(b)'>a</a></main>", "https://e.com/", true)
+    assert p.markdown == "[a](https://e.com/wiki/A_%28b%29)"
+    assert p.links[0] == "https://e.com/wiki/A_(b)"
+}
+
+test "a link's text cannot end the link early or make it an image" {
+    assert link_md("<a href='/x'>a](javascript:alert(1)) [b</a>") == "[a\\]\\(javascript:alert(1)) \\[b](https://e.com/x)"
+    assert link_md("<a href='/x'>[a]<span>(javascript:1)</span></a>") == "[[a]\\(javascript:1)](https://e.com/x)"
+    assert link_md("<a href='/x'>[a&#93;&shy;(javascript:1)</a>") == "[[a]\\(javascript:1)](https://e.com/x)"
+    assert link_md("<a href='/x'>a\\<span>](b)</span></a>") == "[a\\\\\\]\\(b)](https://e.com/x)"
+    assert link_md("<a href='/x'>C:\\</a> b") == "[C:\\\\](https://e.com/x) b"
+    let run = "\\".repeat(99)
+    assert link_md("<a href='/x'>$run</a>") == "[$run ](https://e.com/x)"
+    assert link_md("<a href='/x'>a![</a>") == "[a!\\[](https://e.com/x)"
+    assert link_md("Wow!<a href='/x'>a</a>") == "Wow\\![a](https://e.com/x)"
+    // Harmless brackets are left alone, and so is text whose link is dropped.
+    assert link_md("<a href='/x'>Talk [video]</a>") == "[Talk [video]](https://e.com/x)"
+    for href in ["#n", "javascript:x"] { assert link_md("x!<a href='$href'><i>[</i>2<i>]</i></a>") == "x!*[*2*]*" }
+}
+
+test "an image's alt text cannot end the image early" {
+    assert link_md("<img src='/x' alt='a](javascript:1) [b'>") == "![a (javascript:1)  b](https://e.com/x)"
+    assert link_md("<img src='/x' alt='[a]&#13;&#13;b\\'>") == "![a   b\\\\](https://e.com/x)"
+}

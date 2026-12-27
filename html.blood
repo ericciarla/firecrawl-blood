@@ -43,6 +43,8 @@ priv struct Conv {
     base: str = ""
     origin: str = ""
     dir: str = ""
+    /// Whether a `<base>` has been read.
+    based: bool = false
     main_only: bool = true
     want_links: bool = true
     skip: u64 = 0
@@ -366,11 +368,14 @@ priv fn plain_host_end(v: [u8], from: u64) -> u64 {
     i
 }
 
-/// Appends `href` resolved against the page; false (and nothing appended) when it is not a page
-/// link. The common shapes are joined by copying, everything else goes through `std.url`.
-priv fn push_abs(mut out: std.bytes.Bytes, c: Conv, raw: [u8]) -> bool {
+/// Appends `raw` resolved against the page; false (and nothing appended) unless it comes out as
+/// http or https, or as mailto or tel when `contact`. The common shapes are joined by copying,
+/// everything else goes through `std.url`, and only its answer says what the scheme is:
+/// `JavaScript:` and `java\tscript:` are both javascript.
+priv fn push_abs(mut out: std.bytes.Bytes, c: Conv, raw: [u8], contact: bool) -> bool {
     let v = std.bytes.trim_ascii(raw)
-    if v.len == 0 || std.bytes.starts_with(v, "javascript:") || std.bytes.starts_with(v, "mailto:") || std.bytes.starts_with(v, "data:") { return false }
+    // A shortcut, not the check: inline images are too long to parse for nothing.
+    if v.len == 0 || std.bytes.starts_with(v, "javascript:") || std.bytes.starts_with(v, "data:") { return false }
     if c.origin.len() > 0 {
         if v[0] == '/' {
             if !(v.len > 1 && v[1] == '/') && is_plain_url(v, 0) {
@@ -404,16 +409,43 @@ priv fn push_abs(mut out: std.bytes.Bytes, c: Conv, raw: [u8]) -> bool {
     }
     let t = std.text.from_utf8_lossy(v)
     let u = std.url.resolve(c.base, t) catch { std.Malformed { .. } => return false }
+    let web = u.scheme == "http" || u.scheme == "https"
+    if !web && !(contact && (u.scheme == "mailto" || u.scheme == "tel")) { return false }
     out.push_str(u.href())
     true
 }
 
-priv fn push_abs_attr(mut out: std.bytes.Bytes, c: Conv, h: [u8], v: Span) -> bool {
+priv fn push_abs_attr(mut out: std.bytes.Bytes, c: Conv, h: [u8], v: Span, contact: bool) -> bool {
     if !v.on { return false }
-    if std.bytes.find_byte(h, v.s, v.e, '&') >= v.e { return push_abs(mut out, c, h[v.s..v.e]) }
+    if std.bytes.find_byte(h, v.s, v.e, '&') >= v.e { return push_abs(mut out, c, h[v.s..v.e], contact) }
     let t = std.bytes.Bytes.new()
     push_decoded(mut t, h, v.s, v.e)
-    push_abs(mut out, c, t.view_of())
+    push_abs(mut out, c, t.view_of(), contact)
+}
+
+/// Appends a URL where markdown expects one, with whatever could end it early percent-encoded:
+/// parentheses, as in Local, and the backslashes, backticks, pipes, spaces and angle brackets that
+/// `std.url` leaves in some part of some URL.
+priv fn push_dest(mut out: std.bytes.Bytes, u: [u8]) {
+    let run: u64 = 0
+    for i in 0..u.len {
+        let b = u[i]
+        if b != '(' && b != ')' && b != '\\' && b != '`' && b != '|' && b != ' ' && b != '<' && b != '>' { continue }
+        out.push_bytes(u[run..i])
+        out.push_byte('%')
+        out.push_hex(b.to_u64(), 2, .Upper)
+        run = i + 1
+    }
+    out.push_bytes(u[run..])
+}
+
+/// Doubles a backslash left over at the end, which would escape the bracket written next. A run too
+/// long to count for every link on the page is cut off with a space.
+priv fn settle(mut out: std.bytes.Bytes) {
+    let n = out.len()
+    let i = n
+    while i > 0 && n - i < 64 && out.byte(i - 1) == '\\' { i -= 1 }
+    if n - i == 64 { out.push_byte(' ') } else if (n - i) % 2 == 1 { out.push_byte('\\') }
 }
 
 /// Sets the page URL links resolve against.
@@ -478,6 +510,53 @@ priv fn words(mut c: Conv, h: [u8], s: u64, e: u64) {
     }
 }
 
+/// Whether the link whose address starts at `hs` leads off the page. Any other keeps only its text.
+priv fn leads_away(c: Conv, hs: u64) -> bool {
+    let base: [u8] = c.base
+    let href = c.hrefs.view_range(hs, c.hrefs.len())
+    href.len > 0 && !(href.len > base.len && std.bytes.starts_with(href, base) && href[base.len] == '#')
+}
+
+/// Whether every square bracket in `h[s..e]` has its partner there too.
+priv fn balanced(h: [u8], s: u64, e: u64) -> bool {
+    let open: u64 = 0
+    for i in s..e {
+        if h[i] == '[' { open += 1 }
+        if h[i] == ']' {
+            if open == 0 { return false }
+            open -= 1
+        }
+    }
+    open == 0
+}
+
+/// Text on its way to [[words]]. Inside a link it gets a backslash wherever a bracket would end
+/// the link early or start another; balanced ones stay, as `[Talk [video]](url)` is a link.
+priv fn put_text(mut c: Conv, h: [u8], s: u64, e: u64) {
+    let n = c.href_starts.len()
+    let split = n > 0 && s < e && h[s] == '(' && last(c.out) == ']' && !c.pending_space
+    if n == 0 || (!split && std.bytes.find_byte2(h, s, e, '[', ']') >= e) || !leads_away(c, c.href_starts[n - 1]) {
+        words(mut c, h, s, e)
+        return
+    }
+    let keep = balanced(h, s, e)
+    if !c.pending_space { settle(mut c.out) }
+    let t = std.bytes.Bytes.with_capacity(e - s + 8)
+    if split { t.push_byte('\\') }
+    let run = s
+    for i in s..e {
+        if h[i] != '[' && h[i] != ']' { continue }
+        t.push_bytes(h[run..i])
+        settle(mut t)
+        if !keep { t.push_byte('\\') }
+        t.push_byte(h[i])
+        run = i + 1
+        if h[i] == ']' && run < e && h[run] == '(' { t.push_byte('\\') }
+    }
+    t.push_bytes(h[run..e])
+    words(mut c, t.view_of(), 0, t.len())
+}
+
 priv fn on_text(mut c: Conv, h: [u8], s: u64, e: u64) {
     if c.skip_depth > 0 {
         if c.skip_by_class {
@@ -492,12 +571,12 @@ priv fn on_text(mut c: Conv, h: [u8], s: u64, e: u64) {
         return
     }
     if std.bytes.find_byte(h, s, e, '&') >= e {
-        words(mut c, h, s, e)
+        put_text(mut c, h, s, e)
         return
     }
     let t = std.bytes.Bytes.with_capacity(e - s)
     push_decoded(mut t, h, s, e)
-    words(mut c, t.view_of(), 0, t.len())
+    put_text(mut c, t.view_of(), 0, t.len())
 }
 
 /// Page furniture by tag, role or label, by the rules of Firecrawl's cleaner.
@@ -621,10 +700,19 @@ priv fn is_hidden(mut c: Conv, h: [u8], t: u64, at: Attrs) -> bool {
     among(VOID, t) || among(SKIPPED, t) || !holds_code(mut c, h, t, at.after)
 }
 
+/// An image's alt text, its line breaks and brackets made spaces as in Local.
+priv fn push_alt(mut out: std.bytes.Bytes, alt: str) {
+    let a: [u8] = alt
+    let t = std.bytes.Bytes.with_capacity(a.len)
+    for b in a { t.push_byte(if b == '\n' || b == '\r' || b == '[' || b == ']' { ' ' } else { b }) }
+    out.push_bytes(std.bytes.trim_ascii(t.view_of()))
+    settle(mut out)
+}
+
 priv fn open_tag(mut c: Conv, h: [u8], t: u64, at: Attrs) {
     if t == K_A && c.want_links {
         let u = std.bytes.Bytes.new()
-        if push_abs_attr(mut u, c, h, at.href) { c.links.push(text_of(move u)) }
+        if push_abs_attr(mut u, c, h, at.href, false) { c.links.push(text_of(move u)) }
     }
     if t == K_META {
         let which = if at.name.on { at.name } else { at.property }
@@ -635,8 +723,11 @@ priv fn open_tag(mut c: Conv, h: [u8], t: u64, at: Attrs) {
         return
     }
     if t == K_BASE {
+        // As in a browser, the first one with an href counts, even when it is no use.
+        if c.based || !at.href.on { return }
+        c.based = true
         let u = std.bytes.Bytes.new()
-        if push_abs_attr(mut u, c, h, at.href) { set_base(mut c, text_of(move u)) }
+        if push_abs_attr(mut u, c, h, at.href, false) { set_base(mut c, text_of(move u)) }
         return
     }
     if c.skip_depth > 0 {
@@ -668,11 +759,19 @@ priv fn open_tag(mut c: Conv, h: [u8], t: u64, at: Attrs) {
     }
     if t == K_DIV || t == K_P { block_break(mut c); return }
     if t == K_A {
-        emit(mut c, "[")
-        c.href_starts.push(c.hrefs.len())
+        let hs = c.hrefs.len()
+        c.href_starts.push(hs)
         let hrefs = std.mem.replace<std.bytes.Bytes>(mut c.hrefs, std.bytes.Bytes.new())
-        let _ = push_abs_attr(mut hrefs, c, h, at.href)
+        let _ = push_abs_attr(mut hrefs, c, h, at.href, true)
         c.hrefs = move hrefs
+        let l = last(c.out)
+        if (l == '!' || l == '\\') && !c.pending_space && leads_away(c, hs) {
+            // Right before the bracket, "Wow!" would make this an image and a backslash no link.
+            if l == '!' { c.out.truncate(c.out.len() - 1) }
+            settle(mut c.out)
+            if l == '!' { c.out.push_str("\\!") }
+        }
+        emit(mut c, "[")
         c.link_starts.push(c.out.len())
         return
     }
@@ -713,12 +812,12 @@ priv fn open_tag(mut c: Conv, h: [u8], t: u64, at: Attrs) {
     }
     if t == K_IMG {
         let u = std.bytes.Bytes.new()
-        if push_abs_attr(mut u, c, h, at.src) {
-            let alt = if at.alt.on { value(h, at.alt).trim().replace("\n", " ") } else { "" }
+        if push_abs_attr(mut u, c, h, at.src, false) {
+            if !c.pending_space { settle(mut c.out) }
             emit(mut c, "![")
-            c.out.push_str(alt)
+            if at.alt.on { push_alt(mut c.out, value(h, at.alt)) }
             c.out.push_str("](")
-            c.out.push_bytes(u.view_of())
+            push_dest(mut c.out, u.view_of())
             c.out.push_byte(')')
         }
         return
@@ -772,15 +871,13 @@ priv fn close_link(mut c: Conv) {
     if c.link_starts.len() == 0 { return }
     let start = c.link_starts.pop() ?? 0
     let hs = c.href_starts.pop() ?? 0
-    let base: [u8] = c.base
     let href = c.hrefs.view_range(hs, c.hrefs.len())
-    let same_page = href.len > base.len && std.bytes.starts_with(href, base) && href[base.len] == '#'
     let o = c.out.view_of()
     let s = start
     let e = o.len
     while s < e && std.text.is_ascii_space(o[s]) { s += 1 }
     while e > s && std.text.is_ascii_space(o[e - 1]) { e -= 1 }
-    let inert = href.len == 0 || same_page
+    let inert = !leads_away(c, hs)
     if s == e || (inert && says_skip(o, s, e)) {
         c.out.truncate(start - 1)
     } else if inert {
@@ -789,8 +886,9 @@ priv fn close_link(mut c: Conv) {
     } else {
         if s > start { c.out.copy_within(start, s, e - s) }
         c.out.truncate(start + e - s)
+        settle(mut c.out)
         c.out.push_str("](")
-        c.out.push_bytes(href)
+        push_dest(mut c.out, href)
         c.out.push_byte(')')
     }
     c.hrefs.truncate(hs)
@@ -1099,7 +1197,7 @@ priv fn strip_edges(move md: std.bytes.Bytes) -> std.bytes.Bytes {
     out
 }
 
-pub fn strip_edge_link_blocks(md: str) -> str {
+priv fn strip_edge_link_blocks(md: str) -> str {
     let b = std.bytes.Bytes.with_capacity(md.len())
     b.push_str(md)
     text_of(strip_edges(move b))

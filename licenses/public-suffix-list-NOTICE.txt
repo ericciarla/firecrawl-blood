@@ -1,0 +1,11 @@
+fcb includes the Public Suffix List, https://publicsuffix.org/list/
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+The licence is in MPL-2.0.txt. The source form is suffixes.blood in
+https://github.com/kllymx/firecrawl-blood, which tools/mksuffixes.py makes from
+https://publicsuffix.org/list/public_suffix_list.dat: the same rules, without
+the comments and the bare top-level domains, grouped by parent domain and with
+Unicode names in punycode.
