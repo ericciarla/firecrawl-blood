@@ -31,3 +31,33 @@ test "the first base counts, and one that is not http or https changes nothing" 
     let two = "<base target='_top'><base href='https://one.org/'><base href='https://two.org/'>$rest"
     assert to_markdown(two, "https://e.com/d/", true).markdown == "[a](https://one.org/x) b ![c](https://one.org/i.png)"
 }
+
+test "a link's address cannot end the link early" {
+    assert link_md("<a href='/x)[b](javascript:alert(1)'>a</a>") == "[a](https://e.com/x%29[b]%28javascript:alert%281%29)"
+    assert link_md("<img src='/x)[b](javascript:alert(1)' alt='a'>") == "![a](https://e.com/x%29[b]%28javascript:alert%281%29)"
+    assert link_md("<a href='/?q=`|\\'>a</a>") == "[a](https://e.com/?q=%60%7C%5C)"
+    assert link_md("<a href='mailto:a b<c>@d.com?subject=x)'>a</a>") == "[a](mailto:a%20b%3Cc%3E@d.com?subject=x%29)"
+    let p = to_markdown("<main><a href='/wiki/A_(b)'>a</a></main>", "https://e.com/", true)
+    assert p.markdown == "[a](https://e.com/wiki/A_%28b%29)"
+    assert p.links[0] == "https://e.com/wiki/A_(b)"
+}
+
+test "a link's text cannot end the link early or make it an image" {
+    assert link_md("<a href='/x'>a](javascript:alert(1)) [b</a>") == "[a\\]\\(javascript:alert(1)) \\[b](https://e.com/x)"
+    assert link_md("<a href='/x'>[a]<span>(javascript:1)</span></a>") == "[[a]\\(javascript:1)](https://e.com/x)"
+    assert link_md("<a href='/x'>[a&#93;&shy;(javascript:1)</a>") == "[[a]\\(javascript:1)](https://e.com/x)"
+    assert link_md("<a href='/x'>a\\<span>](b)</span></a>") == "[a\\\\\\]\\(b)](https://e.com/x)"
+    assert link_md("<a href='/x'>C:\\</a> b") == "[C:\\\\](https://e.com/x) b"
+    let run = "\\".repeat(99)
+    assert link_md("<a href='/x'>$run</a>") == "[$run ](https://e.com/x)"
+    assert link_md("<a href='/x'>a![</a>") == "[a!\\[](https://e.com/x)"
+    assert link_md("Wow!<a href='/x'>a</a>") == "Wow\\![a](https://e.com/x)"
+    // Harmless brackets are left alone, and so is text whose link is dropped.
+    assert link_md("<a href='/x'>Talk [video]</a>") == "[Talk [video]](https://e.com/x)"
+    for href in ["#n", "javascript:x"] { assert link_md("x!<a href='$href'><i>[</i>2<i>]</i></a>") == "x!*[*2*]*" }
+}
+
+test "an image's alt text cannot end the image early" {
+    assert link_md("<img src='/x' alt='a](javascript:1) [b'>") == "![a (javascript:1)  b](https://e.com/x)"
+    assert link_md("<img src='/x' alt='[a]&#13;&#13;b\\'>") == "![a   b\\\\](https://e.com/x)"
+}
