@@ -1,0 +1,111 @@
+namespace fcb
+
+test "sites that share a public suffix are different sites" {
+    for h in ["facebook.github.io", "a.pages.dev", "b.web.id", "c.sch.id", "d.vercel.app", "e.co.uk", "f.s3.amazonaws.com"] {
+        assert site_domain(h) == h
+        assert site_domain("docs.$h") == h
+    }
+    assert site_domain("docs.example.com") == "example.com"
+    assert site_domain("github.io") == "github.io"
+    assert site_domain("www.gov.uk") == site_domain("gov.uk")
+    assert site_domain("localhost") == "localhost"
+    assert site_domain("10.0.0.1") == "10.0.0.1"
+}
+
+test "map keeps to the start page's site where many share a suffix" {
+    let routes: Vec<http.StubRoute> = [
+        page_route("/robots.txt", "Sitemap: https://meta.github.io/theirs.xml\n"),
+        page_route("/theirs.xml", "<urlset><url><loc>https://facebook.github.io/from-theirs</loc></url></urlset>"),
+        page_route("/sitemap.xml", "<urlset><url><loc>https://facebook.github.io/a</loc></url><url><loc>https://meta.github.io/b</loc></url></urlset>"),
+        page_route("/", "<main><p>Home</p><a href=\"/c\">c</a><a href=\"https://docs.facebook.github.io/d\">d</a><a href=\"https://meta.github.io/e\">e</a></main>"),
+    ]
+    provide { http.Client.Stub(http.ClientStubConfig { routes, default_reply: .Some(.Ok { status: 404 }) }), Direct } {
+        let links = map_site("https://facebook.github.io/", 100, "")
+        assert links == ["https://facebook.github.io/a", "https://facebook.github.io/", "https://facebook.github.io/c", "https://docs.facebook.github.io/d"]
+    }
+}
+
+/// A host and its registrable domain, `-` for none: the list's own tests, which are in the public domain,
+/// https://github.com/publicsuffix/list/blob/main/tests/test_psl.txt. Hosts that start with a dot are left out.
+priv const CASES: str = "COM -
+example.COM example.com
+WwW.example.COM example.com
+example -
+example.example example.example
+b.example.example example.example
+a.b.example.example example.example
+biz -
+domain.biz domain.biz
+b.domain.biz domain.biz
+a.b.domain.biz domain.biz
+com -
+example.com example.com
+b.example.com example.com
+a.b.example.com example.com
+uk.com -
+example.uk.com example.uk.com
+b.example.uk.com example.uk.com
+a.b.example.uk.com example.uk.com
+test.ac test.ac
+mm -
+c.mm -
+b.c.mm b.c.mm
+a.b.c.mm b.c.mm
+jp -
+test.jp test.jp
+www.test.jp test.jp
+ac.jp -
+test.ac.jp test.ac.jp
+www.test.ac.jp test.ac.jp
+kyoto.jp -
+test.kyoto.jp test.kyoto.jp
+ide.kyoto.jp -
+b.ide.kyoto.jp b.ide.kyoto.jp
+a.b.ide.kyoto.jp b.ide.kyoto.jp
+c.kobe.jp -
+b.c.kobe.jp b.c.kobe.jp
+a.b.c.kobe.jp b.c.kobe.jp
+city.kobe.jp city.kobe.jp
+www.city.kobe.jp city.kobe.jp
+ck -
+test.ck -
+b.test.ck b.test.ck
+a.b.test.ck b.test.ck
+www.ck www.ck
+www.www.ck www.ck
+us -
+test.us test.us
+www.test.us test.us
+ak.us -
+test.ak.us test.ak.us
+www.test.ak.us test.ak.us
+k12.ak.us -
+test.k12.ak.us test.k12.ak.us
+www.test.k12.ak.us test.k12.ak.us
+食狮.com.cn 食狮.com.cn
+食狮.公司.cn 食狮.公司.cn
+www.食狮.公司.cn 食狮.公司.cn
+shishi.公司.cn shishi.公司.cn
+公司.cn -
+食狮.中国 食狮.中国
+www.食狮.中国 食狮.中国
+shishi.中国 shishi.中国
+中国 -
+xn--85x722f.com.cn xn--85x722f.com.cn
+xn--85x722f.xn--55qx5d.cn xn--85x722f.xn--55qx5d.cn
+www.xn--85x722f.xn--55qx5d.cn xn--85x722f.xn--55qx5d.cn
+shishi.xn--55qx5d.cn shishi.xn--55qx5d.cn
+xn--55qx5d.cn -
+xn--85x722f.xn--fiqs8s xn--85x722f.xn--fiqs8s
+www.xn--85x722f.xn--fiqs8s xn--85x722f.xn--fiqs8s
+shishi.xn--fiqs8s shishi.xn--fiqs8s
+xn--fiqs8s -"
+
+test "the Public Suffix List's own cases" {
+    for line in CASES.lines() {
+        let c = line.split(" ")
+        let host = std.url.parse("https://${c[0]}/")?.host
+        let want = if c[1] == "-" { "" } else { std.url.parse("https://${c[1]}/")?.host }
+        assert registrable(host) == want
+    }
+}

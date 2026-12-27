@@ -9,24 +9,15 @@ pub fn host_key(u: str) -> str {
     if h.starts_with("www.") { h[4..].clone() } else { h }
 }
 
-/// The registrable domain, approximated without a public-suffix list: the last two labels, or
-/// three under a two-letter country code with a generic second level (co.uk, com.au).
+/// The site a host is on, by the Public Suffix List: docs.example.co.uk is on example.co.uk, and each
+/// someone.github.io is a site of its own.
 pub fn site_domain(host: str) -> str {
     // An address has no domain: 10.0.0.1 and 8.0.0.1 are not neighbours.
     if !(http.parse_ip(host) is .None) { return host.clone() }
-    let labels = host.split(".")
-    let n = labels.len()
-    if n <= 2 { return host.clone() }
-    let tld = labels[n - 1].clone()
-    let sld = labels[n - 2].clone()
-    let generic = sld == "co" || sld == "com" || sld == "org" || sld == "net" || sld == "ac" || sld == "gov" || sld == "edu" || sld == "ne" || sld == "or"
-    let keep: u64 = if tld.len() == 2 && generic { 3 } else { 2 }
-    let out = ""
-    for i in (n - keep)..n {
-        if out.len() > 0 { out.push(".") }
-        out.push(labels[i])
-    }
-    out
+    let d = registrable(host)
+    if d.len() == 0 { return host.clone() }
+    // host_key drops a leading "www.", also where it is the domain itself: www.gov.uk.
+    if d.starts_with("www.") { d[4..].clone() } else { d }
 }
 
 /// No fragment, and no trailing slash except on the root.
@@ -260,7 +251,8 @@ pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64) -> Vec<str> needs { 
 pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web } {
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return [] }
     let origin = seed.origin()
-    let domain = site_domain(host_key(start))
+    let home = host_key(start)
+    let domain = site_domain(home)
     let robots = load_robots(origin)
     let candidates = sitemap_urls(origin, robots.sitemaps, limit * 2)
     let r = fetch(start, 30_000) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => http.ClientResponse { status: 0 } }
@@ -275,7 +267,8 @@ pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web } {
     let out: Vec<str> = []
     for c in candidates {
         if !(c.starts_with("http://") || c.starts_with("https://")) { continue }
-        if site_domain(host_key(c)) != domain { continue }
+        let host = host_key(c)
+        if host != home && site_domain(host) != domain { continue }
         let key = canonical(c)
         if key.len() == 0 { continue }
         if needle.len() > 0 && !std.text.lower(key).contains(needle) { continue }
