@@ -39,7 +39,7 @@ priv struct Args {
 priv fn num_flag(mut a: Args, flag: str, text: str, max: u64) -> u64 {
     let n = std.num.parse_u64(text) catch {
         std.Overflow { .. } => return max,
-        _ => { if a.bad.len() == 0 { a.bad = "$flag $text: not a number" }; return 0 }
+        std.Malformed { .. } => { if a.bad.len() == 0 { a.bad = "$flag $text: not a number" }; return 0 }
     }
     std.num.min(n, max)
 }

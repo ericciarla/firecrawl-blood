@@ -86,8 +86,7 @@ priv fn hex_val(b: u8) -> u64 {
 /// One spelling for a path or a rule (RFC 9309 §2.2.2): `%7E` becomes `~`, `é` and `%c3%a9` become
 /// `%C3%A9`. `*` stays as it is in a rule, where it is a wildcard; elsewhere it is a character.
 pub fn robots_form(s: str, rule: bool) -> str {
-    let digits = "0123456789ABCDEF"
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
     while i < s.len() {
         let b = s.byte(i)
@@ -100,12 +99,11 @@ pub fn robots_form(s: str, rule: bool) -> str {
         }
         i += if coded { 3 } else { 1 }
         if (coded && !unreserved(v.to_u8())) || v <= 32 || v >= 128 || (v < 128 && url_coded(v.to_u8())) || v == 36 || (!rule && v == 42) {
-            out.push("%")
-            out.push_byte(digits.byte(v / 16))
-            out.push_byte(digits.byte(v % 16))
+            out.push_byte('%')
+            out.push_hex(v, 2, .Upper)
         } else { out.push_byte(v.to_u8()) }
     }
-    out
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// A rule in that spelling. Only a `$` at its very end is an anchor.
@@ -228,7 +226,7 @@ priv fn fetch_sitemap(url: str, domain: str) -> Option<http.ClientResponse> need
     for _ in 0..(HOPS_MAX + 1) {
         let u = std.url.parse(at) catch { std.Malformed { .. } => return .None }
         if !(u.scheme == "http" || u.scheme == "https") || site_domain(host_key(at)) != domain { return .None }
-        let r = Web.send(request(at, 15_000), false) catch { _ => return .None }
+        let r = Web.send(request(at, 15_000), false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
         if r.is_ok() { return .Some(r) }
         if r.status < 300 || r.status >= 400 { return .None }
         at = (std.url.resolve(at, r.header("Location") ?? "") catch { std.Malformed { .. } => return .None }).href()
