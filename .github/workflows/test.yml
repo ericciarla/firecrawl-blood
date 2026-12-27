@@ -37,6 +37,7 @@ jobs:
             sha256: 4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2
             exe: .exe
             build: --target aarch64-pc-windows-msvc
+    name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
@@ -59,7 +60,7 @@ jobs:
           sum=$(command -v sha256sum || echo "shasum -a 256")
           echo "$SHA256  $FILE" | $sum -c -
           if [[ $FILE == *.zip ]]; then
-            unzip -q "$FILE"
+            "$SYSTEMROOT/System32/tar.exe" -xf "$FILE"
             cygpath -w "$PWD/bin" >> "$GITHUB_PATH"
           else
             tar xzf "$FILE"
