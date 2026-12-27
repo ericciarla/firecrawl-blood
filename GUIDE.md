@@ -60,21 +60,20 @@ The cloud request includes the full URL (including query parameters), Markdown f
 - **No JavaScript rendering, PDFs or Office files locally.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
 - **The HTML-to-markdown converter is a streaming tag scanner, not a WHATWG tree builder.** That is a large part of why it is fast. It keeps a little more boilerplate than Local on some sites, leaves a few rarer named entities (`&zcaron;`, `&dstrok;`) undecoded, and slows down on absurd nesting (20,000 nested lists took 1.3 s).
 - **Pre-alpha everything.** Blood changes weekly, has no package registry, and its TLS has had no audit.
-- `blood lint` reports swallowed-error warnings (best-effort fallbacks that drop an error on purpose).
 
 ## Build from source
 
-You need Clang 16 or newer (Xcode's command line tools on macOS). From the repository root, download and review the [Blood installer](https://github.com/anomalyco/blood/blob/aca318dd3399d2e5fd63f1c4ac201eb34419c615/tools/install/install.sh) before running it.
+You need Clang 16 or newer (Xcode's command line tools on macOS). From the repository root, download and review the [Blood installer](https://github.com/anomalyco/blood/blob/41b020de0f8213cccfbd1d538d937ca0eb4b9c1a/tools/install/install.sh) before running it.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/aca318dd3399d2e5fd63f1c4ac201eb34419c615/tools/install/install.sh
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/41b020de0f8213cccfbd1d538d937ca0eb4b9c1a/tools/install/install.sh
 ```
 
 ```sh
-sh install.sh --version 0.0.20          # about 230 MB in ~/.blood
+sh install.sh --version 0.0.24          # about 230 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
-blood pkg fetch     # the http package, pinned to v0.0.20 in package.lock
+blood pkg fetch     # the http package, pinned to v0.0.24 in package.lock
 blood test          # ok ... passed=22 failed=0
 blood build         # writes ./fcb (optimized; about 4 s on an M5 Max, 36 s on a 4-core VM)
 ```
