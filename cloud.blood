@@ -36,8 +36,7 @@ pub fn cloud_cfg() -> CloudCfg needs { std.sys.Env } {
 priv const PRIVATE_ENDINGS: [str; 9] = [".localhost", ".local", ".internal", ".home.arpa", ".lan", ".home", ".corp", ".intranet", ".private"]
 
 /// Whether only this machine or its network knows the host of `url`: a private address, a name that
-/// leads to one, or a name that public DNS cannot have. Such a URL is no use to the cloud, and none
-/// of its business.
+/// leads to one, or a name that public DNS cannot have. Such a URL is none of the cloud's business.
 pub fn is_private_url(url: str) -> bool needs { http.HostLookup } {
     let u = std.url.parse(url) catch { std.Malformed { .. } => return true }
     let host = host_name(u.host)

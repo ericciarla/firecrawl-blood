@@ -237,13 +237,14 @@ pub fn load_robots(origin: str) -> Robots needs { Web } {
     parse_robots(body_text(mut r) ?? "")
 }
 
-/// A sitemap, as long as it and its redirects stay on the site: a stranger's robots.txt does not
-/// choose what else this machine asks for.
-priv fn fetch_sitemap(url: str, domain: str) -> Option<http.ClientResponse> needs { Web } {
+/// A sitemap. One on another site, such as a CDN, is read only over https and never from a private
+/// address, so that a stranger's robots.txt cannot poke at this network.
+priv fn fetch_sitemap(url: str, domain: str) -> Option<http.ClientResponse> needs { Web, http.HostLookup } {
     let at = url.clone()
     for _ in 0..(HOPS_MAX + 1) {
         let u = std.url.parse(at) catch { std.Malformed { .. } => return .None }
-        if !(u.scheme == "http" || u.scheme == "https") || site_domain(host_key(at)) != domain { return .None }
+        if u.scheme != "http" && u.scheme != "https" { return .None }
+        if site_domain(host_key(at)) != domain && (u.scheme != "https" || is_private_url(at)) { return .None }
         let r = Web.send(request(at, 15_000), false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
         if r.is_ok() { return .Some(r) }
         if r.status < 300 || r.status >= 400 { return .None }
@@ -253,7 +254,7 @@ priv fn fetch_sitemap(url: str, domain: str) -> Option<http.ClientResponse> need
 }
 
 /// URLs from the site's sitemaps, following sitemap indexes, up to `cap`.
-pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64) -> Vec<str> needs { Web } {
+pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64) -> Vec<str> needs { Web, http.HostLookup } {
     let domain = site_domain(host_key(origin))
     let queue: Vec<str> = extra.clone()
     queue.push("$origin/sitemap.xml")
@@ -275,7 +276,7 @@ pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64) -> Vec<str> needs { 
 }
 
 /// URLs from the site's sitemaps plus the links on the start page, subdomains included.
-pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web } {
+pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web, http.HostLookup } {
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return [] }
     let origin = seed.origin()
     let home = host_key(start)
@@ -498,7 +499,7 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
 
 /// Crawls from `start` with `o.concurrency` workers. Each one fetches a page, converts it on its
 /// own thread and queues the links it finds. Pages come back in the order they were queued.
-pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, std.tasks.Tasks } {
+pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.HostLookup, std.tasks.Tasks } {
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return CrawlOutcome { errors: ["bad url $start"] } }
     let origin = seed.origin()
     let robots = if o.ignore_robots { Robots {} } else { load_robots(origin) }

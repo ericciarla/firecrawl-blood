@@ -150,7 +150,7 @@ priv fn cmd_scrape(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, s
     if failed { 1 } else { 0 }
 }
 
-priv fn cmd_map(a: Args) -> u8 needs { Web, std.sys.Stdio } {
+priv fn cmd_map(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio } {
     let limit = if a.limit == 0 { 5000 } else { a.limit }
     let links = map_site(a.targets[0], limit, a.search)
     say("{\"success\":true,\"links\":[")
@@ -162,7 +162,7 @@ priv fn cmd_map(a: Args) -> u8 needs { Web, std.sys.Stdio } {
     0
 }
 
-priv fn cmd_crawl(a: Args) -> u8 needs { Web, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let o = CrawlOpts {
         limit: if a.limit == 0 { 100 } else { a.limit },
         max_depth: a.max_depth,
