@@ -59,7 +59,7 @@ pub fn page_of(body: str, ctype: str, url: str, main_only: bool, want_links: boo
 }
 
 /// Scrapes `url` here, and through Firecrawl cloud when this machine was refused and `cloud` is on.
-pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -> Scraped needs { Web } {
+pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -> Scraped needs { Web, http.HostLookup } {
     let local_err = ""
     let r = fetch(url, timeout_ms) catch {
         e => {
@@ -101,12 +101,13 @@ pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -
                 source: "local",
             }
         } else {
-            local_err = "$ctype is not parsed on this machine (Firecrawl Local parses PDFs and Office files; fcb hands them to Firecrawl cloud)"
+            local_err = "$ctype is not parsed on this machine (Firecrawl Local parses PDFs and Office files; fcb hands them to Firecrawl cloud, unless the address is private)"
             blocked = true
         }
     }
     let cloud_err = ""
-    if blocked && cloud.on {
+    let private = blocked && is_private_url(url)
+    if blocked && cloud.on && !private {
         let c = cloud_scrape(url, main_only, cloud)
         if c.ok {
             return Scraped {
@@ -124,7 +125,7 @@ pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -
         if blocked {
             let w = "This site did not serve the page to this machine (status $status), so the content is missing or is a bot check."
             if cloud_err.len() > 0 { w = "$w Firecrawl cloud did not fetch it either. $cloud_err" }
-            else if !cloud.on { w = "$w Firecrawl cloud can fetch pages like this when FIRECRAWL_CLOUD is auto." }
+            else if !cloud.on && !private { w = "$w Firecrawl cloud can fetch pages like this when FIRECRAWL_CLOUD is auto." }
             doc.warning = w
         }
         return doc

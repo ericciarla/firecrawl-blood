@@ -32,6 +32,34 @@ pub fn cloud_cfg() -> CloudCfg needs { std.sys.Env } {
     CloudCfg { on, base, key: env_or("FIRECRAWL_API_KEY", "") }
 }
 
+/// Endings that public DNS does not have, so a name with one can only be from this network.
+priv const PRIVATE_ENDINGS: [str; 9] = [".localhost", ".local", ".internal", ".home.arpa", ".lan", ".home", ".corp", ".intranet", ".private"]
+
+/// Whether only this machine or its network knows the host of `url`: a private address, a name that
+/// leads to one, or a name that public DNS cannot have. Such a URL is no use to the cloud, and none
+/// of its business.
+pub fn is_private_url(url: str) -> bool needs { http.HostLookup } {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return true }
+    let host = host_name(u.host)
+    let bare = std.text.trim_matches(host, "[]")
+    if !(http.parse_ip(bare) is .None) { return http.is_private(bare) }
+    if !host.contains(".") { return true }
+    for end in PRIVATE_ENDINGS { if host.ends_with(end) { return true } }
+    let found = http.HostLookup.resolve(host) catch { e => return e is http.FetchError.PrivateAddress { .. } }
+    for a in found { if http.is_private(a) && !stands_for_public(a) { return true } }
+    false
+}
+
+/// Addresses that some networks answer for public names: 198.18.0.0/15 by proxies that hand out one
+/// for every name, 64:ff9b::/96 where IPv6 is translated to IPv4.
+priv fn stands_for_public(addr: str) -> bool {
+    match http.parse_ip(addr) {
+        Option.Some { value: http.Ip.V4 { addr } } => (addr >> 17) == 0x6309,
+        Option.Some { value: http.Ip.V6 { hi, lo } } => hi == 0x0064ff9b00000000 && (lo >> 32) == 0,
+        .None => false,
+    }
+}
+
 /// `obj` (a JSON object) with a "source" member added.
 pub fn with_source(obj: str, source: str) -> str {
     let t = obj.trim()

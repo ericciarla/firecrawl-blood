@@ -179,3 +179,37 @@ test "an address is a site of its own" {
     assert site_domain("10.0.0.1") == "10.0.0.1"
     assert site_domain("a.b.co.uk") == "b.co.uk"
 }
+
+/// A resolver that knows a few names. `split` has a public address too.
+priv layer Names: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "wiki.example.com" { return ["10.1.2.3"] }
+        if host == "split.example.com" { return ["93.184.215.14", "fd00::1"] }
+        if host == "metadata.example.com" { fail http.FetchError.PrivateAddress { host: host.clone(), addr: "link-local or metadata" } }
+        if host == "proxied.example.com" { return ["198.18.0.7"] }
+        if host == "translated.example.com" { return ["64:ff9b::5db8:d70e"] }
+        if host == "gone.example.com" { fail http.FetchError.NoAddress { host: host.clone() } }
+        ["93.184.215.14"]
+    }
+}
+
+test "a URL that only this network knows is never sent to the cloud" {
+    let cloud: http.StubRoute = http.StubRoute { matcher: .Exact { path: "/v2/scrape" }, reply: .Ok { status: 200, body: std.bytes.of_str("{\"data\":{\"markdown\":\"from the cloud\"}}") } }
+    let refused: http.StubReply = .Ok { status: 401, body: std.bytes.of_str("<p>Sign in</p>") }
+    let down: http.StubReply = .Err { kind: .Tls { kind: .Expired, detail: "" } }
+    for reply in [refused, down] {
+        provide { Names, http.Client.Stub(http.ClientStubConfig { routes: [cloud.clone()], default_reply: .Some(reply.clone()) }), Direct } {
+            for u in [
+                "http://127.0.0.1:3000/x", "http://2130706433/", "http://10.0.0.8/", "http://192.168.1.1/", "http://100.64.0.1/", "http://[::1]/", "http://[fd00::1]/", "http://[::ffff:10.0.0.1]/", "http://169.254.169.254/",
+                "http://localhost:3000/", "http://LOCALHOST./", "http://wiki/", "http://app.localhost/", "http://printer.local/", "http://db.internal/", "http://nas.home.arpa/", "http://box.lan./",
+                "https://wiki.example.com/", "https://split.example.com/", "https://metadata.example.com/",
+            ] {
+                let s = scrape_url(u, true, 1000, CloudCfg {})
+                assert !s.data_json.contains("from the cloud") && !s.warning.contains("cloud") && !s.error.contains("cloud")
+            }
+            for u in ["https://example.com/", "http://93.184.215.14/", "http://[2606:4700::1111]/", "https://proxied.example.com/", "https://translated.example.com/", "https://gone.example.com/", "https://local.example.com/"] {
+                assert scrape_url(u, true, 1000, CloudCfg {}).markdown == "from the cloud"
+            }
+        }
+    }
+}

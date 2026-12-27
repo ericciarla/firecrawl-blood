@@ -13,7 +13,7 @@ usage:
 
 Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried
 through Firecrawl cloud, as Firecrawl Local does. FIRECRAWL_CLOUD=off turns that off;
-FIRECRAWL_API_KEY uses your account instead of the keyless tier.
+FIRECRAWL_API_KEY uses your account instead of the keyless tier. Private addresses are never sent.
 "
 
 priv struct Args {
@@ -122,7 +122,7 @@ pub fn envelope(s: Scraped) -> str {
     out
 }
 
-priv fn cmd_scrape(a: Args) -> u8 needs { Web, std.sys.Stdio, std.sys.Env } {
+priv fn cmd_scrape(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Env } {
     let cloud = cloud_cfg()
     let failed = false
     let parts: Vec<str> = []
@@ -225,7 +225,7 @@ priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-priv fn run(a: Args) -> u8 needs { Web, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return 0 }
     if a.cmd.len() == 0 || a.cmd == "help" || a.cmd == "--help" || a.cmd == "-h" { say(HELP); return 0 }
     if a.bad.len() > 0 { std.sys.Stdio.eprintln(a.bad); say(HELP); return 2 }
