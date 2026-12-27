@@ -68,18 +68,18 @@ fcb doesn't send these to the cloud: a private, loopback or link-local address, 
 
 ## Build from source
 
-You need Clang 16 or newer (Xcode's command line tools on macOS). From the repository root, download and review the [Blood installer](https://github.com/anomalyco/blood/blob/41b020de0f8213cccfbd1d538d937ca0eb4b9c1a/tools/install/install.sh) before running it.
+You need Clang 16 or newer (Xcode's command line tools on macOS). From the repository root, download and review the [Blood installer](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/tools/install/install.sh) before running it.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/41b020de0f8213cccfbd1d538d937ca0eb4b9c1a/tools/install/install.sh
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/427981f4d5a53da52eaa1f70b75170bd23c2de46/tools/install/install.sh
 ```
 
 ```sh
-sh install.sh --version 0.0.24          # about 240 MB in ~/.blood
+sh install.sh --version 0.0.25          # about 240 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
-blood pkg fetch     # the http package, pinned to v0.0.24 in package.lock
-blood test          # ok ... passed=43 failed=0
+blood pkg fetch     # the http and html packages, pinned to v0.0.25 in package.lock
+blood test          # ok ... passed=50 failed=0
 blood build         # writes ./fcb (optimized; about 6 s on an M5 Max, 22 s on a 4-core VM)
 ```
 
@@ -87,7 +87,7 @@ On a pre-Haswell x86-64 CPU, build with `BLOOD_CPU=generic blood build`.
 
 ### Windows
 
-Blood calls its own Windows support experimental. Install it with [its Windows notes](https://github.com/anomalyco/blood/blob/41b020de0f8213cccfbd1d538d937ca0eb4b9c1a/docs/windows-bootstrap.md#install-it), which also list the LLVM and Visual Studio parts it needs. Then, from the repository root:
+Blood calls its own Windows support experimental. Install it with [its Windows notes](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/docs/windows-bootstrap.md#install-it), which also list the LLVM and Visual Studio parts it needs. Then, from the repository root:
 
 ```powershell
 blood pkg fetch
