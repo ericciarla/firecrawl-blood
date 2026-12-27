@@ -43,6 +43,8 @@ priv struct Conv {
     base: str = ""
     origin: str = ""
     dir: str = ""
+    /// Whether a `<base>` has been read.
+    based: bool = false
     main_only: bool = true
     want_links: bool = true
     skip: u64 = 0
@@ -366,11 +368,14 @@ priv fn plain_host_end(v: [u8], from: u64) -> u64 {
     i
 }
 
-/// Appends `href` resolved against the page; false (and nothing appended) when it is not a page
-/// link. The common shapes are joined by copying, everything else goes through `std.url`.
-priv fn push_abs(mut out: std.bytes.Bytes, c: Conv, raw: [u8]) -> bool {
+/// Appends `raw` resolved against the page; false (and nothing appended) unless it comes out as
+/// http or https, or as mailto or tel when `contact`. The common shapes are joined by copying,
+/// everything else goes through `std.url`, and only its answer says what the scheme is:
+/// `JavaScript:` and `java\tscript:` are both javascript.
+priv fn push_abs(mut out: std.bytes.Bytes, c: Conv, raw: [u8], contact: bool) -> bool {
     let v = std.bytes.trim_ascii(raw)
-    if v.len == 0 || std.bytes.starts_with(v, "javascript:") || std.bytes.starts_with(v, "mailto:") || std.bytes.starts_with(v, "data:") { return false }
+    // A shortcut, not the check: inline images are too long to parse for nothing.
+    if v.len == 0 || std.bytes.starts_with(v, "javascript:") || std.bytes.starts_with(v, "data:") { return false }
     if c.origin.len() > 0 {
         if v[0] == '/' {
             if !(v.len > 1 && v[1] == '/') && is_plain_url(v, 0) {
@@ -404,16 +409,18 @@ priv fn push_abs(mut out: std.bytes.Bytes, c: Conv, raw: [u8]) -> bool {
     }
     let t = std.text.from_utf8_lossy(v)
     let u = std.url.resolve(c.base, t) catch { std.Malformed { .. } => return false }
+    let web = u.scheme == "http" || u.scheme == "https"
+    if !web && !(contact && (u.scheme == "mailto" || u.scheme == "tel")) { return false }
     out.push_str(u.href())
     true
 }
 
-priv fn push_abs_attr(mut out: std.bytes.Bytes, c: Conv, h: [u8], v: Span) -> bool {
+priv fn push_abs_attr(mut out: std.bytes.Bytes, c: Conv, h: [u8], v: Span, contact: bool) -> bool {
     if !v.on { return false }
-    if std.bytes.find_byte(h, v.s, v.e, '&') >= v.e { return push_abs(mut out, c, h[v.s..v.e]) }
+    if std.bytes.find_byte(h, v.s, v.e, '&') >= v.e { return push_abs(mut out, c, h[v.s..v.e], contact) }
     let t = std.bytes.Bytes.new()
     push_decoded(mut t, h, v.s, v.e)
-    push_abs(mut out, c, t.view_of())
+    push_abs(mut out, c, t.view_of(), contact)
 }
 
 /// Sets the page URL links resolve against.
@@ -624,7 +631,7 @@ priv fn is_hidden(mut c: Conv, h: [u8], t: u64, at: Attrs) -> bool {
 priv fn open_tag(mut c: Conv, h: [u8], t: u64, at: Attrs) {
     if t == K_A && c.want_links {
         let u = std.bytes.Bytes.new()
-        if push_abs_attr(mut u, c, h, at.href) { c.links.push(text_of(move u)) }
+        if push_abs_attr(mut u, c, h, at.href, false) { c.links.push(text_of(move u)) }
     }
     if t == K_META {
         let which = if at.name.on { at.name } else { at.property }
@@ -635,8 +642,11 @@ priv fn open_tag(mut c: Conv, h: [u8], t: u64, at: Attrs) {
         return
     }
     if t == K_BASE {
+        // As in a browser, the first one with an href counts, even when it is no use.
+        if c.based || !at.href.on { return }
+        c.based = true
         let u = std.bytes.Bytes.new()
-        if push_abs_attr(mut u, c, h, at.href) { set_base(mut c, text_of(move u)) }
+        if push_abs_attr(mut u, c, h, at.href, false) { set_base(mut c, text_of(move u)) }
         return
     }
     if c.skip_depth > 0 {
@@ -671,7 +681,7 @@ priv fn open_tag(mut c: Conv, h: [u8], t: u64, at: Attrs) {
         emit(mut c, "[")
         c.href_starts.push(c.hrefs.len())
         let hrefs = std.mem.replace<std.bytes.Bytes>(mut c.hrefs, std.bytes.Bytes.new())
-        let _ = push_abs_attr(mut hrefs, c, h, at.href)
+        let _ = push_abs_attr(mut hrefs, c, h, at.href, true)
         c.hrefs = move hrefs
         c.link_starts.push(c.out.len())
         return
@@ -713,7 +723,7 @@ priv fn open_tag(mut c: Conv, h: [u8], t: u64, at: Attrs) {
     }
     if t == K_IMG {
         let u = std.bytes.Bytes.new()
-        if push_abs_attr(mut u, c, h, at.src) {
+        if push_abs_attr(mut u, c, h, at.src, false) {
             let alt = if at.alt.on { value(h, at.alt).trim().replace("\n", " ") } else { "" }
             emit(mut c, "![")
             c.out.push_str(alt)
