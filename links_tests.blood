@@ -61,3 +61,18 @@ test "an image's alt text cannot end the image early" {
     assert link_md("<img src='/x' alt='a](javascript:1) [b'>") == "![a (javascript:1)  b](https://e.com/x)"
     assert link_md("<img src='/x' alt='[a]&#13;&#13;b\\'>") == "![a   b\\\\](https://e.com/x)"
 }
+
+test "named references cannot spell a scheme, or end an address, a text or an alt early" {
+    for href in ["javascript&colon;alert(1)", "java&Tab;script:alert(1)", "java&NewLine;script&colon;alert&lpar;1&rpar;", "&Tab;JavaScript&colon;alert(1)", "&nbsp;&NewLine;vbscript&colon;x", "data&colon;text/html,x", "&#106;avascript&colon;x"] {
+        let p = to_markdown("<main><p>a <a href='$href'>b</a> <img src='$href' alt='i'> c</p></main>", "https://e.com/d/", true)
+        assert p.markdown == "a b c"
+        assert p.links.len() == 0
+    }
+    assert link_md("<a href='/x&rpar;&lsqb;b&rsqb;&lpar;javascript&colon;alert(1)'>a</a>") == "[a](https://e.com/x%29[b]%28javascript:alert%281%29)"
+    assert link_md("<a href='/?q=&grave;&vert;&bsol;&lt;&gt;'>a</a>") == "[a](https://e.com/?q=%60%7C%5C%3C%3E)"
+    assert link_md("<a href='/x'>a&rsqb;&lpar;javascript&colon;alert(1)&rpar; &lsqb;b</a>") == "[a\\]\\(javascript:alert(1)) \\[b](https://e.com/x)"
+    assert link_md("<a href='/x'>[a&rbrack;&shy;&lpar;javascript:1)</a>") == "[[a]\\(javascript:1)](https://e.com/x)"
+    assert link_md("<a href='/x'>C:&bsol;</a> b") == "[C:\\\\](https://e.com/x) b"
+    assert link_md("Wow&excl;<a href='/x'>a</a>") == "Wow\\![a](https://e.com/x)"
+    assert link_md("<img src='/x' alt='a&rsqb;&lpar;javascript&colon;1&rpar;&NewLine;&lbrack;b&bsol;'>") == "![a (javascript:1)  b\\\\](https://e.com/x)"
+}

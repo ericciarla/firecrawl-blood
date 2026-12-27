@@ -242,38 +242,16 @@ priv fn parse_attrs(h: [u8], from: u64, to: u64) -> Attrs {
     at
 }
 
-priv fn named_entity(name: [u8]) -> u32 {
-    if name.len > 8 { return 0 }
-    let x: u64 = 0
-    for i in 0..name.len { x = x | (name[i].to_u64() << (i * 8)) }
-    if x == k("amp") { return '&' }
-    if x == k("lt") { return '<' }
-    if x == k("gt") { return '>' }
-    if x == k("quot") { return '"' }
-    if x == k("apos") { return '\'' }
-    if x == k("nbsp") { return ' ' }
-    if x == k("mdash") { return 0x2014 }
-    if x == k("ndash") { return 0x2013 }
-    if x == k("hellip") { return 0x2026 }
-    if x == k("copy") { return 0xa9 }
-    if x == k("reg") { return 0xae }
-    if x == k("trade") { return 0x2122 }
-    if x == k("rsquo") { return 0x2019 }
-    if x == k("lsquo") { return 0x2018 }
-    if x == k("rdquo") { return 0x201d }
-    if x == k("ldquo") { return 0x201c }
-    if x == k("laquo") { return 0xab }
-    if x == k("raquo") { return 0xbb }
-    if x == k("middot") { return 0xb7 }
-    if x == k("bull") { return 0x2022 }
-    if x == k("times") { return 0xd7 }
-    if x == k("rarr") { return 0x2192 }
-    if x == k("larr") { return 0x2190 }
-    if x == k("euro") { return 0x20ac }
-    if x == k("pound") { return 0xa3 }
-    if x == k("deg") { return 0xb0 }
-    if x == k("zwj") || x == k("zwnj") || x == k("shy") { return 0x200b }
-    0
+/// Appends what the named reference `&name;` stands for; false when there is no such name. Spaces
+/// come out plain, as in Local, and invisible joiners and soft hyphens not at all.
+priv fn push_named(mut out: std.bytes.Bytes, name: [u8]) -> bool {
+    let c: [u8; 6] = [0; 6]
+    let n = html.named_entity_into(name, mut c)
+    if n == 0 { return false }
+    let wide = n == 3 && c[0] == 0xe2 && c[1] == 0x80
+    if (n == 2 && c[0] == 0xc2 && c[1] == 0xa0) || (wide && c[2] <= 0x8a) { out.push_byte(' ') }
+    else if !(n == 2 && c[0] == 0xc2 && c[1] == 0xad) && !(wide && c[2] <= 0x8d) { out.push_bytes(c[..n]) }
+    true
 }
 
 priv fn parse_num(s: [u8], hex: bool) -> u32 {
@@ -290,7 +268,17 @@ priv fn parse_num(s: [u8], hex: bool) -> u32 {
     v.to_u32()
 }
 
-/// Appends `h[s..e]` with the character references this scanner knows decoded; others pass through.
+/// Appends the character `&#body;` stands for; false when it is not a number or out of range.
+priv fn push_numbered(mut out: std.bytes.Bytes, body: [u8]) -> bool {
+    let hex = body.len > 0 && (body[0] == 'x' || body[0] == 'X')
+    let cp = if hex { parse_num(body[1..], true) } else { parse_num(body, false) }
+    if cp == 0 { return false }
+    if cp == 0x200b { return true }
+    if std.text.Char.check(cp) is .Some(_) { let _ = out.push_scalar(cp) } else { out.push_str("\u{fffd}") }
+    true
+}
+
+/// Appends `h[s..e]` with character references decoded; unknown ones pass through.
 priv fn push_decoded(mut out: std.bytes.Bytes, h: [u8], s: u64, e: u64) {
     let i = s
     let run = s
@@ -298,17 +286,13 @@ priv fn push_decoded(mut out: std.bytes.Bytes, h: [u8], s: u64, e: u64) {
         i = std.bytes.find_byte(h, i, e, '&')
         if i >= e { break }
         let j = i + 1
-        while j < e && j < i + 12 && h[j] != ';' && h[j] != '&' && !is_ws(h[j]) { j += 1 }
+        while j < e && j <= i + html.MAX_ENTITY_NAME_LEN && h[j] != ';' && h[j] != '&' && !is_ws(h[j]) { j += 1 }
         if j < e && h[j] == ';' && j > i + 1 {
             let body = h[(i + 1)..j]
-            let cp: u32 = if body[0] == '#' {
-                if body.len > 1 && (body[1] == 'x' || body[1] == 'X') { parse_num(body[2..], true) } else { parse_num(body[1..], false) }
-            } else { named_entity(body) }
-            if cp != 0 {
-                out.push_bytes(h[run..i])
-                if cp != 0x200b {
-                    if std.text.Char.check(cp) is .Some(_) { let _ = out.push_scalar(cp) } else { out.push_str("\u{fffd}") }
-                }
+            out.push_bytes(h[run..i])
+            run = i
+            let known = if body[0] == '#' { push_numbered(mut out, body[1..]) } else { push_named(mut out, body) }
+            if known {
                 i = j + 1
                 run = i
                 continue

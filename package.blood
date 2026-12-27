@@ -3,6 +3,7 @@ Package {
     version: "0.3.1"
     entry: "fcb.main"
     deps: [
+        Dep { name: "html", source: .Blood, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
