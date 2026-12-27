@@ -121,9 +121,19 @@ priv fn rule_form(r: str) -> str {
     "${robots_form(r[..(r.len() - 1)].clone(), true)}$$"
 }
 
-priv fn strip_comment(line: str) -> str {
-    let h = line.find("#") ?? line.len()
-    line[..h].trim().clone()
+/// Blanks people paste around a rule: the ASCII ones, and no-break and wide spaces.
+priv const BLANKS: str = " \t\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{202f}\u{205f}\u{3000}"
+
+/// The key in lower case and the value of a line. `Disallow /p` is read as `Disallow: /p`.
+priv fn robots_line(raw: str) -> (str, str) {
+    let line = std.text.trim_matches(raw[..(raw.find("#") ?? raw.len())].clone(), BLANKS)
+    let end: u64 = 0
+    while end < line.len() && line.byte(end) != ':' && line.byte(end) != ' ' && line.byte(end) != '\t' { end += 1 }
+    let at = end
+    while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
+    if at < line.len() && line.byte(at) == ':' { at += 1 }
+    let val = line[at..].clone().trim_matches(BLANKS)
+    (std.text.lower(line[..end]), val)
 }
 
 pub fn parse_robots(text: str) -> Robots {
@@ -132,7 +142,9 @@ pub fn parse_robots(text: str) -> Robots {
     let kin = Rules {}
     let sitemaps: Vec<str> = []
     let have_ours = false
-    let agents: Vec<str> = []
+    // A file that names no crawler is for all of them, as Local reads it.
+    let agents: Vec<str> = ["*"]
+    let named = false
     let in_rules = false
     let body = if text.starts_with("\u{feff}") { text[3..].clone() } else { text.clone() }
     body = body.replace("\r", "\n")
@@ -142,13 +154,10 @@ pub fn parse_robots(text: str) -> Robots {
         body = body[..(body.rfind("\n") ?? 0)].clone()
     }
     for raw in body.split("\n") {
-        let line = strip_comment(raw)
-        let colon = line.find(":") ?? line.len()
-        if colon >= line.len() { continue }
-        let key = std.text.lower(line[..colon].trim())
-        let val = line[(colon + 1)..].trim().clone()
+        let (key, val) = robots_line(raw)
         if key == "sitemap" { sitemaps.push(val); continue }
         if key == "user-agent" {
+            if !named { named = true; star = Rules {}; agents = [] }
             if in_rules { agents = []; in_rules = false }
             let agent = std.text.lower(val)
             if our_name(agent) { have_ours = true }
