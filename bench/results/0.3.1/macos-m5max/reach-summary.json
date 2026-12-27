@@ -1,0 +1,18 @@
+{
+ "homepages": 300,
+ "run_1_usable": {
+  "fcb-0.3.0": 147,
+  "fcb-0.3.1": 144,
+  "local-0.1.1": 166
+ },
+ "run_2_usable": {
+  "fcb-0.3.0": 145,
+  "fcb-0.3.1": 147,
+  "local-0.1.1": 165
+ },
+ "run_2_usable_and_status_below_400": {
+  "fcb-0.3.0": 123,
+  "fcb-0.3.1": 135,
+  "local-0.1.1": 153
+ }
+}

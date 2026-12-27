@@ -61,10 +61,9 @@ A URL that only your machine or network knows never goes to the cloud: a private
 
 - **TLS 1.3 only.** TLS 1.2-only sites fail locally. Cloud fallback may help for `scrape` and `serve`.
 - **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
-- **IPv4 only.**
 - **No JavaScript rendering, PDFs or Office files locally.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
 - **Charsets come from what the page declares:** a byte-order mark, the `Content-Type` header, or a `<meta>` tag near the top, as in browsers. A page that declares nothing is read as UTF-8, with no guessing. `fcb file` reads UTF-8 only.
-- **The HTML-to-markdown converter is a streaming tag scanner, not a WHATWG tree builder.** That is a large part of why it is fast. It keeps a little more boilerplate than Local on some sites, leaves a few rarer named entities (`&zcaron;`, `&dstrok;`) undecoded, and slows down on absurd nesting (20,000 nested lists took 1.3 s).
+- **The HTML-to-markdown converter is a streaming tag scanner, not a WHATWG tree builder.** That is a large part of why it is fast. It keeps a little more boilerplate than Local on some sites, leaves a few rarer named entities (`&zcaron;`, `&dstrok;`) undecoded, and slows down on absurd nesting (20,000 nested lists took 0.9 s).
 - **Pre-alpha everything.** Blood changes weekly, has no package registry, and its TLS has had no audit.
 
 ## Build from source
@@ -76,12 +75,12 @@ curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/41b020de0f8213cccf
 ```
 
 ```sh
-sh install.sh --version 0.0.24          # about 230 MB in ~/.blood
+sh install.sh --version 0.0.24          # about 240 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch     # the http package, pinned to v0.0.24 in package.lock
 blood test          # ok ... passed=43 failed=0
-blood build         # writes ./fcb (optimized; about 4 s on an M5 Max, 36 s on a 4-core VM)
+blood build         # writes ./fcb (optimized; about 6 s on an M5 Max, 22 s on a 4-core VM)
 ```
 
 On a pre-Haswell x86-64 CPU, build with `BLOOD_CPU=generic blood build`.
