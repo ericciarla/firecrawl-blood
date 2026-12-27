@@ -49,11 +49,29 @@ priv fn locs(xml: str) -> Vec<str> {
     out
 }
 
-/// robots.txt rules for user-agent * (or a group naming firecrawl), plus its Sitemap lines.
+priv struct Rules {
+    allow: Vec<str> = []
+    disallow: Vec<str> = []
+}
+
+/// What a robots.txt asks of fcb, plus its Sitemap lines.
 pub struct Robots {
-    pub allow: Vec<str> = []
-    pub disallow: Vec<str> = []
+    /// The group that names fcb, or else the one for `*`.
+    rules: Rules = Rules {}
+    /// Groups for Firecrawl's other crawlers, when none names fcb. Being let in as FirecrawlAgent
+    /// is not ours to use, so these can forbid more than `rules` and never allow more.
+    kin: Rules = Rules {}
     pub sitemaps: Vec<str> = []
+}
+
+/// The names fcb answers to: its own, and Firecrawl Local's, whose page its User-Agent links to.
+priv fn our_name(agent: str) -> bool {
+    let name = agent[..(agent.find("/") ?? agent.len())]
+    name == "firecrawlblood" || name == "firecrawllocal"
+}
+
+priv fn add_rule(mut to: Rules, key: str, rule: str) {
+    if key == "allow" { to.allow.push(rule.clone()) } else if rule.len() > 0 { to.disallow.push(rule.clone()) }
 }
 
 /// The most of a robots.txt that is read (RFC 9309 asks for at least 500 KiB).
@@ -109,8 +127,10 @@ priv fn strip_comment(line: str) -> str {
 }
 
 pub fn parse_robots(text: str) -> Robots {
-    let star = Robots {}
-    let ours = Robots {}
+    let star = Rules {}
+    let ours = Rules {}
+    let kin = Rules {}
+    let sitemaps: Vec<str> = []
     let have_ours = false
     let agents: Vec<str> = []
     let in_rules = false
@@ -127,31 +147,24 @@ pub fn parse_robots(text: str) -> Robots {
         if colon >= line.len() { continue }
         let key = std.text.lower(line[..colon].trim())
         let val = line[(colon + 1)..].trim().clone()
-        if key == "sitemap" { star.sitemaps.push(val); continue }
+        if key == "sitemap" { sitemaps.push(val); continue }
         if key == "user-agent" {
             if in_rules { agents = []; in_rules = false }
-            agents.push(std.text.lower(val))
+            let agent = std.text.lower(val)
+            if our_name(agent) { have_ours = true }
+            agents.push(agent)
             continue
         }
         if key != "allow" && key != "disallow" { continue }
         in_rules = true
-        let mine = false
-        let any = false
-        for a in agents {
-            if a.contains("firecrawl") { mine = true }
-            if a == "*" { any = true }
-        }
         val = rule_form(val)
-        if mine {
-            have_ours = true
-            if key == "allow" { ours.allow.push(val.clone()) } else if val.len() > 0 { ours.disallow.push(val.clone()) }
-        }
-        if any {
-            if key == "allow" { star.allow.push(val.clone()) } else if val.len() > 0 { star.disallow.push(val.clone()) }
+        for a in agents {
+            if our_name(a) { add_rule(mut ours, key, val) } else if a.starts_with("firecrawl") { add_rule(mut kin, key, val) }
+            if a == "*" { add_rule(mut star, key, val) }
         }
     }
-    if have_ours { ours.sitemaps = star.sitemaps; return ours }
-    star
+    if have_ours { return Robots { rules: ours, sitemaps } }
+    Robots { rules: star, kin, sitemaps }
 }
 
 /// Whether `path` matches a robots pattern (prefix, with * wildcards and a trailing $). Walks both
@@ -181,10 +194,15 @@ priv fn robots_match(pattern: str, path: str) -> bool {
     }
 }
 
-/// The longest matching rule wins; Allow wins a tie. `target` is the path with its query.
+/// `target` is the path with its query.
 pub fn robots_allowed(r: Robots, target: str) -> bool {
-    if r.disallow.len() == 0 { return true }
+    if r.rules.disallow.len() == 0 && r.kin.disallow.len() == 0 { return true }
     let path = robots_form(target, false)
+    rules_allow(r.rules, path) && rules_allow(r.kin, path)
+}
+
+/// The longest matching rule wins; Allow wins a tie.
+priv fn rules_allow(r: Rules, path: str) -> bool {
     let best_allow: u64 = 0
     let best_deny: u64 = 0
     let denied = false

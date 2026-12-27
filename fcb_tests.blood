@@ -125,6 +125,20 @@ test "robots rules: wildcards, anchors, queries, and one spelling for each path"
     assert robots_allowed(both, "/a/b/c")
 }
 
+test "robots groups: only our own names let us in, another Firecrawl crawler's rules can only keep us out" {
+    let agent_only = parse_robots("User-agent: *\nDisallow: /p\nUser-agent: FirecrawlAgent\nAllow: /\nDisallow: /q\n")
+    assert !robots_allowed(agent_only, "/p")
+    assert !robots_allowed(agent_only, "/q")
+    assert robots_allowed(agent_only, "/r")
+    for name in ["FirecrawlBlood", "FirecrawlLocal", "firecrawllocal/0.1"] {
+        let named = parse_robots("User-agent: *\nDisallow: /\nUser-agent: FirecrawlAgent\nDisallow: /\nUser-agent: $name\nDisallow: /p\n")
+        assert robots_allowed(named, "/r")
+        assert !robots_allowed(named, "/p")
+    }
+    assert !robots_allowed(parse_robots("User-agent: *\nDisallow: /\nUser-agent: NotFirecrawlBot\nAllow: /\n"), "/")
+    assert robots_allowed(parse_robots("User-agent: *\nDisallow: /\nUser-agent: FirecrawlLocal\n"), "/")
+}
+
 test "a robots.txt that is cut short is cut at a line" {
     let pad = "#".repeat(524288 - "User-agent: *\n".len() - "\nDisallow: /".len())
     let r = parse_robots("User-agent: *\n$pad\nDisallow: /private\nAllow: /x\n")
