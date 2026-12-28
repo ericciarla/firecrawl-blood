@@ -24,6 +24,8 @@ priv fn ask(name: str, args: str) -> str needs { Host, Caller, Book, std.sys.Clo
     }
 }
 
+priv fn make_temp() -> bool needs { std.sys.Fs } { std.sys.Fs.make_dir_all("/tmp") catch { std.sys.IoError { .. } => return false }; true }
+
 priv fn at(json: str, path: str) -> str {
     let v = parsed(json) ?? .Null
     for k in path.split(".") {
@@ -134,7 +136,7 @@ test "a batch nobody waits for is cancelled" {
 test "exports are written to a file and shown when they fit" {
     let bell: std.sync.Channel<bool> = std.sync.Channel.new(BATCH_WORKERS)
     provide { Log(), FakeApi, StillClock, Dice(), std.sys.MemFs, Patient, std.tasks.PoolTasks, HeldBatches(bell) } {
-        std.sys.Fs.make_dir_all("/tmp") catch { std.sys.IoError { .. } => {} }
+        assert make_temp()
         scope {
             let worker = fork { serve_batches(bell) }
             let r = ask("firecrawl_batch_create", "{\"export\":{\"format\":\"csv\",\"columns\":[\"op_index\",\"url\",\"content\"]},\"ops\":[{\"op\":\"scrape\",\"url\":\"https://a.com/x,y\"},{\"op\":\"scrape\",\"url\":\"https://down.com\"}]}")

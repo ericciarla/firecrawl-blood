@@ -36,10 +36,13 @@ priv const KEPT_NS: u64 = 15 * 60 * 1_000_000_000
 pub fn Shelf.trim(mut s: Shelf, now: u64) {
     let bytes: u64 = 0
     for k in s.items { bytes += k.json.len() }
-    while s.items.len() > 0 && (s.items.len() > KEPT_MOST || bytes > KEPT_BYTES || now > s.items[0].at + KEPT_NS) {
-        bytes -= s.items[0].json.len()
-        let _ = s.items.remove(0) ?? Kept {}
+    let n: u64 = 0
+    while n < s.items.len() && (s.items.len() - n > KEPT_MOST || bytes > KEPT_BYTES || now > s.items[n].at + KEPT_NS) {
+        bytes -= s.items[n].json.len()
+        s.items[n].key = ""
+        n += 1
     }
+    s.items.retain(|k| k.key.len() > 0)
 }
 
 pub fn Shelf.keep(mut s: Shelf, key: str, move json: str, now: u64) {

@@ -1,0 +1,74 @@
+namespace fcb.mcp
+
+priv fn want() -> Entry { Entry { command: "/usr/bin/fcb", args: ["mcp"] } }
+
+/// The text after the edit, or why there is none.
+priv fn json_after(s: str) -> str { match edit_json(s, "firecrawl", want()) { .Ok(e) => e.text, .Err(why) => "refused: $why" } }
+priv fn toml_after(s: str) -> str { match edit_toml(s, "firecrawl", want()) { .Ok(e) => e.text, .Err(why) => "refused: $why" } }
+
+test "a settings file gets the entry and keeps every other byte" {
+    let entry = "\"firecrawl\": {\n      \"command\": \"/usr/bin/fcb\",\n      \"args\": [\n        \"mcp\"\n      ]\n    }"
+    assert json_after("") == "{\n  \"mcpServers\": {\n    $entry\n  }\n}\n"
+    assert json_after("{}") == "{\n  \"mcpServers\": {\n    $entry\n  }\n}"
+    assert json_after("{\n  \"a\": 1.50,\n  \"mcpServers\": {\n    \"x\": {\"command\":\"y\"}\n  }\n}\n") == "{\n  \"a\": 1.50,\n  \"mcpServers\": {\n    \"x\": {\"command\":\"y\"},\n    $entry\n  }\n}\n"
+    assert json_after("{\"a\":1}") == "{\"a\":1, \"mcpServers\": {\"firecrawl\": {\"command\":\"/usr/bin/fcb\",\"args\":[\"mcp\"]}}}"
+    assert json_after("{\n \"mcpServers\": {\"x\": {}}\n}") == "{\n \"mcpServers\": {\"x\": {}, \"firecrawl\": {\"command\":\"/usr/bin/fcb\",\"args\":[\"mcp\"]}}\n}"
+    assert json_after("{\r\n\t\"a\": 1\r\n}\r\n") == "{\r\n\t\"a\": 1,\r\n\t\"mcpServers\": {\r\n\t\t\"firecrawl\": {\r\n\t\t\t\"command\": \"/usr/bin/fcb\",\r\n\t\t\t\"args\": [\r\n\t\t\t\t\"mcp\"\r\n\t\t\t]\r\n\t\t}\r\n\t}\r\n}\r\n"
+}
+
+test "comments and commas in a settings file stay" {
+    let s = "\u{feff}{\n  // servers, { not this\n  \"mcpServers\": {\n    \"x\": { \"command\": \"a//b\", }, // the first\n    /* \"firecrawl\": {} */\n  }, // end\n}\n"
+    let out = json_after(s)
+    assert out.starts_with("\u{feff}{\n  // servers, { not this\n  \"mcpServers\": {\n    \"x\": { \"command\": \"a//b\", }, // the first\n    \"firecrawl\": {\n")
+    assert out.ends_with("    }\n    /* \"firecrawl\": {} */\n  }, // end\n}\n")
+    assert json_after(out) == out
+    assert json_after("{ // none yet\n}").starts_with("{\n  \"mcpServers\": {")
+}
+
+test "an entry that is there keeps what is its user's" {
+    let s = "{\"mcpServers\":{\"firecrawl\":{\"command\":\"npx\",\"args\":[\"-y\",\"firecrawl-mcp\"],\"env\":{\"FIRECRAWL_API_KEY\":\"k\"},\"disabled\":true}}}"
+    assert json_after(s) == "{\"mcpServers\":{\"firecrawl\":{\"command\":\"/usr/bin/fcb\",\"args\":[\"mcp\"],\"env\":{\"FIRECRAWL_API_KEY\":\"k\"},\"disabled\":true}}}"
+    assert if edit_json(s, "firecrawl", want()) is .Ok(e) { e.off && e.had } else { false }
+    assert json_after("{\n  \"mcpServers\": {\n    \"firecrawl\": {\n      \"type\": \"http\",\n      \"url\": \"https://mcp.firecrawl.dev/v2/mcp\",\n      \"note\": 1\n    }\n  }\n}") == "{\n  \"mcpServers\": {\n    \"firecrawl\": {\n      \"note\": 1,\n      \"command\": \"/usr/bin/fcb\",\n      \"args\": [\n        \"mcp\"\n      ]\n    }\n  }\n}"
+    // A stricter server stays strict.
+    let strict = "{\"mcpServers\":{\"firecrawl\":{\"command\":\"/old/fcb\",\"args\":[\"mcp\",\"--public-only\"]}}}"
+    assert json_after(strict) == "{\"mcpServers\":{\"firecrawl\":{\"command\":\"/usr/bin/fcb\",\"args\":[\"mcp\",\"--public-only\"]}}}"
+}
+
+test "of two entries with one name the last counts" {
+    let s = "{\"mcpServers\":{\"firecrawl\":{\"command\":\"a\"},\"firecrawl\":{\"command\":\"b\",\"args\":[]}}}"
+    assert json_after(s) == "{\"mcpServers\":{\"firecrawl\":{\"command\":\"a\"},\"firecrawl\":{\"command\":\"/usr/bin/fcb\",\"args\":[\"mcp\"]}}}"
+}
+
+test "a settings file that is not right is left alone" {
+    assert json_after("{\"a\":1") == "refused: it is not valid JSON (line 1, column 7)"
+    assert json_after("{\n  \"a\" 1\n}").starts_with("refused: it is not valid JSON (line 2, column ")
+    assert json_after("[]") == "refused: it does not hold a JSON object"
+    assert json_after("{\"mcpServers\":[]}") == "refused: its mcpServers is not an object"
+    assert json_after("{\"mcpServers\":{\"firecrawl\":5}}") == "refused: its entry \"firecrawl\" is not an object"
+    assert json_after("{ /* }") == "refused: a comment in it does not end"
+    assert json_after("{,}").starts_with("refused: it is not valid JSON")
+    assert toml_after("a = \n").starts_with("refused: it is not valid TOML (line 1")
+}
+
+test "other entries that run Firecrawl are named" {
+    let s = "{\"mcpServers\":{\"firecrawl-mcp\":{\"command\":\"npx\",\"args\":[\"-y\",\"firecrawl-mcp\"]},\"web\":{\"url\":\"https://mcp.firecrawl.dev/k/v2/mcp\"},\"x\":{\"command\":\"y\"}}}"
+    assert if edit_json(s, "firecrawl", want()) is .Ok(e) { e.also == ["firecrawl-mcp", "web"] } else { false }
+}
+
+test "Codex's settings get a table and keep the rest" {
+    let block = "[mcp_servers.firecrawl]\ncommand = \"/usr/bin/fcb\"\nargs = [\"mcp\"]\ntool_timeout_sec = 600\n"
+    assert toml_after("") == block
+    let s = "# mine\nmodel = \"gpt\" # best\n\n[mcp_servers.other]\ncommand = \"x\"\n"
+    assert toml_after(s) == "$s\n$block"
+    assert toml_after(toml_after(s)) == toml_after(s)
+    // The header in a text or a comment is not the table.
+    let odd = "note = \"\"\"\n[mcp_servers.firecrawl]\n\"\"\"\n# [mcp_servers.firecrawl]\n"
+    assert toml_after(odd) == "$odd\n$block"
+    let had = "[mcp_servers.firecrawl]\nurl = \"https://mcp.firecrawl.dev/v2/mcp\"\n# keep\nenabled = false\n\n[mcp_servers.firecrawl.env]\nK = \"v\"\n\n[z]\na = 1\n"
+    let out = toml_after(had)
+    assert !out.contains("url =") && out.contains("command = \"/usr/bin/fcb\"") && out.contains("# keep\nenabled = false\n") && out.contains("[mcp_servers.firecrawl.env]\nK = \"v\"\n\n[z]\na = 1\n")
+    assert if edit_toml(had, "firecrawl", want()) is .Ok(e) { e.off } else { false }
+    let flat = toml_after("mcp_servers = { other = { command = \"x\" } }\n")
+    assert flat.contains("other = { command = \"x\" }") && flat.contains("/usr/bin/fcb")
+}

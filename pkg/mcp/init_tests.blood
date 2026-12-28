@@ -1,0 +1,51 @@
+namespace fcb.mcp
+
+priv fn world(claude: str) -> std.sys.EnvMap {
+    std.sys.EnvMap.from([("HOME", "/h"), ("PATH", "/usr/bin:/opt/bin"), ("CLAUDE_CONFIG_DIR", claude.clone())]) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+}
+
+priv fn put_file(path: str, s: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(s))?
+}
+
+test "init adds the server to the tools that are there, once" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(world("")), std.sys.Stdio.Capture } {
+        put_file("/opt/bin/fcb", "x")?
+        put_file("/h/.cursor/mcp.json", "{\"mcpServers\":{\"a\":{\"command\":\"b\"}}}")?
+        put_file("/h/.codex/config.toml", "model = \"m\"\n")?
+        assert init("1", "/opt/bin/fcb", ["--dry-run"]) == 0
+        assert std.sys.Fs.read_text("/h/.cursor/mcp.json")? == "{\"mcpServers\":{\"a\":{\"command\":\"b\"}}}"
+        assert init("1", "/opt/bin/fcb", []) == 0
+        assert std.sys.Fs.read_text("/h/.cursor/mcp.json")?.contains("\"firecrawl\": {\"command\":\"/opt/bin/fcb\",\"args\":[\"mcp\"]}")
+        assert std.sys.Fs.read_text("/h/.cursor/mcp.json.firecrawl-bak")? == "{\"mcpServers\":{\"a\":{\"command\":\"b\"}}}"
+        assert std.sys.Fs.read_text("/h/.codex/config.toml")?.starts_with("model = \"m\"\n\n[mcp_servers.firecrawl]\n")
+        assert !there("/h/.claude.json") && !there("/h/.gemini/settings.json")
+        let first = std.sys.Fs.read_text("/h/.cursor/mcp.json")?
+        assert init("1", "/opt/bin/fcb", []) == 0
+        assert std.sys.Fs.read_text("/h/.cursor/mcp.json")? == first
+        // A second change keeps the first copy.
+        assert init("1", "/opt/bin/fcb", ["--public-only", "--agent", "cursor"]) == 0
+        assert std.sys.Fs.read_text("/h/.cursor/mcp.json")?.contains("\"--public-only\"")
+        assert std.sys.Fs.read_text("/h/.cursor/mcp.json.firecrawl-bak")? == "{\"mcpServers\":{\"a\":{\"command\":\"b\"}}}"
+        assert std.sys.Fs.read_text("/h/.cursor/mcp.json.firecrawl-bak2")? == first
+        assert !there("/h/.cursor/mcp.json.fcb-new")
+    }
+}
+
+test "init says what it cannot do" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(world("/c")), std.sys.Stdio.Capture } {
+        assert init("1", "/fcb", []) == 1
+        assert init("1", "/fcb", ["--agent", "emacs"]) == 2
+        assert init("1", "/fcb", ["--agent"]) == 2
+        assert init("1", "/fcb", ["--force"]) == 2
+        assert init("1", "/fcb", ["--help"]) == 0
+        put_file("/c/.claude.json", "{broken")?
+        put_file("/h/.gemini/settings.json", "{}")?
+        assert init("1", "/fcb", []) == 1
+        assert std.sys.Fs.read_text("/c/.claude.json")? == "{broken" && !there("/c/.claude.json.firecrawl-bak")
+        assert std.sys.Fs.read_text("/h/.gemini/settings.json")?.contains("firecrawl")
+        assert init("1", "/fcb", ["--agent=windsurf"]) == 0
+        assert there("/h/.codeium/windsurf/mcp_config.json")
+    }
+}
