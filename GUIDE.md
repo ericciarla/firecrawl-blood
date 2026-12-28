@@ -1,38 +1,65 @@
 # fcb guide
 
-[Overview and downloads](README.md) · [Commands](#use) · [AI agents](#ai-agents) · [Cloud fallback](#firecrawl-cloud-fallback) · [Safety](#safety) · [Limits](#limits) · [Source build](#build-from-source)
+[Overview and downloads](README.md) · [Commands](#use) · [API](#the-api) · [AI agents](#ai-agents) · [Firecrawl Cloud](#firecrawl-cloud) · [Safety](#safety) · [Limits](#limits) · [Source build](#build-from-source)
 
 ## Use
 
-Start with public URLs. The examples disable cloud retries for this terminal session.
+Start with public URLs. The examples keep everything on this machine for this terminal session.
 
 ```sh
 export FIRECRAWL_CLOUD=off
 ./fcb scrape https://example.com                 # Firecrawl JSON: {"success":true,"data":{"markdown":...,"metadata":{...}}}
-./fcb scrape https://example.com --markdown      # just the markdown
-./fcb scrape https://example.com https://example.org   # several pages: a JSON array of envelopes
-./fcb scrape https://example.com --full-page     # keep nav, header, footer and asides
+./fcb scrape https://example.com --markdown      # just the Markdown
+./fcb scrape https://example.com https://example.org   # several pages, side by side: a JSON array of envelopes
+./fcb scrape https://example.com --format markdown,html,rawHtml,links
+./fcb scrape https://example.com --include-tags '.price, table' --exclude-tags nav
+./fcb scrape https://example.com --header 'Accept-Language: de' --timeout 10000
 
-./fcb crawl https://docs.firecrawl.dev/ --limit 100 --out docs   # one markdown file per page, an index on stdout
-./fcb crawl https://example.com --max-depth 2 --entire-domain --concurrency 32
+./fcb crawl https://docs.firecrawl.dev/ --limit 100 --out docs   # one Markdown file per page, an index on stdout
+./fcb crawl https://docs.firecrawl.dev/ --include '^/api-reference/' --exclude '/v1/'
+./fcb crawl https://example.com --max-depth 2 --entire-domain --delay 0.5
 ./fcb map https://docs.firecrawl.dev/ --search scrape --limit 50  # {"success":true,"links":[...]}
 
-./fcb serve --port 3002                          # POST /v2/scrape (and /v1/scrape) on 127.0.0.1
+./fcb serve --port 3002                          # the Firecrawl API on 127.0.0.1
 ```
 
-Flags follow Local's: `--limit` (crawl 100, map 5000), `--max-depth`, `--entire-domain`, `--concurrency` (8, max 64), `--out`, `--ignore-robots`, `--timeout MS`, `--public-only`.
+`fcb help` lists every flag. fcb calls itself `fcb` to sites; `--user-agent` or `FIRECRAWL_LOCAL_USER_AGENT` sets another name. A flag that does nothing for a command gets a warning. fcb exits with 0 when all went well, 1 when something failed and 2 when the command line makes no sense.
 
-`crawl` runs `--concurrency` workers. Each one fetches a page, converts it and queues its links, and pages come back in queue order. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses. Without `--out` it prints one JSON document with every page.
+**Pages.** By default a scrape leaves out navigation, headers, footers, cookie banners and the like. `--full-page` keeps them. `--include-tags` and `--exclude-tags` take CSS selectors: the first keeps only what they match, the second drops it. `html` is the cleaned page, `rawHtml` the page as it came. The metadata has the title, description, language, icon, author, canonical address, headings, JSON-LD and every meta tag of the page, under Firecrawl's names.
+
+**Crawls** follow links from the first page, below its path unless you say `--entire-domain`, and read the sitemap. `--concurrency` (8, at most 64) pages are fetched side by side. `--include` and `--exclude` are regular expressions for the path, can be repeated, and need no `^` to match in the middle. Look-around and back-references (`(?=x)`, `\1`) aren't supported. The first page is always read. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses, and lists the pages that failed. Without it, you get one JSON document with every page.
+
+**A site's own pace.** robots.txt is obeyed unless you pass `--ignore-robots`. If it asks for a pause between pages, fcb keeps it, fetches one page at a time and says so. `--delay SECONDS` sets another pause.
 
 `map` lists subdomains too. The [Public Suffix List](https://publicsuffix.org/) decides where a site ends, as in Local: `docs.example.co.uk` belongs to `example.co.uk`, but `someone.github.io` and `another.github.io` are separate sites.
 
-`serve` runs up to 32 scrapes at once and answers the Firecrawl SDKs. With the Python SDK:
+## The API
+
+`fcb serve` answers the Firecrawl SDKs, unchanged:
 
 ```python
 from firecrawl import Firecrawl
 fc = Firecrawl(api_key="fc-local", api_url="http://127.0.0.1:3002")
 print(fc.scrape("https://example.com/").markdown[:200])
+print(len(fc.crawl("https://docs.firecrawl.dev/", limit=20).data))
 ```
+
+| Route | What it does |
+|---|---|
+| `POST /v2/scrape` (also `/v1/scrape`) | One page |
+| `POST /v2/crawl`, `POST /v2/batch/scrape` | Start a job and answer with its id |
+| `GET /v2/crawl/{id}`, `GET /v2/batch/scrape/{id}` | Its status and pages. `next` leads to the rest of a large result |
+| `GET .../{id}/errors`, `DELETE .../{id}` | What failed; stop it |
+| `GET /v2/crawl/active` | Crawls that are running |
+| `POST /v2/map` | The addresses of a site |
+| `GET /health` | `{"status":"ok"}` |
+| Everything else under `/v2` | Goes to [Firecrawl Cloud](#firecrawl-cloud), or answers 501 when that is off |
+
+Jobs live in memory, for an hour after they were last asked about, and end with the server. Up to 32 requests are worked on at once.
+
+Errors are `{"success":false,"code":"...","error":"..."}` with Firecrawl Local's codes. What fcb can't do is never ignored in silence: `waitFor`, `actions`, `mobile`, screenshots, `json`, `summary` and other options and formats it doesn't know are named in `warning`. A crawl's `delay` is in seconds, as in Firecrawl's API, from 0 to 60.
+
+**Other machines.** `--host 0.0.0.0 --token SECRET` lets them in; every request then needs `Authorization: Bearer SECRET`, which the SDKs send as `api_key`. Without a token, fcb refuses to start on an address that others can reach. The token can come from `FIRECRAWL_LOCAL_TOKEN`, which keeps it out of the process list. There is no TLS, so put a reverse proxy in front on a network you don't trust, and tell fcb its name with `--allowed-host`.
 
 ## AI agents
 
@@ -59,36 +86,46 @@ With `FIRECRAWL_CLOUD=off` only the first row is listed. A call that names a pri
 
 An answer has at most 40,000 characters, because agents cut longer ones or put them in a file. A longer page, crawl or map comes in parts: the answer says what is missing and which call reads on. `--max-chars N` changes the limit, and 0 removes it. Crawls and batches end with the session. Batch exports (JSON, JSONL, CSV, TSV, Markdown, XLSX, ZIP) are files in your temporary folder.
 
-## Firecrawl Cloud fallback
+## Firecrawl Cloud
 
-By default, `scrape` and `serve` can retry a page through Firecrawl Cloud after a connection failure, a bot check, or a response that fcb can't parse locally, such as a PDF. Cloud results carry `"source": "firecrawl-cloud"`. `crawl` and `map` don't use that fallback.
+Some things need Firecrawl's service. fcb uses it like Local does:
+
+- **A page this machine can't get** is retried there by `scrape` and `serve`: after a connection failure, a bot check, or a file that fcb can't read. The result says `"source": "firecrawl-cloud"`. `crawl` and `map` never do that.
+- **Commands that run there:** `fcb search "query"`, `fcb find-tools "query"` for its catalogue of data providers, and `fcb data PROVIDER CAPABILITY --options '{...}'` to ask one.
+- **The rest of the API**, such as `/v2/search` and `/v2/parse`, is passed on by `serve`.
 
 | Variable | Effect |
 |---|---|
-| `FIRECRAWL_CLOUD=off` | Never call the cloud. Unset means on, as in Local. |
-| `FIRECRAWL_API_KEY` | A cloud retry can use your account's credits. Without a key, the request is subject to keyless access limits. |
-| `FIRECRAWL_API_URL` | Cloud endpoint (default `https://api.firecrawl.dev`). Use only an HTTPS endpoint you trust. |
+| `FIRECRAWL_CLOUD=off` | Nothing goes to the Cloud. |
+| `FIRECRAWL_CLOUD=search` | Only searches do. |
+| `FIRECRAWL_API_KEY` | Your account's key. Without one you get what Firecrawl gives to anyone: searches and retries, within its limits. |
+| `FIRECRAWL_API_URL` | Another endpoint than `https://api.firecrawl.dev`. Use only one you trust. |
 
-The cloud request includes the full URL (including query parameters), Markdown format, `onlyMainContent`, the fcb origin and version, and your API key as a bearer token if set. Don't use signed links, credentials or private data. Set `FIRECRAWL_CLOUD=off` before starting the CLI or server to keep requests local to your machine and the target site.
+Unset, `FIRECRAWL_CLOUD` means everything, as in Local. A value that fcb doesn't know means nothing.
 
-fcb doesn't send these to the cloud: a private, loopback or link-local address, a name that resolves to one, a name without a dot, or an ending such as `.local`, `.internal` or `.lan`. You get the local result or error instead. Any other company host name can still be sent when the page fails locally, such as one that doesn't resolve because your VPN is off, or one with a public address. Set `FIRECRAWL_CLOUD=off` if that matters.
+`fcb login` signs you in with your browser and saves the key where the Firecrawl CLI keeps it. fcb uses a login that is already there, and sends its key only to the API that gave it.
+
+A retry sends the full address (with its query), the formats and tags you asked for, the fcb version and your key. Your own request headers stay here. Don't use signed links, credentials or private data, or set `FIRECRAWL_CLOUD=off` before you start.
+
+**What never goes there:** a request that names an address only your machine or network knows, wherever in it that stands. That is a private, loopback or link-local address, a name that leads to one, a name without a dot, an ending such as `.local`, `.internal` or `.lan`, and a `file:` address. What fcb can't read, such as a body that isn't UTF-8 or a request that names more than 200 sites, doesn't go either. Files you upload are not searched. A company host name can still be sent when it doesn't resolve because your VPN is off, or has a public address. Set `FIRECRAWL_CLOUD=off` if that matters.
 
 ## Safety
 
 - Cloud metadata and link-local addresses (169.254.0.0/16, 100.100.100.200, fe80::/10, and their IPv4-mapped forms) are always refused, after DNS resolution.
-- `serve` listens on 127.0.0.1 only and has no client authentication. Don't expose it to the network. It refuses localhost and private network targets unless you pass `--allow-private`, and requests that come from a web page: an `Origin` or `Host` that is not this machine gets a 403. `--allowed-host NAME` (repeatable) accepts one more name, for a container that calls `host.docker.internal` or a reverse proxy that passes its own `Host`.
+- `serve` listens on 127.0.0.1 unless you say otherwise, and [asks for a token](#the-api) when others can reach it. It refuses localhost and private network targets unless you pass `--allow-private` or set `FIRECRAWL_LOCAL_ALLOW_PRIVATE=1`, and requests that come from a web page: an `Origin` or `Host` that is not this machine gets a 403. `--allowed-host NAME` (repeatable) accepts one more name, for a container that calls `host.docker.internal` or a reverse proxy that passes its own `Host`.
+- Headers you give with `--header` go to the site you asked for. `Authorization` and `Cookie` don't follow a redirect to another one.
 - On the command line, `scrape`, `crawl`, `map` and `mcp` can reach your LAN, as Local's do. `--public-only` turns that off.
-- **Markdown from a page is still untrusted.** The links fcb writes lead only to `http`, `https`, `mailto` and `tel` addresses, its images only to `http` and `https`, and neither an address nor brackets in a link's text can end the link early. The rest is the page's own words, as in Local: text that is itself Markdown or HTML comes through as written, and so do pages served as plain text or Markdown. Sanitize it before you render it.
+- **Markdown from a page is still untrusted.** The links fcb writes lead only to `http`, `https`, `mailto` and `tel` addresses, its images only to `http` and `https`, and neither an address nor brackets in a link's text can end the link early. Text that would read as a heading, a link or an HTML tag is escaped, but emphasis such as `*this*` is not, and pages served as plain text or Markdown come through as written. Sanitize it before you render it.
 - A sitemap on another site, such as a CDN, is read only over https and never from a private address, whoever names it: robots.txt, a redirect or a sitemap index. The pages it lists are crawled only if they are on the site you asked for.
 - **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
 
 ## Limits
 
-- **TLS 1.3 only.** TLS 1.2-only sites fail locally. Cloud fallback may help for `scrape` and `serve`.
+- **TLS 1.3 only.** TLS 1.2-only sites fail locally. The Cloud may help for `scrape` and `serve`.
 - **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
 - **No JavaScript rendering, PDFs or Office files locally.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
 - **Charsets come from what the page declares:** a byte-order mark, the `Content-Type` header, or a `<meta>` tag near the top, as in browsers. A page that declares nothing is read as UTF-8, with no guessing. `fcb file` reads UTF-8 only.
-- **The HTML-to-markdown converter is a streaming tag scanner, not a WHATWG tree builder.** That is a large part of why it is fast. It keeps a little more boilerplate than Local on some sites, leaves a named entity without its semicolon (`&eacute` for `&eacute;`) as written, and slows down on absurd nesting (20,000 nested lists took 0.9 s).
+- **The HTML reader builds a small tree of its own, not the one the WHATWG standard describes.** That is a large part of why it is fast. On badly broken pages it may see something else than a browser does.
 - **Pre-alpha everything.** Blood changes weekly, has no package registry, and its TLS has had no audit.
 
 ## Build from source
@@ -103,8 +140,8 @@ curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/427981f4d5a53da52e
 sh install.sh --version 0.0.25          # about 240 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
-blood pkg fetch     # the http and html packages, pinned to v0.0.25 in package.lock
-blood test          # ok ... passed=50 failed=0
+blood pkg fetch     # the http, html and regex packages, pinned to v0.0.25 in package.lock
+blood test          # ok ... failed=0
 blood build         # writes ./fcb (optimized; about 6 s on an M5 Max, 22 s on a 4-core VM)
 ```
 
@@ -127,18 +164,20 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 
 | File | What it does |
 |---|---|
-| `main.blood` | CLI, JSON envelopes, `crawl --out` files |
+| `main.blood`, `args.blood` | The commands and their flags, and `crawl --out` files |
 | `fetch.blood` | Request headers, redirects, gzip, certificate roots, the metadata-address guard |
-| `charset.blood` | Text from bytes in any charset a page declares |
 | `scrape.blood` | One page: fetch, block detection, Cloud fallback |
-| `cloud.blood` | Firecrawl Cloud fallback |
-| `html.blood` | HTML to markdown, main-content rules, metadata |
-| `crawl.blood` | robots.txt, sitemaps, `map`, the crawl worker pool |
-| `serve.blood` | `/v2/scrape` server |
+| `tree.blood`, `rules.blood`, `clean.blood`, `select.blood` | A page as a tree, what counts as page furniture, the cleaned HTML, CSS selectors |
+| `html.blood`, `markdown.blood`, `tables.blood`, `code.blood`, `formula.blood`, `escape.blood`, `links.blood`, `edges.blood` | The tree as Markdown |
+| `head.blood` | Metadata |
+| `crawl.blood` | Runs the crawls and maps that `pkg/api` plans |
+| `serve.blood` | The server |
+| `cloud.blood`, `private.blood`, `login.blood` | Firecrawl Cloud, what must not go there, and signing in |
 | `mcp_host.blood` | `fcb mcp` and `fcb init`: what the MCP package needs from the program |
-| `pkg/mcp` | The MCP server and `init`. `tools.blood` is generated by `tools/mktools.mjs` from firecrawl-mcp |
-| `tests/*_hostile.py` | sites, addresses and callers that misbehave, on loopback: `python3 tests/crawl_hostile.py ./fcb` |
 | `roots.blood` | Mozilla's CA certificates, generated by `tools/mkroots.py` |
-| `suffixes.blood` | the Public Suffix List and its lookup, generated by `tools/mksuffixes.py` |
-| `charset_tables.blood` | The WHATWG charset tables, generated by `tools/mkcharsets.py` |
-| `*_tests.blood` | unit tests |
+| `pkg/api` | The Firecrawl v2 API without any network: requests in, pages to fetch out, replies. robots.txt, sitemaps, filters and jobs are here, and the Public Suffix List, generated by `tools/mksuffixes.py` |
+| `pkg/mcp` | The MCP server and `init`. `tools.blood` is generated by `tools/mktools.mjs` from firecrawl-mcp |
+| `pkg/doc` | What a file is, and what a converter for one gives back |
+| `pkg/charset` | Text from bytes in any charset a page declares, with the WHATWG tables, generated by `tools/mkcharsets.py` |
+| `tests/` | Sites, addresses and callers that misbehave, on loopback: `python3 tests/crawl_hostile.py ./fcb`. `fuzz.py` makes up broken pages |
+| `*_tests.blood` | Unit tests |
