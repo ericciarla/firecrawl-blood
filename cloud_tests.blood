@@ -15,6 +15,7 @@ test "a request that names a private address stays here, wherever the address st
             "{\"url\":\"https://example.com/?next=http%253A%252F%252F10.0.0.8%252F\"}", "{\"url\":\"http://u:p@10.0.0.8/\"}", "{\"url\":\"http://2130706433/\"}", "{\"url\":\"http://0x7f.1/\"}", "not json http://10.0.0.8/", "{\"url\":\"http://10.0.0.8/\"",
             "{\"actions\":[{\"type\":\"executeJavascript\",\"script\":\"fetch('http://127.0.0.1:9222/json')\"}]}", "{\"url\":\"https://example.com/\",\"origin\":\"ws://localhost:9222\"}",
             "{\"url\":\"file:///etc/passwd\"}", "{\"html\":\"<a href=http://10&#46;0.0.8/x>\"}", "{\"html\":\"http%3A//10%26%2346;0.0.8/\"}", "{\"url\":\"http%252525253A%252525252F%252525252F10.0.0.8\"}",
+            "{\"target\":\"nas.local\"}", "{\"options\":{\"to\":[\" DB1.Internal. \"]}}", "{\"x\":\"nas.home.arpa\"}",
         ] {
             if !stays("/v2/x", body) { std.test.fail_msg("went out: $body") }
         }
@@ -29,6 +30,7 @@ test "everything else may go" {
             "{\"query\":\"python 3.12.1.2 or 8.8.8.8\"}", "{\"query\":\"time 10:30:45, ratio 16:9, C::method, a::b\"}", "{\"query\":\"what is http: and https://\"}", "{\"query\":\"100% sure %zz %\"}", "{\"prompt\":\"fetch(`https://$${host}/x`)\"}",
             "{\"url\":\"https://proxied.example.com/\"}", "{\"schema\":{\"type\":\"object\",\"properties\":{\"site_url\":{\"type\":\"string\"},\"hostname\":{\"type\":\"string\"}}}}", "{\"limit\":10,\"ok\":true,\"none\":null}",
             "{\"query\":\"profile://x and file: a.txt, R&D at AT&amp;T &#64; home\"}", "{\"query\":\"Zürich 東京 %C3%A9 50%25\"}",
+            "{\"query\":\"jdk.internal\"}", "{\"file\":\".env.local\"}", "{\"text\":\"set in app.local and std.private\"}", "{\"name\":\"std.private\"}",
         ] { assert kept_here("/v2/x?limit=5", "application/json", std.bytes.of_str(body)) == "" }
     }
 }

@@ -10,6 +10,16 @@ priv fn ends_privately(host: str) -> bool {
     false
 }
 
+/// Whether `text` is nothing but a name that public DNS cannot have. The rest of the endings above
+/// also end names in code, such as "std.private".
+priv fn is_private_name(text: str) -> bool {
+    let t: [u8] = std.text.ascii_lower_str(if text.ends_with(".") { text[..(text.len() - 1)].clone() } else { text.clone() })
+    if t.len == 0 || t[0] == '.' { return false }
+    for x in t { if !host_byte(x) { return false } }
+    for end in [".localhost", ".local", ".internal", ".home.arpa", ".lan"] { if t.len > end.len() && ends_in(t, t.len, end) { return true } }
+    false
+}
+
 /// Whether only this machine or its network knows the host of `url`: a private address, a name that
 /// leads to one, or a name that public DNS cannot have. Such a URL is none of the cloud's business.
 pub fn is_private_url(url: str) -> bool needs { http.HostLookup } {
@@ -136,21 +146,22 @@ priv fn in_form(mut s: Search, body: [u8], boundary: str) needs { http.HostLooku
 }
 
 /// Goes through JSON without recursion. Under a name that says so, a text is an address even
-/// without its "https://".
+/// without its "https://". What to search for may be any word.
 priv fn in_json(mut s: Search, v: std.json.Value) needs { http.HostLookup } {
-    let left: Vec<(view std.json.Value, bool)> = [(v, false)]
+    let left: Vec<(view std.json.Value, bool, bool)> = [(v, false, false)]
     while left.len() > 0 && !s.over() {
-        let (x, is_url) = left.pop() catch { NotFound { .. } => break }
+        let (x, is_url, is_query) = left.pop() catch { NotFound { .. } => break }
         match x {
             .Str { value } => {
                 in_text(mut s, value)
                 let t = value.trim()
+                if !is_query && !s.over() && is_private_name(t) { s.found = short_of(t) }
                 if is_url && !s.over() && t.len() > 0 && !t.contains("://") && !t.contains(" ") { check_host(mut s, t, authority_of(std.text.trim_matches(t, "/\\"))) }
             }
-            .List { items } => for i in 0..items.len() { left.push((items.get(i), is_url)) },
+            .List { items } => for i in 0..items.len() { left.push((items.get(i), is_url, is_query)) },
             .Object { keys, values } => for i in 0..keys.len() {
                 in_text(mut s, keys[i])
-                left.push((values.get(i), names_address(keys[i])))
+                left.push((values.get(i), names_address(keys[i]), keys[i] == "query"))
             },
             .Null | .Bool { .. } | .Number { .. } => {}
         }
