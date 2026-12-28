@@ -12,7 +12,7 @@ priv const ANSWER_MAX: u64 = 536_870_912
 priv const R_WORK: u32 = 100
 
 /// What the threads of a server share.
-priv struct Desk {
+pub struct Desk {
     config: api.Config
     gate: api.Gate
     cloud: CloudCfg
@@ -35,6 +35,22 @@ priv struct Later {
 
 /// Milliseconds since 1970, for the times in a job's status.
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+pub fn Desk.open(cloud: CloudCfg, gate: api.Gate) -> Desk needs { std.sys.Random } {
+    let config = api_config()
+    Desk {
+        config: config.clone(), gate: gate.clone(), cloud: cloud.clone(),
+        jobs: std.sync.Mutex.new(api.Jobs.new(move config)), work: std.sync.Channel.unbounded(), later: std.sync.Channel.unbounded(),
+    }
+}
+
+/// For when its threads are done.
+pub fn Desk.shut(move d: Desk) {
+    let Desk { jobs, work, later, .. } = move d
+    let _ = std.sync.Mutex.into_inner(move jobs)
+    work.release()
+    later.release()
+}
 
 /// Hands out what job `id` wants done.
 priv fn Desk.pump(d: Desk, id: str) needs { std.sys.Clock } {
@@ -67,7 +83,7 @@ priv fn Desk.errands(d: Desk) needs { Web, http.HostLookup, std.sys.Clock } {
 }
 
 /// Wakes jobs when their crawl delay is over. The threads for errands start with the first job.
-priv fn Desk.keep_time(d: Desk) needs { Web, http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
+pub fn Desk.keep_time(d: Desk) needs { Web, http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
     let first = d.later.recv() catch { std.sync.ChannelClosed { .. } => return }
     let due: Vec<Later> = [first]
     scope {
@@ -117,7 +133,7 @@ priv fn request_of(req: http.Request, body: str) -> api.Request {
 }
 
 /// Answers one API call, running what it asks for.
-priv fn Desk.answer(d: Desk, r: api.Request) -> api.Reply needs { Web, http.HostLookup, std.sys.Clock } {
+pub fn Desk.answer(d: Desk, r: api.Request) -> api.Reply needs { Web, http.HostLookup, std.sys.Clock } {
     match read_call(d.config, r) {
         .Reply(reply) => reply,
         .Scrape { url, spec } => api.scrape_reply(url, spec, scrape_page(url, spec, d.cloud)),
@@ -219,17 +235,10 @@ priv fn serve_api(o: ServeCfg) needs { Web, http.HostLookup, std.sys.Env, std.sy
     defer pool.release()
     let (srv, handle) = listen(o.port)?
     defer handle.release()
-    let config = api_config()
-    let d = Desk {
-        config: config.clone(), gate: o.gate.clone(), cloud: cloud_cfg(),
-        jobs: std.sync.Mutex.new(api.Jobs.new(move config)), work: std.sync.Channel.unbounded(), later: std.sync.Channel.unbounded(),
-    }
+    let d = Desk.open(cloud_cfg(), o.gate)
     std.sys.Stdio.eprintln("fcb $VERSION serving the Firecrawl v2 API on http://127.0.0.1:${o.port}")
     let fault = run_desk(d, move srv, pool)
-    let Desk { jobs, work, later, .. } = move d
-    let _ = std.sync.Mutex.into_inner(move jobs)
-    work.release()
-    later.release()
+    d.shut()
     if fault.len() > 0 { fail ServeError { message: "the server stopped: $fault" } }
 }
 

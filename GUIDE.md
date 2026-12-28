@@ -1,6 +1,6 @@
 # fcb guide
 
-[Overview and downloads](README.md) · [Commands](#use) · [Cloud fallback](#firecrawl-cloud-fallback) · [Safety](#safety) · [Limits](#limits) · [Source build](#build-from-source)
+[Overview and downloads](README.md) · [Commands](#use) · [AI agents](#ai-agents) · [Cloud fallback](#firecrawl-cloud-fallback) · [Safety](#safety) · [Limits](#limits) · [Source build](#build-from-source)
 
 ## Use
 
@@ -34,6 +34,31 @@ fc = Firecrawl(api_key="fc-local", api_url="http://127.0.0.1:3002")
 print(fc.scrape("https://example.com/").markdown[:200])
 ```
 
+## AI agents
+
+`fcb init` gives Firecrawl's tools to the AI tools on your machine: Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex. No Node.js, no port.
+
+```sh
+fcb init --dry-run          # says what would change
+fcb init                    # adds the server to every tool it finds
+fcb init --agent codex      # only this one
+fcb init --public-only      # the tools can't read this machine or its network
+```
+
+Each tool's settings file gets an entry `firecrawl` that runs `fcb mcp`. Everything else in the file stays as it was, comments included, and the old file is kept beside it as `.firecrawl-bak`. Your API key is never written: Gemini CLI and Codex are told the variable's name, and Claude Code passes it on by itself. Claude Desktop, Cursor and Windsurf may not see your shell's variables. `fcb init` says so when one is set.
+
+`fcb mcp` is the server itself, on stdin and stdout, with the names, inputs and answers of [firecrawl-mcp](https://github.com/firecrawl/firecrawl-mcp-server) 3.47.0.
+
+| Tools | Where they run |
+|---|---|
+| `firecrawl_scrape`, `firecrawl_map`, `firecrawl_crawl`, `firecrawl_check_crawl_status`, `firecrawl_parse`, `firecrawl_batch_*` with `scrape` | On this machine |
+| `firecrawl_search` | Firecrawl Cloud |
+| The rest, such as `firecrawl_interact` and `firecrawl_monitor_*` | Firecrawl Cloud, listed when `FIRECRAWL_API_KEY` is set |
+
+With `FIRECRAWL_CLOUD=off` only the first row is listed. A call that names a private address is never sent to the Cloud.
+
+An answer has at most 40,000 characters, because agents cut longer ones or put them in a file. A longer page, crawl or map comes in parts: the answer says what is missing and which call reads on. `--max-chars N` changes the limit, and 0 removes it. Crawls and batches end with the session. Batch exports (JSON, JSONL, CSV, TSV, Markdown, XLSX, ZIP) are files in your temporary folder.
+
 ## Firecrawl Cloud fallback
 
 By default, `scrape` and `serve` can retry a page through Firecrawl Cloud after a connection failure, a bot check, or a response that fcb can't parse locally, such as a PDF. Cloud results carry `"source": "firecrawl-cloud"`. `crawl` and `map` don't use that fallback.
@@ -52,7 +77,7 @@ fcb doesn't send these to the cloud: a private, loopback or link-local address, 
 
 - Cloud metadata and link-local addresses (169.254.0.0/16, 100.100.100.200, fe80::/10, and their IPv4-mapped forms) are always refused, after DNS resolution.
 - `serve` listens on 127.0.0.1 only and has no client authentication. Don't expose it to the network. It refuses localhost and private network targets unless you pass `--allow-private`, and requests that come from a web page: an `Origin` or `Host` that is not this machine gets a 403. `--allowed-host NAME` (repeatable) accepts one more name, for a container that calls `host.docker.internal` or a reverse proxy that passes its own `Host`.
-- On the command line, `scrape`, `crawl` and `map` can reach your LAN, as Local's do. `--public-only` turns that off.
+- On the command line, `scrape`, `crawl`, `map` and `mcp` can reach your LAN, as Local's do. `--public-only` turns that off.
 - **Markdown from a page is still untrusted.** The links fcb writes lead only to `http`, `https`, `mailto` and `tel` addresses, its images only to `http` and `https`, and neither an address nor brackets in a link's text can end the link early. The rest is the page's own words, as in Local: text that is itself Markdown or HTML comes through as written, and so do pages served as plain text or Markdown. Sanitize it before you render it.
 - A sitemap on another site, such as a CDN, is read only over https and never from a private address, whoever names it: robots.txt, a redirect or a sitemap index. The pages it lists are crawled only if they are on the site you asked for.
 - **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
@@ -110,6 +135,8 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 | `html.blood` | HTML to markdown, main-content rules, metadata |
 | `crawl.blood` | robots.txt, sitemaps, `map`, the crawl worker pool |
 | `serve.blood` | `/v2/scrape` server |
+| `mcp_host.blood` | `fcb mcp` and `fcb init`: what the MCP package needs from the program |
+| `pkg/mcp` | The MCP server and `init`. `tools.blood` is generated by `tools/mktools.mjs` from firecrawl-mcp |
 | `tests/*_hostile.py` | sites, addresses and callers that misbehave, on loopback: `python3 tests/crawl_hostile.py ./fcb` |
 | `roots.blood` | Mozilla's CA certificates, generated by `tools/mkroots.py` |
 | `suffixes.blood` | the Public Suffix List and its lookup, generated by `tools/mksuffixes.py` |

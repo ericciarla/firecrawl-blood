@@ -1,0 +1,94 @@
+/// What a tool call is answered with.
+namespace fcb.mcp
+
+/// A tool's result, before it is written as JSON.
+priv struct Answer {
+    text: str = ""
+    /// A JSON object, or empty.
+    structured: str = ""
+    failed: bool = false
+    /// More blocks for `content`, as JSON, each with a comma before it.
+    more: str = ""
+}
+
+/// The JSON of a tools/call result.
+priv fn result_json(a: Answer) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.text.len() + a.structured.len() + 200)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    out.push_str(std.json.encode(a.text))
+    out.push_byte('}')
+    out.push_str(a.more)
+    out.push_byte(']')
+    if a.structured.len() > 0 {
+        out.push_str(",\"structuredContent\":")
+        out.push_str(a.structured)
+    }
+    if a.failed { out.push_str(",\"isError\":true") }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// `v` as text, and as the structured result without the members that the tool does not declare.
+priv fn shown(v: std.json.Value, output: str, compact: bool) -> Answer {
+    let body = if compact { v.encode() } else { pretty(v) }
+    if !v.is_object() { return Answer { text: body } }
+    let declared = output.split(" ")
+    let all = Obj.of(v.clone())
+    let kept = Obj {}
+    for i in 0..all.keys.len() { if declared.contains(all.keys[i]) { kept.put(all.keys[i], all.values[i].clone()) } }
+    Answer { text: body, structured: kept.value().encode() }
+}
+
+/// A call refused before anything was asked of the API.
+priv fn refused(code: str, message: str) -> Answer {
+    let e = Obj {}
+    e.put_text("code", code)
+    e.put_text("message", message)
+    Answer { text: message.clone(), structured: failure(move e), failed: true }
+}
+
+/// A plain refusal, without a code.
+priv fn told(message: str) -> Answer { Answer { text: message.clone(), failed: true } }
+
+priv fn failure(move error: Obj) -> str {
+    let o = Obj {}
+    o.put("success", flag(false))
+    o.put("error", error.value())
+    o.value().encode()
+}
+
+/// The code for an HTTP status, when the API gave none.
+priv fn status_code(status: u16) -> str {
+    if status == 400 || status == 422 { "invalid_request" }
+    else if status == 401 { "unauthorized" }
+    else if status == 402 { "insufficient_credits" }
+    else if status == 403 { "forbidden" }
+    else if status == 404 { "not_found" }
+    else if status == 408 { "timeout" }
+    else if status == 409 { "conflict" }
+    else if status == 413 { "payload_too_large" }
+    else if status == 429 { "rate_limited" }
+    else if status >= 500 { "server_error" }
+    else { "http_$status" }
+}
+
+priv fn is_api_code(code: str) -> bool {
+    if code.len() < 3 || code.len() > 64 || !std.text.is_ascii_alpha(code.byte(0)) { return false }
+    for i in 0..code.len() { if !std.text.is_ascii_alnum(code.byte(i)) && code.byte(i) != '_' { return false } }
+    true
+}
+
+/// What the API answered: its JSON, or the failure to report.
+priv fn answered(tool: str, r: fcb.api.Reply) -> Result<std.json.Value, Answer> {
+    let v = std.json.Value.parse(r.body) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let refused = if v.get_view("success") is .Some(s) { !(s.as_bool() ?? true) } else { false }
+    if r.status >= 200 && r.status < 300 && !refused && v.is_object() { return .Ok(move v) }
+    let message = text_at(v, "error")
+    if message.len() == 0 { message = "Firecrawl request failed (HTTP ${r.status})" }
+    let said = text_at(v, "code")
+    let e = Obj {}
+    e.put_text("code", if is_api_code(said) { said } else { status_code(r.status) })
+    e.put_number("status", r.status.to_u64())
+    e.put_text("message", message)
+    .Err(Answer { text: "Tool '$tool' execution failed: $message", structured: failure(move e), failed: true })
+}

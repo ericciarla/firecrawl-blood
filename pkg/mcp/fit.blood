@@ -1,0 +1,210 @@
+/// Keeping answers short enough for a model: what does not fit is left out, and the answer says what
+/// is missing and which call brings it.
+namespace fcb.mcp
+
+/// How to ask for what was cut: a tool and the arguments it had.
+priv struct Again {
+    tool: str
+    args: Obj
+    /// Whether the call starts over instead of reading on.
+    whole: bool = false
+}
+
+/// The call with one argument changed. One with very long arguments is described, not repeated.
+priv fn Again.with(a: Again, key: str, move v: std.json.Value) -> str {
+    let changed = "${std.json.encode(key)}: ${v.encode()}"
+    let args = Obj { keys: a.args.keys.clone(), values: a.args.values.clone() }
+    args.put(key, move v)
+    let call = args.value().encode()
+    if call.len() > 700 { "the same ${a.tool} call and $changed" } else { "${a.tool} $call" }
+}
+
+priv fn Again.rest(a: Again, offset: u64) -> str {
+    if !a.whole { return "Read on with ${a.with("offset", std.json.Value.from_u64(offset))}." }
+    let args = Obj { keys: a.args.keys.clone(), values: a.args.values.clone() }
+    "Read the whole page with ${a.tool} ${args.value().encode()}."
+}
+
+/// Room kept for the sentences that say what was cut.
+priv const SAYS_ROOM: u64 = 1200
+/// Metadata longer than this is cut, whatever else there is room for.
+priv const METADATA_ROOM: u64 = 6000
+priv const METADATA_FIRST: [str; 9] = ["title", "description", "language", "sourceURL", "url", "statusCode", "contentType", "error", "numPages"]
+/// What to show first of a page that has several formats.
+priv const TEXTS: [str; 4] = ["markdown", "html", "rawHtml", "summary"]
+
+/// How many bytes `v` takes in an answer, inside an object.
+priv fn shown_len(v: std.json.Value) -> u64 {
+    if v.as_str_view() is .Some(s) { return escaped_len(s) + 2 }
+    let p = pretty(v)
+    // Every line moves two spaces to the right.
+    p.len() + 2 * p.count("\n")
+}
+
+/// The end of the longest piece of `s` from `from` on that takes at most `room` bytes in JSON. It ends
+/// at a paragraph, a line or a word where there is one near.
+priv fn piece_end(s: str, from: u64, room: u64) -> u64 {
+    let n: u64 = 0
+    let end = from
+    while end < s.len() {
+        n += escaped(s.byte(end))
+        if n > room { break }
+        end += 1
+    }
+    if end >= s.len() { return s.len() }
+    let far = from + (end - from) / 5 * 4
+    let part: view str = s[from..s.floor_char_boundary(end)]
+    for mark in ["\n\n", "\n", " "] {
+        let at = from + (part.rfind(mark) ?? 0) + mark.len()
+        if at > far { return at }
+    }
+    s.floor_char_boundary(end)
+}
+
+/// `metadata` within its room: the members that matter most first, long texts cut. `left` counts the rest.
+priv fn fit_metadata(move v: std.json.Value, mut left: u64) -> std.json.Value {
+    if shown_len(v) <= METADATA_ROOM || !v.is_object() { return move v }
+    let from = Obj.of(move v)
+    let to = Obj {}
+    let used: u64 = 0
+    let order: Vec<str> = []
+    for k in METADATA_FIRST { if from.find(k) is .Some(_) { order.push(k.clone()) } }
+    // A page can have any number of them, and only so many fit.
+    for i in 0..std.num.min(from.keys.len(), 1000) { if !order.contains(from.keys[i]) { order.push(from.keys[i].clone()) } }
+    left += from.keys.len() - order.len()
+    for k in order {
+        let Option.Some(m) = from.take(k) else { continue }
+        if m.as_str() is .Some(s) && s.len() > 600 { m = text("${s[..s.floor_char_boundary(500)]}...") }
+        let size = k.len() + shown_len(m) + 8
+        if used + size > METADATA_ROOM { left += 1; continue }
+        used += size
+        to.put(k, move m)
+    }
+    to.value()
+}
+
+/// The member that a long answer is cut in: a page's text if it has one, else the longest member.
+priv fn main_member(o: Obj) -> str {
+    for k in TEXTS { if o.get(k) is .Some(v) && v.is_str() { return k.clone() } }
+    let best = ""
+    let most: u64 = 0
+    for i in 0..o.keys.len() {
+        if o.keys[i] == "metadata" || o.keys[i] == "warning" { continue }
+        let n = shown_len(o.values[i])
+        if n > most { most = n; best = o.keys[i].clone() }
+    }
+    best
+}
+
+/// Thousands apart, as in 1,234,567.
+priv fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..(i + 1)])
+    }
+    out
+}
+
+/// A page (or anything else with one long text) in at most `most` bytes (0 for any number), read from byte `offset` of
+/// that text. `only` is how a format alone is asked for, and empty if the tool has no formats.
+priv fn fit_page(move v: std.json.Value, offset: u64, most: u64, again: Again) -> std.json.Value {
+    if offset == 0 && (most == 0 || pretty(v).len() <= most) { return move v }
+    let from = Obj.of(move v)
+    let name = main_member(from)
+    let main = from.take(name) ?? std.json.Value.Null
+    if main.is_array() {
+        let total = main.len()
+        let items: Vec<std.json.Value> = []
+        let i: u64 = 0
+        for x in move items_of(move main) { if i >= offset { items.push(move x) }; i += 1 }
+        return fit_list(move from, name, move items, offset, total, name, most, again)
+    }
+    let says: Vec<str> = []
+    if from.take("warning") is .Some(w) && w.as_str() is .Some(s) && s.len() > 0 { says.push(s[..s.floor_char_boundary(500)].clone()) }
+    let out = Obj {}
+    out.put_text("warning", "")
+    let room = if most == 0 { std.u64.MAX / 2 } else { std.num.max(most, 4000) }
+    let used = SAYS_ROOM
+    let rest = Obj {}
+    if offset == 0 {
+        let left: u64 = 0
+        if from.take("metadata") is .Some(m) {
+            let kept = fit_metadata(move m, mut left)
+            used += shown_len(kept) + 20
+            rest.put("metadata", move kept)
+        }
+        if left > 0 { says.push("$left metadata members were left out.") }
+        for i in 0..from.keys.len() {
+            let size = shown_len(from.values[i])
+            if used + size > room / 3 {
+                let k = from.keys[i].clone()
+                says.push("`$k` (${grouped(size)} bytes) was left out: get it alone with ${again.with("formats", list([text(k)]))}.")
+                continue
+            }
+            used += size + from.keys[i].len() + 8
+            rest.put(from.keys[i], from.values[i].clone())
+        }
+    }
+    let whole = if main.as_str() is .Some(s) { s } else { pretty(main) }
+    let start = whole.floor_char_boundary(std.num.min(offset, whole.len()))
+    let end = piece_end(whole, start, room - std.num.min(used, room - 1000))
+    if offset > 0 && start >= whole.len() { says.push("Offset ${grouped(offset)} is past the end: `$name` has ${grouped(whole.len())} bytes.") }
+    else if end < whole.len() || start > 0 {
+        says.push("This is `$name` from byte ${grouped(start)} to ${grouped(end)} of ${grouped(whole.len())}.")
+        says.push(if end < whole.len() { again.rest(end) } else { "It ends here." })
+    }
+    out.put_text("warning", std.text.join(says, " "))
+    if name.len() > 0 { out.put_text(name, whole[start..end].clone()) }
+    for i in 0..rest.keys.len() { out.put(rest.keys[i], rest.values[i].clone()) }
+    out.value()
+}
+
+/// How many of `items` fit in `room` bytes, one at least.
+priv fn fitting(items: Vec<std.json.Value>, room: u64) -> u64 {
+    let used: u64 = 0
+    for i in 0..items.len() {
+        // Two levels deeper than on its own.
+        used += shown_len(items[i]) + 6
+        if used > room { return std.num.max(i, 1) }
+    }
+    items.len()
+}
+
+/// An answer whose member `name` is a list. `items` are its entries from number `offset` on, and
+/// `total` is how many there are in all. `what` is what they are called.
+priv fn fit_list(move o: Obj, name: str, move items: Vec<std.json.Value>, offset: u64, total: u64, what: str, room: u64, again: Again) -> std.json.Value {
+    let _ = o.take(name)
+    let says: Vec<str> = []
+    if o.take("warning") is .Some(w) && w.as_str() is .Some(s) && s.len() > 0 { says.push(s.clone()) }
+    let base = Obj { keys: o.keys.clone(), values: o.values.clone() }
+    let used = shown_len(base.value()) + SAYS_ROOM + (if says.len() > 0 { says[0].len() } else { 0 })
+    let left = if room == 0 { std.u64.MAX / 2 } else if used + 4000 > room { 4000 } else { room - used }
+    let n = fitting(items, left)
+    let shown: Vec<std.json.Value> = []
+    let i: u64 = 0
+    for x in move items {
+        i += 1
+        if i > n { break }
+        shown.push(if n == 1 && x.is_object() { fit_entry(move x, left) } else { move x })
+    }
+    if offset > 0 && n == 0 && offset >= total { says.push("Offset ${grouped(offset)} is past the end: there are ${grouped(total)} $what.") }
+    else if offset + n < total || offset > 0 {
+        says.push("These are $what ${grouped(offset + 1)} to ${grouped(offset + n)} of ${grouped(total)}.")
+        if offset + n < total { says.push(again.rest(offset + n)) }
+    }
+    let out = Obj {}
+    if says.len() > 0 { out.put_text("warning", std.text.join(says, " ")) }
+    for i in 0..o.keys.len() { out.put(o.keys[i], o.values[i].clone()) }
+    out.put(name, list(move shown))
+    out.value()
+}
+
+/// One page of a crawl that is too long for an answer on its own.
+priv fn fit_entry(move v: std.json.Value, room: u64) -> std.json.Value {
+    let url = if v.get_view("metadata") is .Some(m) { text_at(m, "sourceURL") } else { "" }
+    let args = Obj {}
+    args.put_text("url", url)
+    fit_page(move v, 0, room, Again { tool: "firecrawl_scrape", args: move args, whole: true })
+}

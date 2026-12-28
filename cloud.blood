@@ -5,7 +5,8 @@ namespace fcb
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     let v = std.os.env(name) catch { NotFound { .. } => return fallback.clone() }
     let t = v.trim().clone()
-    if t.len() == 0 { fallback.clone() } else { t }
+    // The second is how a settings file that asks for a variable reads when it is not set.
+    if t.len() == 0 || t == "$${$name:-}" { fallback.clone() } else { t }
 }
 
 pub struct CloudCfg {

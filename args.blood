@@ -29,6 +29,7 @@ pub struct Args {
     port: u16 = 3002
     token: str = ""
     user_agent: str = ""
+    max_chars: u64 = 40_000
     bad: str = ""
 }
 
@@ -81,6 +82,7 @@ priv fn Args.valued(mut a: Args, flag: str, v: str) -> bool {
             if name.len() == 0 || v.contains("/") || v.contains("*") { a.reject("--allowed-host $v: give one host name, such as host.docker.internal") }
             a.allowed_hosts.push(name)
         }
+        "--max-chars" => a.max_chars = a.number(flag, v, COUNT_MAX),
         "--repeat" => a.repeat = a.number(flag, v, COUNT_MAX),
         _ => return false,
     }

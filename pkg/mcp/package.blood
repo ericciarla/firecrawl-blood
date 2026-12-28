@@ -1,0 +1,11 @@
+/// Firecrawl's MCP server on stdin and stdout, and `fcb init`, which adds it to AI tools.
+Package {
+    name: "fcb.mcp"
+    version: "0.4.0"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "fcb.api" }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+}

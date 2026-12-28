@@ -1,0 +1,168 @@
+/// Turning a tool's arguments into the body of an API request, as firecrawl-mcp does.
+namespace fcb.mcp
+
+/// Page scrapes get at least this long: a shorter time that an agent picked fails pages that load
+/// when given a little more.
+priv const LEAST_TIMEOUT_MS: u64 = 45_000
+
+/// `o` without the members that are null, blank or empty.
+priv fn filled(o: Obj) -> Obj {
+    let out = Obj {}
+    for i in 0..o.keys.len() {
+        let empty = match o.values[i] {
+            .Null => true,
+            .Str { value } => std.text.trim(value).len() == 0,
+            .List { items } => items.len() == 0,
+            .Object { keys, .. } => keys.len() == 0,
+            .Bool { .. } | .Number { .. } => false,
+        }
+        if !empty { out.put(o.keys[i], o.values[i].clone()) }
+    }
+    out
+}
+
+/// {"type": kind} and the members of `options`.
+priv fn typed(kind: str, options: Option<std.json.Value>) -> std.json.Value {
+    let o = Obj {}
+    o.put_text("type", kind)
+    if options is .Some(v) {
+        let more = Obj.of(v.clone())
+        for i in 0..more.keys.len() { if more.keys[i] != "type" { o.put(more.keys[i], more.values[i].clone()) } }
+    }
+    o.value()
+}
+
+/// Scrape options as the API takes them: each option object goes into its entry of `formats` or
+/// `parsers`. A list of parsers that is there but empty stays, because it means "parse nothing".
+priv fn api_options(move args: Obj) -> Obj {
+    let given: Vec<(str, Option<std.json.Value>)> = []
+    let pdf = Obj {}
+    for f in OPTION_FIELDS {
+        let v = args.take(f.2)
+        if f.1 == "pdf" { if move v is .Some(o) { pdf = filled(Obj.of(move o)) } } else { given.push((f.1.clone(), move v)) }
+    }
+    if args.take("formats") is .Some(v) {
+        let out: Vec<std.json.Value> = []
+        for x in move items_of(move v) {
+            let kind = x.as_str() ?? ""
+            let entry = move x
+            for g in given {
+                if g.0 != kind { continue }
+                let always = kind == "json" || kind == "query" || kind == "parse" || kind == "network"
+                let any = if g.1 is .Some(o) { filled(Obj.of(o.clone())).keys.len() > 0 } else { false }
+                if always || any { entry = typed(kind, g.1) }
+            }
+            out.push(move entry)
+        }
+        if out.len() > 0 { args.put("formats", list(move out)) }
+    }
+    let parsers: Option<Vec<std.json.Value>> = if args.take("parsers") is .Some(v) { .Some(items_of(move v)) } else { .None }
+    let nothing = if parsers is .Some(p) { p.len() == 0 && pdf.keys.len() == 0 } else { false }
+    if pdf.keys.len() > 0 {
+        let out: Vec<std.json.Value> = [typed("pdf", .Some(pdf.value()))]
+        if move parsers is .Some(p) { for x in move p { if x.as_str() != .Some("pdf") { out.push(move x) } } }
+        args.put("parsers", list(move out))
+    } else if move parsers is .Some(p) { args.put("parsers", list(move p)) }
+    let blank = if args.get("profile") is .Some(p) { std.text.trim(text_at(p, "name")).len() == 0 && p.get_view("name") is .Some(_) } else { false }
+    if blank { let _ = args.take("profile") }
+    let out = filled(args)
+    if nothing { out.put("parsers", list([])) }
+    out
+}
+
+/// What is wrong with the `formats` of scrape options, in firecrawl-mcp's words; empty if nothing is.
+priv fn formats_fault(options: Obj) -> str {
+    let Option.Some(all) = options.get("formats") else { return "" }
+    let seen: Vec<str> = []
+    for i in 0..all.len() {
+        let Option.Some(f) = all.at_view(i) else { continue }
+        let kind = text_at(f, "type")
+        if (kind == "parse" || kind == "network") && seen.contains(kind) { return "You may only specify one \"$kind\" format." }
+        seen.push(kind.clone())
+        if kind == "parse" {
+            let fields: u64 = 0
+            let fine = if f.get_view("rules") is .Some(r) { good_rules(r, 1, mut fields) } else { false }
+            if !fine { return "formats \"parse\" needs parseOptions.rules with a non-empty object mapping valid field names to CSS selector strings (e.g. \"h1\", \"a@href\") or { selector, type: \"item\"|\"list\", output } objects." }
+        }
+        if kind == "network" && !good_globs(f) {
+            return "formats \"network\" needs networkOptions.urls with 1 to 10 full URL globs starting with http://, https://, or *:// (max 2048 characters, no whitespace or control characters)."
+        }
+        if kind == "json" && text_at(f, "prompt").len() == 0 && f.get_view("schema") is .None {
+            return "formats \"json\" needs jsonOptions with a prompt or a schema. To ask a question about the page, use formats [\"query\"] with queryOptions.prompt instead."
+        }
+        if kind == "query" && std.text.trim(text_at(f, "prompt")).len() == 0 { return "formats \"query\" needs queryOptions with a non-empty prompt." }
+    }
+    ""
+}
+
+priv fn good_globs(f: std.json.Value) -> bool {
+    let Option.Some(urls) = f.get_view("urls") else { return false }
+    if urls.len() == 0 || urls.len() > 10 { return false }
+    for i in 0..urls.len() {
+        let u = if urls.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" }
+        let rest: u64 = if u.starts_with("http://") { 7 } else if u.starts_with("https://") { 8 } else if u.starts_with("*://") { 4 } else { 0 }
+        if rest == 0 || chars(u) > 2048 { return false }
+        for k in 0..u.len() { if u.byte(k) <= 32 || u.byte(k) == 127 { return false } }
+        let host = u[rest..].clone()
+        for end in ["/", "?", "#"] { host = before(host, end) }
+        host = after_last(host, "@")
+        if host.len() == 0 || host.starts_with(":") { return false }
+    }
+    true
+}
+
+priv fn good_selector(s: str) -> bool {
+    let t = std.text.trim(s)
+    t.len() > 0 && chars(t) <= 1000 && !t.starts_with("<")
+}
+
+priv fn good_attribute(s: str) -> bool {
+    if s.len() == 0 || !(std.text.is_ascii_alpha(s.byte(0)) || s.byte(0) == '_') { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != ':' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn good_rules(v: std.json.Value, depth: u64, mut fields: u64) -> bool {
+    let .Object { keys, values } = v else { return false }
+    if keys.len() == 0 { return false }
+    for i in 0..keys.len() {
+        fields += 1
+        if fields > 100 || std.text.trim(keys[i]).len() == 0 || keys[i] == "__proto__" || keys[i] == "constructor" || keys[i] == "prototype" { return false }
+        if values[i].as_str() is .Some(rule) {
+            if last_of(rule, "@") is .Some(at) { if !good_selector(rule[..at]) || !good_attribute(std.text.trim(rule[(at + 1)..])) { return false } }
+            else if !good_selector(rule) { return false }
+            continue
+        }
+        let .Object { keys: names, .. } = values[i] else { return false }
+        for k in 0..names.len() { let n = names.get(k); if n != "selector" && n != "type" && n != "output" { return false } }
+        if !good_selector(text_at(values[i], "selector")) { return false }
+        if values[i].get_view("type") is .Some(t) && t.as_str() != .Some("item") && t.as_str() != .Some("list") { return false }
+        if values[i].get_view("output") is .Some(o) {
+            if o.as_str() is .Some(s) { if s != "text" && s != "html" && !(s.starts_with("@") && good_attribute(s[1..])) { return false } }
+            else if depth >= 5 || !good_rules(o, depth + 1, mut fields) { return false }
+        }
+    }
+    true
+}
+
+/// The number in `v`, whole and not negative; 0 otherwise.
+priv fn count_of(v: std.json.Value) -> u64 {
+    let n = v.as_f64() ?? 0.0
+    if n >= 1.0 && n < 9.0e15 { n.to_i64().to_u64() } else { 0 }
+}
+
+/// The count in the member `key` of `v`; 0 when there is none.
+priv fn count_at(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(n) { count_of(n) } else { 0 } }
+
+/// Takes the count `key` out of `o`; 0 when there is none.
+priv fn take_count(mut o: Obj, key: str) -> u64 { if o.take(key) is .Some(n) { count_of(n) } else { 0 } }
+
+/// Raises a timeout that is too short for a page.
+priv fn lift_timeout(mut args: Obj) {
+    if args.get("timeout") is .None { return }
+    let ms = take_count(mut args, "timeout")
+    args.put_number("timeout", std.num.max(ms, LEAST_TIMEOUT_MS))
+}

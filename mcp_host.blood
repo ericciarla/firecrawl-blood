@@ -1,0 +1,129 @@
+/// `fcb mcp` and `fcb init`: the program's side of the MCP package.
+namespace fcb
+
+/// Where Firecrawl's own MCP server is, for the tools that run on Firecrawl Cloud.
+priv const HOSTED_MCP: str = "https://mcp.firecrawl.dev/v2/mcp"
+/// The most of a local file that is read.
+priv const FILE_MAX: u64 = 50 << 20
+
+/// What the Cloud is to `fcb mcp`, and what to say about it on stderr.
+priv fn cloud_for_tools(cfg: CloudCfg) -> (fcb.mcp.Cloud, str) needs { std.sys.Env } {
+    let home = (std.url.parse(cfg.base) catch { std.Malformed { .. } => return (.Off, "FIRECRAWL_API_URL is not an address, so only the tools that run on this machine are listed") }).host
+    if home != "api.firecrawl.dev" { return (.Off, "FIRECRAWL_API_URL is not Firecrawl Cloud, so only the tools that run on this machine are listed") }
+    if std.text.lower(env_or("FIRECRAWL_CLOUD", "")) == "search" { return (.Open, "") }
+    if !cfg.on { return (.Off, "") }
+    (if cfg.key.len() > 0 { fcb.mcp.Cloud.Account } else { fcb.mcp.Cloud.Open }, "")
+}
+
+priv layer ForTools(d: Desk, cloud: fcb.mcp.Cloud): fcb.mcp.Host needs { Web, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn call(r: api.Request) -> api.Reply { d.answer(r) }
+    fn cloud() -> fcb.mcp.Cloud { cloud }
+    fn cloud_tool(message: str) -> api.Reply { hosted(message, d.cloud) }
+    fn parse(path: str, content_type: str, options: str) -> api.Reply { parse_file(d, path, content_type, options) }
+    fn is_private(url: str) -> bool { is_private_url(url) }
+    fn end(code: u8) { std.sys.Process.exit(code) }
+}
+
+priv fn failed_reply(code: str, error: str) -> api.Reply { api.fault_reply(api.Fault { code: code.clone(), error: error.clone() }) }
+
+/// Sends one JSON-RPC message to Firecrawl's MCP server.
+priv fn hosted(message: str, cfg: CloudCfg) -> api.Reply needs { Web } {
+    let req = http.ClientRequest.post(HOSTED_MCP)
+        .with_json_body(message)
+        .with_timeout(http.ClientTimeout { total_ms: 300_000 })
+        .with_max_response_bytes(MAX_BODY)
+    let signed = try {
+        let r = req.with_header("Accept", "application/json, text/event-stream")?.with_header("x-origin", "fcb@blood-$VERSION")?.with_header("User-Agent", "fcb/$VERSION")?
+        if cfg.key.len() > 0 { r.with_bearer(cfg.key)? } else { r }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return failed_reply("BAD_REQUEST", "FIRECRAWL_API_KEY has a character that a header cannot hold"),
+    }
+    let resp = Web.send(signed, false) catch { e => return failed_reply("CLOUD_ERROR", "could not reach Firecrawl Cloud: ${std.text.show(e)}") }
+    let status = resp.status
+    api.Reply { status, body: body_text(mut resp) ?? "" }
+}
+
+/// The type of a file that does not say what it is, by the end of its name.
+priv fn type_by_name(ext: str) -> str {
+    match ext {
+        "html" | "htm" | "xhtml" => "text/html",
+        "txt" | "text" | "md" | "markdown" | "csv" | "tsv" | "log" => "text/plain",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "",
+    }
+}
+
+priv fn text_page(move text: str, at: str, ctype: str, spec: api.ScrapeSpec) -> api.Scraped {
+    let p = api.Page { url: at.clone(), status: 200, content_type: ctype.clone() }
+    let none = [f.name.clone() for f in spec.formats if f.name != "markdown"]
+    if none.len() > 0 { p.warnings.push("This file is plain text, so it has no ${std.text.join(none, ", ")}.") }
+    if spec.wants("markdown") { p.markdown = .Some(text) }
+    .Page(p)
+}
+
+/// Reads a document on this machine, as a scrape reads one from the web.
+priv fn parse_file(d: Desk, path: str, content_type: str, options: str) -> api.Reply needs { std.sys.Fs } {
+    let v = std.json.Value.parse(options) catch { std.json.Bad { .. } => return failed_reply("BAD_REQUEST", "The options must be JSON.") }
+    let std.json.Value.Object { keys, values } = v else { return failed_reply("BAD_REQUEST", "The options must be a JSON object.") }
+    // The options are a scrape's, so they are read as one's, for an address that stands for the file.
+    let o = api.Fields {}
+    for i in 0..keys.len() { if keys[i] != "url" { o.raw(keys[i], values[i].encode()) } }
+    o.text("url", "http://localhost/")
+    let spec = match read_call(d.config, api.Request { method: "POST", path: "/v2/scrape", body: o.object() }) {
+        .Scrape { spec, .. } => spec,
+        .Reply(r) => return r,
+        _ => return failed_reply("BAD_REQUEST", "These options are not for a file."),
+    }
+    let how = conversion_of(spec, false) catch { b => { let f = selector_fault(b); return api.fault_reply(f) } }
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => return failed_reply("BAD_REQUEST", "cannot read $path: ${kind.message()}") }
+    if !(stat.kind is .File) { return failed_reply("BAD_REQUEST", "$path is not a file") }
+    if stat.len > FILE_MAX { return failed_reply("PAYLOAD_TOO_LARGE", "$path has more than ${FILE_MAX >> 20} MB") }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => return failed_reply("BAD_REQUEST", "cannot read $path: ${kind.message()}") }
+    let ext = doc.extension(path)
+    let ctype = if content_type.len() > 0 { content_type.clone() } else { type_by_name(ext) }
+    let mime = mime_of(ctype)
+    let at = "file://$path"
+    let kind = doc.sniff(bytes, mime, ext)
+    let got = if kind != doc.Kind.Web { scrape_document(kind, move bytes, at, 200, ctype, spec, deadline_in(spec.timeout_ms)) } else {
+        let shape = shape_of(mime, bytes)
+        if shape == Shape.Other || (mime.len() == 0 && !starts_like_html(bytes)) { return failed_reply("UNSUPPORTED_CONTENT_TYPE", "fcb cannot read this kind of file: $path") }
+        let text = if bytes.len() == 0 { "" } else { charset.text(move bytes, ctype) }
+        if shape == Shape.Html { scrape_html(move text, at, 200, ctype, spec, how).got } else { text_page(move text, at, ctype, spec) }
+    }
+    api.scrape_reply(path, spec, got)
+}
+
+/// `fcb mcp`. `max_bytes` 0 means answers of any size.
+priv fn cmd_mcp(max_bytes: u64) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let cfg = cloud_cfg()
+    let (cloud, note) = cloud_for_tools(cfg)
+    if note.len() > 0 { std.sys.Stdio.eprintln("fcb mcp: $note") }
+    let d = Desk.open(cfg, api.Gate {})
+    let code = serve_tools(d, cloud, max_bytes)
+    d.shut()
+    code
+}
+
+priv fn serve_tools(d: Desk, cloud: fcb.mcp.Cloud, max_bytes: u64) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let clock = fork { d.keep_time() }
+        let code = provide { ForTools(d, cloud) } { fcb.mcp.serve(fcb.mcp.ServeOptions { version: VERSION, max_bytes }) }
+        // Nobody is left to ask for a crawl that still runs.
+        std.sys.Process.exit(code)
+        d.later.close()
+        clock.join_ok()
+        code
+    }
+}
+
+/// `fcb init`.
+priv fn cmd_init(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let rest: Vec<str> = []
+    for i in 1..argv.len() { rest.push(argv[i].clone()) }
+    fcb.mcp.init(VERSION, std.sys.Process.self_path() ?? "fcb", rest)
+}

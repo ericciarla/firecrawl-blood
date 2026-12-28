@@ -1,0 +1,73 @@
+/// What the calls of one session share.
+namespace fcb.mcp
+
+/// How to serve.
+pub struct ServeOptions {
+    /// This program's version.
+    pub version: str
+    /// About how many bytes an answer may have; 0 for any number.
+    pub max_bytes: u64 = 40_000
+}
+
+/// The client that a running tool answers.
+priv shareable service Caller {
+    /// Tells it how far the call is. `total` 0 means not known.
+    fn progress(done: u64, total: u64, message: str);
+    /// Whether it no longer wants the answer, or has gone.
+    fn gone() -> bool;
+}
+
+priv struct Kept {
+    key: str = ""
+    json: str = ""
+    at: u64 = 0
+}
+
+/// Long results that were cut, for a while, so that reading on asks for nothing again.
+pub struct Shelf {
+    items: Vec<Kept> = []
+}
+
+priv const KEPT_MOST: u64 = 8
+priv const KEPT_BYTES: u64 = 64 << 20
+priv const KEPT_NS: u64 = 15 * 60 * 1_000_000_000
+
+/// Drops what is too old, and the oldest until the rest fits.
+pub fn Shelf.trim(mut s: Shelf, now: u64) {
+    let bytes: u64 = 0
+    for k in s.items { bytes += k.json.len() }
+    let n: u64 = 0
+    while n < s.items.len() && (s.items.len() - n > KEPT_MOST || bytes > KEPT_BYTES || now > s.items[n].at + KEPT_NS) {
+        bytes -= s.items[n].json.len()
+        s.items[n].key = ""
+        n += 1
+    }
+    s.items.retain(|k| k.key.len() > 0)
+}
+
+pub fn Shelf.keep(mut s: Shelf, key: str, move json: str, now: u64) {
+    let i: u64 = 0
+    while i < s.items.len() { if s.items[i].key == key { let _ = s.items.remove(i) ?? Kept {} } else { i += 1 } }
+    s.items.push(Kept { key: key.clone(), json: move json, at: now })
+    s.trim(now)
+}
+
+pub fn Shelf.find(mut s: Shelf, key: str, now: u64) -> str {
+    s.trim(now)
+    for k in s.items { if k.key == key { return k.json.clone() } }
+    ""
+}
+
+/// The long results of a session.
+priv shareable service Results {
+    fn keep(key: str, json: str, now: u64);
+    /// Empty when it is not there any more.
+    fn find(key: str, now: u64) -> str;
+}
+
+priv layer Shelved(): Results {
+    let shelf: std.sync.Shared<std.sync.Mutex<Shelf>> = std.sync.Shared.new_mutex<Shelf>(Shelf {})
+
+    fn keep(key: str, json: str, now: u64) { std.sync.Shared.with_mutex(shelf) { mut s => s.keep(key, json.clone(), now) } }
+    fn find(key: str, now: u64) -> str { std.sync.Shared.with_mutex(shelf) { mut s => s.find(key, now) } }
+}

@@ -1,0 +1,415 @@
+/// Changing one entry of a settings file and leaving every other byte of it alone.
+namespace fcb.mcp
+
+/// How the server is started, as a settings file says it.
+priv struct Entry {
+    command: str
+    args: Vec<str>
+    /// Variables of the shell that the tool passes on only when the entry names them.
+    pass: Vec<str> = []
+}
+
+/// A settings file with the entry in it.
+priv struct Edited {
+    text: str
+    /// Whether there was an entry for this server before.
+    had: bool
+    /// Whether the entry that is there now is switched off.
+    off: bool = false
+    /// The names of other entries that also run Firecrawl.
+    also: Vec<str> = []
+    /// The variables that the entry sets itself.
+    env: Vec<str> = []
+}
+
+/// `s` with comments, commas before a closing bracket and a byte order mark turned into spaces, so
+/// that it is JSON of the same length. Nothing when a comment does not end.
+priv fn blanked(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    let n = s.len()
+    let i: u64 = 0
+    if s.starts_with("\u{feff}") { for k in 0..3 { out.set(k, ' ') }; i = 3 }
+    // The last byte that is not a space, where it is, and the one before it.
+    let last: u8 = 0
+    let last_at: u64 = 0
+    let before_last: u8 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            i = string_end(s, i)
+            before_last = last
+            last = '"'
+            last_at = i - 1
+            continue
+        }
+        if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            while i < n && s.byte(i) != '\n' && s.byte(i) != '\r' { out.set(i, ' '); i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            let end = s.find_from("*/", i + 2) ?? { return .None }
+            for k in i..(end + 2) { if s.byte(k) != '\n' && s.byte(k) != '\r' { out.set(k, ' ') } }
+            i = end + 2
+            continue
+        }
+        if (b == '}' || b == ']') && last == ',' && before_last != '{' && before_last != '[' && before_last != ',' && before_last != ':' { out.set(last_at, ' ') }
+        if !blank(b) { before_last = last; last = b; last_at = i }
+        i += 1
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// Where the string that starts at `at` ends: after its closing quote.
+priv fn string_end(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() {
+        if s.byte(i) == '\\' { i += 2; continue }
+        if s.byte(i) == '"' { return i + 1 }
+        i += 1
+    }
+    s.len()
+}
+
+/// Where the JSON value that starts at `at` ends.
+priv fn value_end(s: str, at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' { i = string_end(s, i); if depth == 0 { return i }; continue }
+        if b == '{' || b == '[' { depth += 1 }
+        else if b == '}' || b == ']' {
+            if depth == 0 { return i }
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        } else if depth == 0 && (b == ',' || blank(b)) { return i }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn skip_blank(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && blank(s.byte(i)) { i += 1 }
+    i
+}
+
+/// A member of an object: where its key and its value are.
+priv struct Member {
+    key: str
+    start: u64
+    at: u64
+    end: u64
+}
+
+/// The members of the object that opens at `open` in `s`, which is JSON.
+priv fn members_at(s: str, open: u64) -> Vec<Member> {
+    let out: Vec<Member> = []
+    let i = open + 1
+    loop {
+        i = skip_blank(s, i)
+        if i >= s.len() || s.byte(i) != '"' { return out }
+        let start = i
+        i = string_end(s, i)
+        let key = if parsed(s[start..i]) is .Some(k) { k.as_str() ?? "" } else { "" }
+        let at = skip_blank(s, skip_blank(s, i) + 1)
+        let end = value_end(s, at)
+        out.push(Member { key, start, at, end })
+        i = skip_blank(s, end)
+        if i >= s.len() || s.byte(i) != ',' { return out }
+        i += 1
+    }
+}
+
+/// Where the object at `path` opens; nothing when it is not there.
+priv fn object_at(s: str, path: Vec<str>) -> Option<u64> {
+    let open = skip_blank(s, 0)
+    if open >= s.len() || s.byte(open) != '{' { return .None }
+    for key in path {
+        let found: Option<u64> = .None
+        for m in members_at(s, open) { if m.key == key { found = .Some(m.at) } }
+        open = found ?? { return .None }
+        if s.byte(open) != '{' { return .None }
+    }
+    .Some(open)
+}
+
+/// The spaces that the line of byte `at` starts with.
+priv fn indent_at(s: str, at: u64) -> str {
+    let start = at
+    while start > 0 && s.byte(start - 1) != '\n' { start -= 1 }
+    let end = start
+    while end < s.len() && (s.byte(end) == ' ' || s.byte(end) == '\t') { end += 1 }
+    s[start..end].clone()
+}
+
+/// What one level is indented by.
+priv fn indent_unit(json: str) -> str {
+    let open = skip_blank(json, 0)
+    for m in members_at(json, open) {
+        let unit = indent_at(json, m.start)
+        if unit.len() > 0 && !unit.contains("\n") && json[open..m.start].contains("\n") { return unit }
+        break
+    }
+    "  "
+}
+
+/// Sets the member `key` of the object at `path`. `path` must be there.
+priv fn put_member(s: str, path: Vec<str>, key: str, v: std.json.Value) -> str {
+    let Option.Some(json) = blanked(s) else { return s.clone() }
+    let Option.Some(open) = object_at(json, path) else { return s.clone() }
+    let all = members_at(json, open)
+    let line = if s.contains("\r\n") { "\r\n" } else { "\n" }
+    let unit = indent_unit(json)
+    // What is in one line stays in it.
+    let flat = if all.len() > 0 { !json[open..all[0].start].contains("\n") } else { path.len() > 0 && !json[skip_blank(json, 0)..open].contains("\n") }
+    let own = if flat || all.len() == 0 { "${indent_at(json, open)}$unit" } else { indent_at(json, all[0].start) }
+    let written = if flat { v.encode() } else { indented(v, unit, own, line) }
+    let same: Option<u64> = .None
+    for i in 0..all.len() { if all[i].key == key { same = .Some(i) } }
+    if same is .Some(i) { return "${s[..all[i].at]}$written${s[all[i].end..]}" }
+    let member = "${std.json.encode(key)}: $written"
+    if all.len() == 0 {
+        let close = skip_blank(s, open + 1)
+        if flat && s.byte(close) == '}' { return "${s[..(open + 1)]}$member${s[close..]}" }
+        // A comment in it stays.
+        let rest = if s.byte(close) == '}' { "$line${indent_at(json, open)}${s[close..]}" } else { s[(open + 1)..].clone() }
+        return "${s[..(open + 1)]}$line$own$member$rest"
+    }
+    let end = all[all.len() - 1].end
+    if flat { return "${s[..end]}, $member${s[end..]}" }
+    // After a comma that is there already, and a comment on the same line.
+    let comma = skip_blank(json, end)
+    let at = end
+    let i = end
+    let has_comma = false
+    while i < comma && i < s.len() && s.byte(i) != '\n' {
+        if s.byte(i) == ',' && !has_comma && blanks_only(s[end..i]) { has_comma = true; at = i + 1 }
+        i += 1
+    }
+    let after = if s[at..i].contains("//") || s[at..i].contains("*/") { if s.byte(i - 1) == '\r' { i - 1 } else { i } } else { at }
+    "${s[..end]}${if has_comma { "" } else { "," }}${s[end..after]}$line$own$member${s[after..]}"
+}
+
+priv fn blanks_only(s: str) -> bool { std.text.trim(s).len() == 0 }
+
+/// `v` over several lines, the way the file is written.
+priv fn indented(v: std.json.Value, unit: str, own: str, line: str) -> str {
+    let out: Vec<str> = []
+    for l in pretty(v).lines() {
+        let deep: u64 = 0
+        while deep < l.len() && l.byte(deep) == ' ' { deep += 1 }
+        let start = if out.len() > 0 { own.clone() } else { "" }
+        for _ in 0..(deep / 2) { start.push(unit) }
+        out.push("$start${l[deep..]}")
+    }
+    std.text.join(out, line)
+}
+
+/// Takes the member `key` out of the object at `path`.
+priv fn drop_member(s: str, path: Vec<str>, key: str) -> str {
+    let out = s.clone()
+    loop {
+        let Option.Some(json) = blanked(out) else { return out }
+        let Option.Some(open) = object_at(json, path) else { return out }
+        let all = members_at(json, open)
+        let found: Option<u64> = .None
+        for i in 0..all.len() { if all[i].key == key { found = .Some(i) } }
+        let Option.Some(i) = found else { return out }
+        let start = all[i].start
+        let end = all[i].end
+        if i + 1 < all.len() { end = skip_blank(json, end) + 1 }
+        else if i > 0 {
+            // The comma before it goes too, but not what stands between them.
+            let comma = skip_blank(json, all[i - 1].end)
+            out = "${out[..comma]} ${out[(comma + 1)..]}"
+        }
+        // The whole line, when nothing else is on it.
+        let first = start
+        while first > 0 && (out.byte(first - 1) == ' ' || out.byte(first - 1) == '\t') { first -= 1 }
+        let last = end
+        while last < out.len() && (out.byte(last) == ' ' || out.byte(last) == '\t' || out.byte(last) == '\r') { last += 1 }
+        if first > 0 && out.byte(first - 1) == '\n' && last < out.len() && out.byte(last) == '\n' { start = first; end = last + 1 }
+        out = "${out[..start]}${out[end..]}"
+        if i > 0 && i + 1 == all.len() { out = without_space(out, all[i - 1].end) }
+    }
+}
+
+/// `s` without the space at `at`, where a comma was.
+priv fn without_space(s: str, at: u64) -> str { if at < s.len() && s.byte(at) == ' ' { "${s[..at]}${s[(at + 1)..]}" } else { s.clone() } }
+
+/// What an entry for a server at an address has, and one for a program has not.
+priv const REMOTE: [str; 5] = ["url", "serverUrl", "httpUrl", "headers", "type"]
+
+/// The arguments to start with: those that are there, when they already start this server.
+priv fn args_for(old: Obj, want: Entry) -> Vec<str> {
+    let now: Vec<str> = if old.get("args") is .Some(a) { [x.as_str() ?? "" for x in items_of(a.to_owned())] } else { [] }
+    let program = after_last(after_last(old.text("command"), "/"), "\\")
+    if (program != "fcb" && old.text("command") != want.command) || now.len() == 0 || now[0] != "mcp" { return want.args.clone() }
+    for a in want.args { if !now.contains(a) { now.push(a.clone()) } }
+    now
+}
+
+/// Puts the entry into JSON settings with comments, under `mcpServers`. An error says why not.
+priv fn edit_json(file: str, name: str, want: Entry) -> Result<Edited, str> {
+    let s = if blanks_only(file) { "{}\n" } else { file.clone() }
+    let Option.Some(json) = blanked(s) else { return .Err("a comment in it does not end") }
+    let root = std.json.Value.parse(json) catch { e => return .Err("it is not valid JSON (${where_in(s, e.at)})") }
+    if !root.is_object() { return .Err("it does not hold a JSON object") }
+    let whole = Obj.of(move root)
+    let servers = Obj {}
+    if whole.get("mcpServers") is .Some(v) {
+        if !v.is_object() { return .Err("its mcpServers is not an object") }
+        servers = Obj.of(v.to_owned())
+    } else { s = put_member(s, [], "mcpServers", (Obj {}).value()) }
+    let had = servers.find(name) is .Some(_)
+    let entry = Obj {}
+    if servers.get(name) is .Some(v) {
+        if !v.is_object() { return .Err("its entry ${std.json.encode(name)} is not an object") }
+        entry = Obj.of(v.to_owned())
+    }
+    let args = list([text(a) for a in args_for(entry, want)])
+    let path: Vec<str> = ["mcpServers", name.clone()]
+    let has_env = entry.find("env") is .Some(_)
+    let env = Obj {}
+    if entry.get("env") is .Some(v) { env = Obj.of(v.to_owned()) }
+    // An `env` that is not an object is left as it is.
+    let missing: Vec<str> = if has_env && !(if entry.get("env") is .Some(v) { v.is_object() } else { false }) { [] } else { [v.clone() for v in want.pass if env.find(v) is .None] }
+    for v in missing { env.put_text(v, from_shell(v)) }
+    if !had {
+        entry.put_text("command", want.command)
+        entry.put("args", args)
+        if missing.len() > 0 { entry.put("env", env.value()) }
+        s = put_member(s, ["mcpServers"], name, entry.clone().value())
+    } else {
+        for k in REMOTE {
+            if entry.find(k) is .None || (k == "type" && entry.text("type") == "stdio") { continue }
+            let _ = entry.take(k)
+            s = drop_member(s, path, k)
+        }
+        if entry.text("command") != want.command { entry.put_text("command", want.command); s = put_member(s, path, "command", text(want.command)) }
+        let same = if entry.get("args") is .Some(a) { a.encode() == args.encode() } else { false }
+        if !same { entry.put("args", args.clone()); s = put_member(s, path, "args", args) }
+        if missing.len() > 0 {
+            if has_env { for v in missing { s = put_member(s, ["mcpServers", name.clone(), "env"], v, text(from_shell(v))) } }
+            else { s = put_member(s, path, "env", env.clone().value()) }
+            entry.put("env", env.value())
+        }
+    }
+    let off = if entry.get("disabled") is .Some(d) { d.as_bool() ?? false } else { false }
+    let also: Vec<str> = []
+    for i in 0..servers.keys.len() { if servers.keys[i] != name && runs_firecrawl(servers.values[i]) && !also.contains(servers.keys[i]) { also.push(servers.keys[i].clone()) } }
+    let env_names = env_names_of(entry)
+    servers.put(name, entry.value())
+    whole.put("mcpServers", servers.value())
+    // Nothing is written unless the new text reads as exactly the settings that were meant.
+    let fine = if blanked(s) is .Some(j) && parsed(j) is .Some(v) { v.encode() == whole.value().encode() } else { false }
+    if !fine { return .Err("fcb could not change it safely") }
+    .Ok(Edited { text: s, had, off, also, env: env_names })
+}
+
+priv fn env_names_of(entry: Obj) -> Vec<str> { if entry.get("env") is .Some(v) { Obj.of(v.to_owned()).keys.clone() } else { [] } }
+
+/// The shell's variable `name` in Gemini CLI's settings: its name, never its value. Empty when it is not set.
+priv fn from_shell(name: str) -> str { "$${$name:-}" }
+
+/// Whether an entry runs one of Firecrawl's servers.
+priv fn runs_firecrawl(v: std.json.Value) -> bool {
+    let at = text_at(v, "command")
+    for k in ["url", "serverUrl", "httpUrl"] { at.push(" ${text_at(v, k)}") }
+    if v.get_view("args") is .Some(a) { for x in items_of(a.to_owned()) { at.push(" ${x.as_str() ?? ""}") } }
+    at.contains("firecrawl") || at.ends_with("/fcb mcp") || at.starts_with("fcb ")
+}
+
+/// A place in a text, for people.
+priv fn where_in(s: str, at: u64) -> str {
+    let upto: view str = s[..s.floor_char_boundary(std.num.min(at, s.len()))]
+    let last = if last_of(upto, "\n") is .Some(i) { i + 1 } else { 0 }
+    "line ${upto.count("\n") + 1}, column ${upto.len() - last + 1}"
+}
+
+/// How long Codex waits for a tool. A crawl takes longer than its own limit.
+priv const CODEX_SECONDS: str = "600"
+
+/// Puts the entry into Codex's TOML settings, under `mcp_servers`.
+priv fn edit_toml(s: str, name: str, want: Entry) -> Result<Edited, str> {
+    let root = toml_json(s) catch { e => return .Err("it is not valid TOML (line ${e.line}, column ${e.col})") }
+    let whole = Obj.of(move root)
+    let servers = if whole.get("mcp_servers") is .Some(v) { Obj.of(v.to_owned()) } else { Obj {} }
+    let had = servers.find(name) is .Some(_)
+    let entry = if servers.get(name) is .Some(v) { Obj.of(v.to_owned()) } else { Obj {} }
+    let args = args_for(entry, want)
+    let written = toml_list(args)
+    let pass = env_vars(entry, want)
+    let line = if s.contains("\r\n") { "\r\n" } else { "\n" }
+    let out = s.clone()
+    if !had {
+        if out.len() > 0 && !out.ends_with("\n") { out.push(line) }
+        if out.len() > 0 { out.push(line) }
+        out.push("[mcp_servers.$name]${line}command = ${toml.format_toml_string(want.command)}${line}args = $written$line${if pass.len() > 0 { "env_vars = ${toml_list(pass)}$line" } else { "" }}tool_timeout_sec = $CODEX_SECONDS$line")
+        entry.put("tool_timeout_sec", std.json.Value.from_u64(600))
+    }
+    if pass.len() > 0 { entry.put("env_vars", list([text(v) for v in pass])) }
+    entry.put_text("command", want.command)
+    entry.put("args", list([text(a) for a in args]))
+    for k in CODEX_REMOTE { let _ = entry.take(k) }
+    let off = if entry.get("enabled") is .Some(e) { !(e.as_bool() ?? true) } else { false }
+    let also: Vec<str> = []
+    for i in 0..servers.keys.len() { if servers.keys[i] != name && runs_firecrawl(servers.values[i]) { also.push(servers.keys[i].clone()) } }
+    if !toml_fine(out, s, name, entry) {
+        // It is there already, or `mcp_servers` is written in one line, which no table can add to.
+        let at = "mcp_servers.$name"
+        let ops: Vec<toml.EditOp> = [.Set { path: "$at.command", raw_value: want.command.clone(), as_string: true }, .Set { path: "$at.args", raw_value: written, as_string: false }]
+        if pass.len() > 0 { ops.push(.Set { path: "$at.env_vars", raw_value: toml_list(pass), as_string: false }) }
+        if !had { ops.push(.Set { path: "$at.tool_timeout_sec", raw_value: CODEX_SECONDS.clone(), as_string: false }) }
+        for k in CODEX_REMOTE { ops.push(.Del { path: "$at.$k", if_exists: true }) }
+        out = toml.edit(s, ops.view_of()) catch { _ => return .Err("fcb could not change it safely") }
+        if !toml_fine(out, s, name, entry) { return .Err("fcb could not change it safely") }
+    }
+    .Ok(Edited { text: out, had, off, also, env: env_names_of(entry) })
+}
+
+priv fn toml_list(items: Vec<str>) -> str { "[${std.text.join([toml.format_toml_string(a) for a in items], ", ")}]" }
+
+/// The entry's `env_vars` with the ones it has to pass on; empty when nothing has to be added.
+priv fn env_vars(entry: Obj, want: Entry) -> Vec<str> {
+    let now: Vec<str> = []
+    if entry.get("env_vars") is .Some(v) {
+        for x in items_of(v.to_owned()) {
+            // Codex also takes tables here. Those are their writer's business.
+            let .Some(name) = x.as_str() else { return [] }
+            now.push(name)
+        }
+    }
+    let set = if entry.get("env") is .Some(v) { Obj.of(v.to_owned()) } else { Obj {} }
+    let more: Vec<str> = [v.clone() for v in want.pass if !now.contains(v) && set.find(v) is .None]
+    if more.len() == 0 { return [] }
+    for v in more { now.push(v.clone()) }
+    now
+}
+
+priv const CODEX_REMOTE: [str; 5] = ["url", "bearer_token_env_var", "bearer_token", "http_headers", "env_http_headers"]
+
+priv fn toml_json(s: str) -> std.json.Value fails { toml.Error } { parsed(toml.encode_json(toml.parse(s)?, false)) ?? .Null }
+
+/// What `s` holds under `mcp_servers`, and what else, without `name`.
+priv fn toml_parts(s: str, name: str) -> (Obj, str) {
+    let whole = Obj.of(toml_json(s) catch { toml.Error { .. } => return (Obj {}, "broken") })
+    let servers = if whole.take("mcp_servers") is .Some(v) { Obj.of(move v) } else { Obj {} }
+    let entry = if servers.take(name) is .Some(v) { Obj.of(move v) } else { Obj {} }
+    (entry, "${servers.value().encode()} ${whole.value().encode()}")
+}
+
+/// Whether `s` has exactly the entry `meant`, in any order, and otherwise says what `before` says.
+priv fn toml_fine(s: str, before: str, name: str, meant: Obj) -> bool {
+    let (entry, rest) = toml_parts(s, name)
+    if rest == "broken" || rest != toml_parts(before, name).1 || entry.keys.len() != meant.keys.len() { return false }
+    for i in 0..meant.keys.len() {
+        let same = if entry.get(meant.keys[i]) is .Some(v) { v.encode() == meant.values[i].encode() } else { false }
+        if !same { return false }
+    }
+    true
+}

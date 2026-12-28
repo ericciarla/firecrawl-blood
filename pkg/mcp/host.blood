@@ -1,0 +1,21 @@
+/// An MCP server for Firecrawl's tools. The ones that run on this machine become calls to the
+/// Firecrawl API; the Cloud's own are passed on to Firecrawl's hosted MCP server.
+namespace fcb.mcp
+
+/// The program around this package.
+pub shareable service Host {
+    /// Answers an API call as `fcb serve` would.
+    fn call(r: fcb.api.Request) -> fcb.api.Reply;
+    /// What Firecrawl Cloud is to this run. Asked once, at the start.
+    fn cloud() -> Cloud;
+    /// Sends one JSON-RPC message to Firecrawl's hosted MCP server, with the account's key if there
+    /// is one. The body comes back as it was sent: JSON or an event stream.
+    fn cloud_tool(message: str) -> fcb.api.Reply;
+    /// Converts a file on this machine. `options` is what /v2/parse takes, and so is the reply.
+    fn parse(path: str, content_type: str, options: str) -> fcb.api.Reply;
+    /// Whether only this machine or its network knows the host of `url`.
+    fn is_private(url: str) -> bool;
+    /// Every answer is written: ends the program, so that no fetch that nobody waits for holds it up.
+    /// A host that returns gets the exit code from `serve`, once the last fetch is over.
+    fn end(code: u8);
+}

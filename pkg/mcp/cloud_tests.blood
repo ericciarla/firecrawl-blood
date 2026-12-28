@@ -1,0 +1,98 @@
+namespace fcb.mcp
+
+/// A Cloud that answers in an event stream, and a network where some names are private.
+priv layer FakeCloud: Host needs { Asked } {
+    fn call(_r: fcb.api.Request) -> fcb.api.Reply { fcb.api.Reply { status: 500 } }
+    fn cloud() -> Cloud { Cloud.Account }
+    fn cloud_tool(message: str) -> fcb.api.Reply {
+        Asked.note(message)
+        if message.contains("nokey") { return fcb.api.Reply { status: 401, body: "{\"success\":false,\"error\":\"Unauthorized: Invalid token\"}" } }
+        if message.contains("noerr") { return fcb.api.Reply { body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad\"}}" } }
+        let long = std.json.encode(lines(5000))
+        fcb.api.Reply { body: ": hello\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\ndata: \"result\":{\"content\":[{\"type\":\"text\",\"text\":\"x\"}],\"structuredContent\":{\"id\":\"s1\",\"web\":[{\"url\":\"https://a.com\",\"markdown\":$long},{\"markdown\":\"short\"},{\"markdown\":$long}]}}}\n\n" }
+    }
+    fn parse(_path: str, _content_type: str, _options: str) -> fcb.api.Reply { fcb.api.Reply {} }
+    fn end(_code: u8) {}
+    fn is_private(url: str) -> bool {
+        Asked.note("lookup $url")
+        for p in ["localhost", "192.168.", "10.0.", "[::1]", "intra.example"] { if url.contains(p) { return true } }
+        false
+    }
+}
+
+priv fn found_private(json: str) -> str needs { Host } fails { std.json.Bad } {
+    let seen: Vec<str> = []
+    private_url(std.json.Value.parse(json)?, mut seen)
+}
+
+test "private addresses are found wherever they are" {
+    provide { Log(), FakeCloud } {
+        assert found_private(r#"{"a":[{"b":"see HTTP://localhost:3000/x) now"}]}"#)? == "HTTP://localhost:3000/x"
+        assert found_private(r#"{"url":"localhost:8080"}"#)? == "localhost:8080"
+        assert found_private(r#"{"url":"192.168.1.5/admin"}"#)? == "192.168.1.5/admin"
+        assert found_private(r#"{"url":"[::1]:80"}"#)? == "[::1]:80"
+        assert found_private(r#"{"code":"await page.goto('https://wiki.intra.example/a')"}"#)? == "https://wiki.intra.example/a"
+        assert found_private(r#"{"u":"https://user:pw@10.0.0.1/"}"#)? == "https://user:pw@10.0.0.1/"
+        assert found_private(r#"{"includeDomains":["example.com","a.b.org"],"query":"localhost refused 192.168.1.1","n":1}"#)? == ""
+    }
+}
+
+test "a host is looked up once" {
+    provide { Log(), FakeCloud } {
+        assert found_private(r#"["https://a.com/1","https://a.com/2","http://a.com?x"]"#)? == ""
+        assert Asked.count("lookup") == 1
+    }
+}
+
+test "a call with a private address stays here" {
+    provide { Log(), FakeCloud } {
+        let Outcome.Result { json } = cloud_call(40_000, "firecrawl_interact", std.json.Value.parse(r#"{"url":"http://localhost/"}"#)?) else { assert false; return }
+        assert json.contains("private_address") && json.contains("\"isError\":true")
+        assert Asked.count("{") == 0
+    }
+}
+
+test "a Cloud result comes out of the event stream, with its long texts cut" {
+    provide { Log(), FakeCloud } {
+        let Outcome.Result { json } = cloud_call(40_000, "firecrawl_search", std.json.Value.parse(r#"{"query":"q"}"#)?) else { assert false; return }
+        assert Asked.first() == r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firecrawl_search","arguments":{"query":"q"}}}"#
+        let v = std.json.Value.parse(json)?.get("structuredContent")?
+        assert pretty(v).len() <= 40_000 && pretty(v).len() > 30_000
+        let pages = items_of(v.get("web")?)
+        assert text_at(pages[0], "markdown").contains("... [cut here: ") && text_at(pages[1], "markdown") == "short"
+        let whole = cloud_call(0, "firecrawl_search", std.json.Value.parse("{}")?)
+        assert whole is .Result { json } && json.len() > 200_000
+    }
+}
+
+test "errors of the Cloud keep their words" {
+    provide { Log(), FakeCloud } {
+        let Outcome.Result { json } = cloud_call(40_000, "nokey", std.json.Value.parse("{}")?) else { assert false; return }
+        assert json.contains("Unauthorized: Invalid token") && json.contains("\"code\":\"unauthorized\"")
+        let Outcome.Fault { code, message } = cloud_call(40_000, "noerr", std.json.Value.parse("{}")?) else { assert false; return }
+        assert code == -32602 && message == "bad"
+    }
+}
+
+/// The hosted server to someone without a key, whom it no longer serves.
+priv layer Keyless: Host needs { Asked } {
+    fn call(_r: fcb.api.Request) -> fcb.api.Reply { fcb.api.Reply { status: 500 } }
+    fn cloud() -> Cloud { Cloud.Open }
+    fn cloud_tool(message: str) -> fcb.api.Reply {
+        Asked.note(message)
+        let failed = message.contains("blood")
+        fcb.api.Reply { body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Create an API key.\"}],\"isError\":$failed}}" }
+    }
+    fn parse(_path: str, _content_type: str, _options: str) -> fcb.api.Reply { fcb.api.Reply {} }
+    fn end(_code: u8) {}
+    fn is_private(_url: str) -> bool { false }
+}
+
+test "without a key the answer says where fcb takes one" {
+    provide { Log(), Keyless } {
+        let Outcome.Result { json } = cloud_call(40_000, "firecrawl_search", std.json.Value.parse(r#"{"query":"blood"}"#)?) else { assert false; return }
+        assert json.contains("Create an API key.") && json.contains("FIRECRAWL_API_KEY") && json.contains("\"isError\":true")
+        let Outcome.Result { json: fine } = cloud_call(40_000, "firecrawl_search", std.json.Value.parse(r#"{"query":"b"}"#)?) else { assert false; return }
+        assert !fine.contains("FIRECRAWL_API_KEY")
+    }
+}

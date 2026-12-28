@@ -14,8 +14,13 @@ usage:
   fcb serve       [--host 127.0.0.1] [--port 3002] [--token TOKEN] [--allow-private]
                   [--allowed-host NAME]...
                   the Firecrawl v2 API, for its SDKs
+  fcb mcp [--public-only] [--max-chars N]
+                  Firecrawl's tools for AI agents, over MCP on stdin and stdout
+  fcb init [--agent NAME]... [--public-only] [--dry-run]
+                  adds those tools to Claude Code, Claude Desktop, Cursor, Windsurf,
+                  Gemini CLI and Codex
 
-scrape, crawl and map reach this machine and its network unless --public-only is given;
+scrape, crawl, map and mcp reach this machine and its network unless --public-only is given;
 serve does not unless --allow-private is. --user-agent TEXT replaces fcb's own.
 
 Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried
@@ -193,15 +198,16 @@ priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return 0 }
     if a.cmd.len() == 0 || a.cmd == "help" || a.cmd == "--help" || a.cmd == "-h" { say(HELP); return 0 }
     if a.bad.len() > 0 { std.sys.Stdio.eprintln(a.bad); say(HELP); return 2 }
-    if a.targets.len() == 0 && a.cmd != "serve" { say(HELP); return 2 }
+    if a.targets.len() == 0 && a.cmd != "serve" && a.cmd != "mcp" { say(HELP); return 2 }
     if a.cmd == "scrape" { return cmd_scrape(a) }
     if a.cmd == "crawl" { return cmd_crawl(a) }
     if a.cmd == "map" { return cmd_map(a) }
     if a.cmd == "file" { return cmd_file(a) }
+    if a.cmd == "mcp" { return cmd_mcp(a.max_chars) }
     if a.cmd == "serve" { return cmd_serve(a.serve_config()) }
     std.sys.Stdio.eprintln("unknown command ${a.cmd}")
     say(HELP)
@@ -213,6 +219,7 @@ priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let argv = std.os.args()
+        if argv.len() > 0 && argv[0] == "init" { return cmd_init(argv) }
         let a = parse_args(argv)
         let cfg = http.ClientReactorConfig.default()
             .with_allow_http(true)
