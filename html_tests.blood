@@ -122,3 +122,7 @@ test "a head inside another element is a stray tag" {
     }
     assert to_markdown("<html><head><title>T</title></head><p>x</p>", "https://e.com/", true).title == "T"
 }
+
+test "a select inside another only ends it" {
+    assert to_markdown("<p>a<select><option>b<select>c</p>", "https://e.com/", true).markdown == "ac"
+}

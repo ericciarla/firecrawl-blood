@@ -335,6 +335,11 @@ priv fn start_tag(mut b: Builder, node: Node, closed: bool) {
         table_part(mut b, node)
         return
     }
+    if node.tag == K_SELECT {
+        // One inside another only ends it.
+        let d = find_open(mut b, K_SELECT, W_SCOPE)
+        if d > 0 { leave(mut b, d - 1); return }
+    }
     if what & (W_SPECIAL | W_FORMAT) != 0 || node.tag == K_OPTION || node.tag == K_OPTGROUP { make_way(mut b, node) }
     if what & W_VOID != 0 || (closed && (node.tag == K_SVG || node.tag == K_MATH)) { let _ = add(mut b, node) } else { enter(mut b, node) }
 }
