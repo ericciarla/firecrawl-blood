@@ -72,3 +72,25 @@ test "Codex's settings get a table and keep the rest" {
     let flat = toml_after("mcp_servers = { other = { command = \"x\" } }\n")
     assert flat.contains("other = { command = \"x\" }") && flat.contains("/usr/bin/fcb")
 }
+
+priv fn naming() -> Entry { Entry { command: "/usr/bin/fcb", args: ["mcp"], pass: ["KEY", "CLOUD"] } }
+priv fn json_naming(s: str) -> str { match edit_json(s, "firecrawl", naming()) { .Ok(e) => e.text, .Err(why) => "refused: $why" } }
+priv fn toml_naming(s: str) -> str { match edit_toml(s, "firecrawl", naming()) { .Ok(e) => e.text, .Err(why) => "refused: $why" } }
+
+test "a tool that keeps variables to itself is asked for them by name" {
+    let all = "\"env\":{\"KEY\":\"$${KEY:-}\",\"CLOUD\":\"$${CLOUD:-}\"}"
+    assert json_naming("{\"mcpServers\":{\"x\":{}}}") == "{\"mcpServers\":{\"x\":{}, \"firecrawl\": {\"command\":\"/usr/bin/fcb\",\"args\":[\"mcp\"],$all}}}"
+    // What the user set stays, and only the rest is added.
+    let own = "{\"mcpServers\":{\"firecrawl\":{\"command\":\"/usr/bin/fcb\",\"args\":[\"mcp\"],\"env\":{\"KEY\":\"k\"}}}}"
+    assert json_naming(own) == "{\"mcpServers\":{\"firecrawl\":{\"command\":\"/usr/bin/fcb\",\"args\":[\"mcp\"],\"env\":{\"KEY\":\"k\", \"CLOUD\": \"$${CLOUD:-}\"}}}}"
+    assert json_naming(json_naming(own)) == json_naming(own)
+    let odd = "{\"mcpServers\":{\"firecrawl\":{\"command\":\"/usr/bin/fcb\",\"args\":[\"mcp\"],\"env\":3}}}"
+    assert json_naming(odd) == odd
+    let block = "[mcp_servers.firecrawl]\ncommand = \"/usr/bin/fcb\"\nargs = [\"mcp\"]\n"
+    assert toml_naming("") == "${block}env_vars = [\"KEY\", \"CLOUD\"]\ntool_timeout_sec = 600\n"
+    assert toml_naming(toml_naming("")) == toml_naming("")
+    let mine = toml_naming("${block}env_vars = [\n  \"HOME2\", # why\n]\n\n[mcp_servers.firecrawl.env]\nKEY = \"k\"\n")
+    assert mine.contains("env_vars = [\"HOME2\", \"CLOUD\"]") && mine.contains("[mcp_servers.firecrawl.env]\nKEY = \"k\"\n")
+    let tables = "${block}env_vars = [{ name = \"KEY\", source = \"remote\" }]\n"
+    assert toml_naming(tables) == tables
+}

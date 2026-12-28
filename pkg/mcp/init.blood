@@ -12,7 +12,22 @@ priv struct App {
     /// The tool is installed when one of these exists.
     signs: Vec<str>
     kind: Kind
+    shell: Shell = .Unsure
 }
+
+/// What a server that the tool starts sees of the shell's variables.
+@derive(Copy)
+priv enum Shell {
+    /// All of them.
+    All
+    /// Those that the entry names.
+    Named
+    /// Perhaps nothing: the tool is not started from a shell.
+    Unsure
+}
+
+/// The variables that `fcb mcp` reads.
+priv const VARIABLES: [str; 3] = ["FIRECRAWL_API_KEY", "FIRECRAWL_CLOUD", "FIRECRAWL_API_URL"]
 
 priv const NAMES: str = "claude-code, claude-desktop, cursor, windsurf, gemini, codex"
 priv const BACKUP: str = ".firecrawl-bak"
@@ -69,12 +84,12 @@ priv fn known_tools(home: str) -> Vec<App> needs { std.sys.Env } {
     let codex = if setting("CODEX_HOME").len() > 0 { setting("CODEX_HOME") } else { "$home/.codex" }
     let gemini = "${if setting("GEMINI_CLI_HOME").len() > 0 { setting("GEMINI_CLI_HOME") } else { home.clone() }}/.gemini"
     [
-        App { name: "claude-code", label: "Claude Code", config: "${if claude.len() > 0 { claude.clone() } else { home.clone() }}/.claude.json", signs: if claude.len() > 0 { [claude] } else { ["$home/.claude", "$home/.claude.json"] }, kind: .Json },
+        App { name: "claude-code", label: "Claude Code", config: "${if claude.len() > 0 { claude.clone() } else { home.clone() }}/.claude.json", signs: if claude.len() > 0 { [claude] } else { ["$home/.claude", "$home/.claude.json"] }, kind: .Json, shell: .All },
         App { name: "claude-desktop", label: "Claude Desktop", config: "$app/claude_desktop_config.json", signs: [app], kind: .Json },
         App { name: "cursor", label: "Cursor", config: "$home/.cursor/mcp.json", signs: ["$home/.cursor"], kind: .Json },
         App { name: "windsurf", label: "Windsurf", config: "$home/.codeium/windsurf/mcp_config.json", signs: ["$home/.codeium/windsurf"], kind: .Json },
-        App { name: "gemini", label: "Gemini CLI", config: "$gemini/settings.json", signs: [gemini], kind: .Json },
-        App { name: "codex", label: "Codex", config: "$codex/config.toml", signs: [codex], kind: .Toml },
+        App { name: "gemini", label: "Gemini CLI", config: "$gemini/settings.json", signs: [gemini], kind: .Json, shell: .Named },
+        App { name: "codex", label: "Codex", config: "$codex/config.toml", signs: [codex], kind: .Toml, shell: .Named },
     ]
 }
 
@@ -93,8 +108,9 @@ priv fn start_name(exe: str) -> str needs { std.sys.Fs, std.sys.Env } {
     real
 }
 
-/// Adds the server to one tool. Gives back what to say about it; an error when it could not.
-priv fn add_to(t: App, want: Entry, dry_run: bool) -> Result<str, str> needs { std.sys.Fs } {
+/// Adds the server to one tool. `in_shell` has the server's variables that are set in this shell.
+/// Gives back what to say about it; an error when it could not.
+priv fn add_to(t: App, server: Entry, in_shell: Vec<str>, dry_run: bool) -> Result<str, str> needs { std.sys.Fs } {
     let is_new = !there(t.config)
     let path = if is_new { t.config.clone() } else { std.sys.Fs.resolve(t.config) ?? t.config.clone() }
     let text = if is_new { "" } else {
@@ -103,6 +119,7 @@ priv fn add_to(t: App, want: Entry, dry_run: bool) -> Result<str, str> needs { s
             std.Malformed { .. } => return .Err("$path is not UTF-8 text, so it was left alone"),
         }
     }
+    let want = Entry { command: server.command.clone(), args: server.args.clone(), pass: if t.shell is .Named { [v.clone() for v in VARIABLES] } else { [] } }
     let edited = match if t.kind is .Toml { edit_toml(text, "firecrawl", want) } else { edit_json(text, "firecrawl", want) } {
         .Ok(e) => e,
         .Err(why) => return .Err("$path was left alone: $why"),
@@ -110,6 +127,8 @@ priv fn add_to(t: App, want: Entry, dry_run: bool) -> Result<str, str> needs { s
     let notes = ""
     if edited.off { notes.push("\n    The entry is switched off there. Switch it on in ${t.label}.") }
     if edited.also.len() > 0 { notes.push("\n    It also has ${std.text.join(["`$n`" for n in edited.also], ", ")}, which runs Firecrawl too. Take one of them out, or the tools are there twice.") }
+    let unseen: Vec<str> = if t.shell is .Unsure { [v.clone() for v in in_shell if !edited.env.contains(v)] } else { [] }
+    if unseen.len() > 0 { notes.push("\n    ${t.label} may not pass ${std.text.join(unseen, " and ")} on from your shell. To be sure, set ${if unseen.len() == 1 { "it" } else { "them" }} in the entry's \"env\".") }
     if edited.text == text { return .Ok("already set up ($path)$notes") }
     let verb = if edited.had { "updated" } else { "added" }
     if dry_run { return .Ok("would be $verb in $path$notes") }
@@ -169,12 +188,14 @@ pub fn init(_version: str, exe: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
     let home = setting(if std.os.target_os() == 2 { "USERPROFILE" } else { "HOME" })
     if home.len() == 0 { std.sys.Stdio.eprintln("fcb init: HOME is not set, so fcb cannot find the tools' settings"); return 1 }
     let want = Entry { command: start_name(exe), args: if c.public_only { ["mcp", "--public-only"] } else { ["mcp"] } }
+    let in_shell: Vec<str> = []
+    for v in VARIABLES { if setting(v).len() > 0 { in_shell.push(v.clone()) } }
     let done: u64 = 0
     let failed: u64 = 0
     for t in known_tools(home) {
         let asked = c.only.contains(t.name)
         if !asked && (c.only.len() > 0 || !any_there(t.signs)) { continue }
-        match add_to(t, want, c.dry_run) {
+        match add_to(t, want, in_shell, c.dry_run) {
             .Ok(said) => { done += 1; put_line("${t.label}: $said") },
             .Err(why) => { failed += 1; std.sys.Stdio.eprintln("${t.label}: $why") },
         }

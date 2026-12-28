@@ -5,6 +5,8 @@ namespace fcb.mcp
 priv struct Entry {
     command: str
     args: Vec<str>
+    /// Variables of the shell that the tool passes on only when the entry names them.
+    pass: Vec<str> = []
 }
 
 /// A settings file with the entry in it.
@@ -16,6 +18,8 @@ priv struct Edited {
     off: bool = false
     /// The names of other entries that also run Firecrawl.
     also: Vec<str> = []
+    /// The variables that the entry sets itself.
+    env: Vec<str> = []
 }
 
 /// `s` with comments, commas before a closing bracket and a byte order mark turned into spaces, so
@@ -269,9 +273,16 @@ priv fn edit_json(file: str, name: str, want: Entry) -> Result<Edited, str> {
     }
     let args = list([text(a) for a in args_for(entry, want)])
     let path: Vec<str> = ["mcpServers", name.clone()]
+    let has_env = entry.find("env") is .Some(_)
+    let env = Obj {}
+    if entry.get("env") is .Some(v) { env = Obj.of(v.to_owned()) }
+    // An `env` that is not an object is left as it is.
+    let missing: Vec<str> = if has_env && !(if entry.get("env") is .Some(v) { v.is_object() } else { false }) { [] } else { [v.clone() for v in want.pass if env.find(v) is .None] }
+    for v in missing { env.put_text(v, from_shell(v)) }
     if !had {
         entry.put_text("command", want.command)
         entry.put("args", args)
+        if missing.len() > 0 { entry.put("env", env.value()) }
         s = put_member(s, ["mcpServers"], name, entry.clone().value())
     } else {
         for k in REMOTE {
@@ -282,17 +293,28 @@ priv fn edit_json(file: str, name: str, want: Entry) -> Result<Edited, str> {
         if entry.text("command") != want.command { entry.put_text("command", want.command); s = put_member(s, path, "command", text(want.command)) }
         let same = if entry.get("args") is .Some(a) { a.encode() == args.encode() } else { false }
         if !same { entry.put("args", args.clone()); s = put_member(s, path, "args", args) }
+        if missing.len() > 0 {
+            if has_env { for v in missing { s = put_member(s, ["mcpServers", name.clone(), "env"], v, text(from_shell(v))) } }
+            else { s = put_member(s, path, "env", env.clone().value()) }
+            entry.put("env", env.value())
+        }
     }
     let off = if entry.get("disabled") is .Some(d) { d.as_bool() ?? false } else { false }
     let also: Vec<str> = []
     for i in 0..servers.keys.len() { if servers.keys[i] != name && runs_firecrawl(servers.values[i]) && !also.contains(servers.keys[i]) { also.push(servers.keys[i].clone()) } }
+    let env_names = env_names_of(entry)
     servers.put(name, entry.value())
     whole.put("mcpServers", servers.value())
     // Nothing is written unless the new text reads as exactly the settings that were meant.
     let fine = if blanked(s) is .Some(j) && parsed(j) is .Some(v) { v.encode() == whole.value().encode() } else { false }
     if !fine { return .Err("fcb could not change it safely") }
-    .Ok(Edited { text: s, had, off, also })
+    .Ok(Edited { text: s, had, off, also, env: env_names })
 }
+
+priv fn env_names_of(entry: Obj) -> Vec<str> { if entry.get("env") is .Some(v) { Obj.of(v.to_owned()).keys.clone() } else { [] } }
+
+/// The shell's variable `name` in Gemini CLI's settings: its name, never its value. Empty when it is not set.
+priv fn from_shell(name: str) -> str { "$${$name:-}" }
 
 /// Whether an entry runs one of Firecrawl's servers.
 priv fn runs_firecrawl(v: std.json.Value) -> bool {
@@ -320,15 +342,17 @@ priv fn edit_toml(s: str, name: str, want: Entry) -> Result<Edited, str> {
     let had = servers.find(name) is .Some(_)
     let entry = if servers.get(name) is .Some(v) { Obj.of(v.to_owned()) } else { Obj {} }
     let args = args_for(entry, want)
-    let written = "[${std.text.join([toml.format_toml_string(a) for a in args], ", ")}]"
+    let written = toml_list(args)
+    let pass = env_vars(entry, want)
     let line = if s.contains("\r\n") { "\r\n" } else { "\n" }
     let out = s.clone()
     if !had {
         if out.len() > 0 && !out.ends_with("\n") { out.push(line) }
         if out.len() > 0 { out.push(line) }
-        out.push("[mcp_servers.$name]${line}command = ${toml.format_toml_string(want.command)}${line}args = $written${line}tool_timeout_sec = $CODEX_SECONDS$line")
+        out.push("[mcp_servers.$name]${line}command = ${toml.format_toml_string(want.command)}${line}args = $written$line${if pass.len() > 0 { "env_vars = ${toml_list(pass)}$line" } else { "" }}tool_timeout_sec = $CODEX_SECONDS$line")
         entry.put("tool_timeout_sec", std.json.Value.from_u64(600))
     }
+    if pass.len() > 0 { entry.put("env_vars", list([text(v) for v in pass])) }
     entry.put_text("command", want.command)
     entry.put("args", list([text(a) for a in args]))
     for k in CODEX_REMOTE { let _ = entry.take(k) }
@@ -339,12 +363,32 @@ priv fn edit_toml(s: str, name: str, want: Entry) -> Result<Edited, str> {
         // It is there already, or `mcp_servers` is written in one line, which no table can add to.
         let at = "mcp_servers.$name"
         let ops: Vec<toml.EditOp> = [.Set { path: "$at.command", raw_value: want.command.clone(), as_string: true }, .Set { path: "$at.args", raw_value: written, as_string: false }]
+        if pass.len() > 0 { ops.push(.Set { path: "$at.env_vars", raw_value: toml_list(pass), as_string: false }) }
         if !had { ops.push(.Set { path: "$at.tool_timeout_sec", raw_value: CODEX_SECONDS.clone(), as_string: false }) }
         for k in CODEX_REMOTE { ops.push(.Del { path: "$at.$k", if_exists: true }) }
         out = toml.edit(s, ops.view_of()) catch { _ => return .Err("fcb could not change it safely") }
         if !toml_fine(out, s, name, entry) { return .Err("fcb could not change it safely") }
     }
-    .Ok(Edited { text: out, had, off, also })
+    .Ok(Edited { text: out, had, off, also, env: env_names_of(entry) })
+}
+
+priv fn toml_list(items: Vec<str>) -> str { "[${std.text.join([toml.format_toml_string(a) for a in items], ", ")}]" }
+
+/// The entry's `env_vars` with the ones it has to pass on; empty when nothing has to be added.
+priv fn env_vars(entry: Obj, want: Entry) -> Vec<str> {
+    let now: Vec<str> = []
+    if entry.get("env_vars") is .Some(v) {
+        for x in items_of(v.to_owned()) {
+            // Codex also takes tables here. Those are their writer's business.
+            let .Some(name) = x.as_str() else { return [] }
+            now.push(name)
+        }
+    }
+    let set = if entry.get("env") is .Some(v) { Obj.of(v.to_owned()) } else { Obj {} }
+    let more: Vec<str> = [v.clone() for v in want.pass if !now.contains(v) && set.find(v) is .None]
+    if more.len() == 0 { return [] }
+    for v in more { now.push(v.clone()) }
+    now
 }
 
 priv const CODEX_REMOTE: [str; 5] = ["url", "bearer_token_env_var", "bearer_token", "http_headers", "env_http_headers"]

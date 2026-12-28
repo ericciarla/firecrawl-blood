@@ -49,3 +49,18 @@ test "init says what it cannot do" {
         assert there("/h/.codeium/windsurf/mcp_config.json")
     }
 }
+
+test "init never writes a key, and says which tools may not get it" {
+    let env = std.sys.EnvMap.from([("HOME", "/h"), ("FIRECRAWL_API_KEY", "fc-secret"), ("FIRECRAWL_CLOUD", "off")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+        let names = ["claude-code", "claude-desktop", "cursor", "windsurf", "gemini", "codex"]
+        for n in names { assert init("1", "/fcb", ["--agent", n.clone()]) == 0 }
+        for t in known_tools("/h") {
+            let s = std.sys.Fs.read_text(t.config)?
+            assert !s.contains("fc-secret") && s.contains("firecrawl")
+            assert s.contains("FIRECRAWL_CLOUD") == (t.shell is .Named)
+        }
+        let said = std.sys.Stdio.Capture.stdout_text()?
+        assert said.count("may not pass FIRECRAWL_API_KEY and FIRECRAWL_CLOUD on from your shell") == 3 && !said.contains("fc-secret")
+    }
+}
