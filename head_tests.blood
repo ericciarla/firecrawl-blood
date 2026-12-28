@@ -1,0 +1,80 @@
+namespace fcb
+
+/// The metadata of a page as JSON.
+priv fn meta(html: str) -> str { convert(html, "https://e.com/d/", true, .None).metadata.object() }
+
+test "metadata keeps the names Firecrawl gives, and every other meta tag under its own" {
+    let m = meta("<html lang=en-GB><head><title> A  &amp; B </title><meta name=description content='About it'><meta property='og:title' content='Open &quot;A&quot;'><meta property=og:image content=/i.png><meta name=robots content=all><meta itemprop=color content=red><meta property=article:published_time content=2026-01-02></head><p>x</p>")
+    assert m == "{\"title\":\"A & B\",\"language\":\"en-GB\",\"ogTitle\":\"Open \\\"A\\\"\",\"ogImage\":\"/i.png\",\"publishedTime\":\"2026-01-02\",\"description\":\"About it\",\"og:title\":\"Open \\\"A\\\"\",\"og:image\":\"/i.png\",\"robots\":\"all\",\"color\":\"red\",\"article:published_time\":\"2026-01-02\"}"
+}
+
+test "a meta tag that comes twice becomes a list, and a title stays one" {
+    let m = meta("<title>T</title><meta name=title content=other><meta name=tag content=a><meta name=tag content=b><meta property=og:locale:alternate content=fr><meta name=description content=one><meta name=description content=two>")
+    assert m.contains("\"title\":\"T\"")
+    assert m.contains("\"tag\":[\"a\",\"b\"]")
+    assert m.contains("\"ogLocaleAlternate\":[\"fr\"]")
+    assert m.contains("\"description\":\"one, two\"")
+}
+
+test "a page without a title or description takes them from its social tags" {
+    assert meta("<meta property=og:title content=O><meta name=twitter:title content=W><meta property=og:description content=D>").starts_with("{\"ogTitle\":\"O\"")
+    let m = meta("<meta name=twitter:title content=W><meta property=og:description content=D>")
+    assert m.contains("\"title\":\"W\"")
+    assert m.contains("\"description\":\"D\"")
+    assert meta("<p>x</p>") == "{}"
+}
+
+test "a meta tag cannot pose as what the API writes itself" {
+    let m = meta("<meta name=statusCode content=1><meta name=url content=x><meta name=sourceURL content=x><meta name=headings content=x><meta name=jsonLd content=x>")
+    assert m == "{}"
+}
+
+test "links in the head give the icon, the canonical address and the other languages" {
+    let m = meta("<link rel='shortcut icon' href=/a.ico><link rel=icon href=/b.ico><link rel='CANONICAL' href=' https://e.com/x '><link rel=alternate hreflang=fr href=/fr><link rel=alternate type='application/rss+xml' title=Feed href=/feed>")
+    assert m == "{\"favicon\":\"/b.ico\",\"canonicalUrl\":\"https://e.com/x\",\"alternates\":[{\"href\":\"/fr\",\"hreflang\":\"fr\"},{\"href\":\"/feed\",\"type\":\"application/rss+xml\",\"title\":\"Feed\"}]}"
+}
+
+test "the author is the best of the tags that name one" {
+    assert meta("<meta property=og:author content=O><meta property=article:author content=A>").contains("\"author\":\"A\"")
+    assert meta("<meta property=article:author content=A><meta name=author content=' N '>").contains("\"author\":\"N\"")
+}
+
+test "headings come with their level and text, menus and hidden ones included" {
+    let m = meta("<nav><h2>Menu</h2></nav><h1>One <b>two</b>\n three</h1><h3><a href=x title='a>b'>Four</a> &amp; five</h3><h2></h2>")
+    assert m == "{\"headings\":[{\"level\":2,\"text\":\"Menu\"},{\"level\":1,\"text\":\"One two three\"},{\"level\":3,\"text\":\"Four & five\"}]}"
+}
+
+priv fn ld(body: str) -> str { meta("<script type='application/ld+json'>$body</script>") }
+
+test "JSON-LD is passed on when it is an object or a list of them, and dropped when it is damaged" {
+    assert ld(" {\"@type\": \"Article\"} ") == "{\"jsonLd\":[{\"@type\": \"Article\"}]}"
+    assert ld("[{\"a\":1},2,{\"b\":[]}]") == "{\"jsonLd\":[{\"a\":1},{\"b\":[]}]}"
+    for bad in ["", "{", "{\"a\":1} x", "[1,2]", "3", "{'a':1}"] { assert ld(bad) == "{}" }
+    assert meta("<script type='application/json'>{\"a\":1}</script>") == "{}"
+}
+
+priv fn listed(html: str) -> Vec<str> { each_once(convert(html, "https://e.com/d/", true, .List).links) }
+
+test "the links format lists every link on the page once" {
+    assert listed("<nav><a href=/a>a</a></nav><a href='b?x=1&amp;y=2'>b</a><a href=/a>again</a><a href=mailto:a@b.c>m</a><a href=tel:1>t</a><a href=javascript:x>j</a><a href='#top'>top</a><a name=n>n</a><a href='/d/#part'>p</a>") == [
+        "https://e.com/a", "https://e.com/d/b?x=1&y=2", "mailto:a@b.c", "tel:1", "https://e.com/d/#part",
+    ]
+    assert listed("<base href=https://o.org/x/><a href=y>y</a>") == ["https://o.org/x/y"]
+}
+
+priv fn fenced(html: str) -> str { to_markdown("<main>$html</main>", "https://e.com/", true).markdown }
+
+test "a code block says its language when the page does" {
+    for html in [
+        "<pre><code class='hljs language-rust'>x</code></pre>", "<pre class='lang-rust'>x</pre>", "<pre data-lang=Rust>x</pre>",
+        "<div class='highlight-rust notranslate'><div class=highlight><pre>x</pre></div></div>", "<div class='highlight highlight-source-rust'><pre>x</pre></div>",
+        "<pre class='brush:rust;'>x</pre>", "<pre>\n<code data-language=rust>x</code></pre>",
+    ] { assert fenced(html) == "```rust\nx\n```" }
+    for html in ["<pre>x</pre>", "<pre lang=en>x</pre>", "<pre class='language-none'>x</pre>", "<pre class='language-a`b'>x</pre>", "<p class=lang-rust>y</p><pre>x</pre>"] { assert fenced(html).ends_with("```\nx\n```") }
+}
+
+test "lines of code stay as they are, and a fence is longer than any inside" {
+    assert fenced("<pre>\n\n  a\n-\n|\n\n\n- b  \n\n</pre>") == "```\n  a\n-\n|\n\n\n- b\n```"
+    assert fenced("<pre>```js\nx\n```</pre>") == "````\n```js\nx\n```\n````"
+    assert fenced("<p>a</p><pre> \n </pre><p>b</p>") == "a\n\nb"
+}

@@ -1,0 +1,325 @@
+/// What a page says about itself: its title, meta tags, addresses, headings and JSON-LD, under
+/// Firecrawl's names. The conversion notes where the tags are; everything is read here afterwards.
+namespace fcb
+
+/// A tag worth reading: `s..e` is its attribute text and `after` where its content starts.
+@derive(Copy) priv struct Mark {
+    tag: u64
+    s: u64
+    e: u64
+    after: u64
+}
+
+priv const MARKS_MAX: u64 = 8000
+priv const METAS_MAX: u64 = 2000
+priv const HEADINGS_MAX: u64 = 500
+priv const HEADING_CHARS: u64 = 1000
+priv const HEADING_BYTES: u64 = 20_000
+priv const ALTERNATES_MAX: u64 = 500
+priv const JSON_LD_ITEMS: u64 = 50
+priv const JSON_LD_BYTES: u64 = 262_144
+
+priv const K_LINK: u64 = k("link");
+priv const K_SCRIPT: u64 = k("script");
+
+@inline priv fn is_heading(t: u64) -> bool { t >= K_H1 && t <= K_H6 && (t & 0xff) == 'h' }
+
+/// The attribute at `i`, as its name and value, and where the next one starts.
+priv fn next_attr(h: [u8], mut i: u64, to: u64) -> Option<(Span, Span)> {
+    while i < to && (is_ws(h[i]) || h[i] == '/') { i += 1 }
+    if i >= to { return .None }
+    let name = Span { s: i, e: i, on: true }
+    while i < to && !is_ws(h[i]) && h[i] != '/' && (h[i] != '=' || i == name.s) { i += 1 }
+    name.e = i
+    while i < to && is_ws(h[i]) { i += 1 }
+    let v = Span { s: i, e: i, on: true }
+    if i < to && h[i] == '=' {
+        i += 1
+        while i < to && is_ws(h[i]) { i += 1 }
+        if i < to && (h[i] == '"' || h[i] == '\'') {
+            v.s = i + 1
+            v.e = std.bytes.find_byte(h, i + 1, to, h[i])
+            i = if v.e < to { v.e + 1 } else { to }
+        } else {
+            v.s = i
+            while i < to && !is_ws(h[i]) { i += 1 }
+            v.e = i
+        }
+    }
+    .Some((name, v))
+}
+
+/// The value of the attribute `want` in `s..e`; the first of a repeated one counts.
+priv fn attr(h: [u8], s: u64, e: u64, want: u64) -> Span {
+    let i = s
+    while next_attr(h, mut i, e) is .Some((name, v)) { if key(h, name.s, name.e) == want { return v } }
+    Span {}
+}
+
+/// The names Firecrawl gives to well-known meta tags.
+priv const KNOWN: [u64; 24] = [
+    k("og:title"), k("og:description"), k("og:url"), k("og:image"), k("og:audio"), k("og:determiner"), k("og:locale"), k("og:site_name"),
+    k("og:video"), k("article:section"), k("article:tag"), k("article:published_time"), k("article:modified_time"), k("dcterms.keywords"),
+    k("dc.description"), k("dc.subject"), k("dcterms.subject"), k("dcterms.audience"), k("dc.type"), k("dcterms.type"), k("dc.date"),
+    k("dc.date.created"), k("dcterms.created"), k("og:locale:alternate"),
+];
+priv const KNOWN_AS: [str; 24] = [
+    "ogTitle", "ogDescription", "ogUrl", "ogImage", "ogAudio", "ogDeterminer", "ogLocale", "ogSiteName",
+    "ogVideo", "articleSection", "articleTag", "publishedTime", "modifiedTime", "dcTermsKeywords",
+    "dcDescription", "dcSubject", "dcTermsSubject", "dcTermsAudience", "dcType", "dcTermsType", "dcDate",
+    "dcDateCreated", "dcTermsCreated", "ogLocaleAlternate",
+];
+/// Written from other tags, so a meta tag of that name is not copied.
+priv const STRUCTURED: [str; 5] = ["canonicalUrl", "author", "alternates", "headings", "jsonLd"]
+
+priv fn structured(name: str) -> bool {
+    for s in STRUCTURED { if name == s { return true } }
+    false
+}
+
+priv struct Fact {
+    name: str
+    values: Vec<str>
+    /// Written as a list even when there is one value.
+    list: bool = false
+}
+
+priv struct Facts { all: Vec<Fact> = [] }
+
+priv fn Facts.at(f: Facts, name: str) -> Option<u64> {
+    for i in 0..f.all.len() { if f.all[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn Facts.first(f: Facts, name: str) -> str {
+    let i = f.at(name) ?? return ""
+    f.all[i].values[0].clone()
+}
+
+/// Adds a value to `name`. A page has one title, whatever its meta tags say.
+priv fn Facts.add(mut f: Facts, name: str, move value: str) {
+    if f.at(name) is .Some(i) { if name != "title" { f.all[i].values.push(value) } } else { f.all.push(Fact { name: name.clone(), values: [value] }) }
+}
+
+priv struct Meta {
+    /// name, property or itemprop, whichever comes first in that order.
+    id: Span
+    content: Span
+    /// How good a source of the author's name it is, from 1; 0 is none.
+    author: u64
+}
+
+/// Local's order for the author: name=author, article:author, og:author, book:author, itemprop.
+priv fn author_rank(h: [u8], name: Span, property: Span, itemprop: Span) -> u64 {
+    if name.on {
+        let x = key(h, name.s, name.e)
+        if x == k("author") { return 1 }
+        if x == k("article:author") { return 3 }
+        if x == k("og:author") { return 5 }
+    }
+    if property.on {
+        let x = key(h, property.s, property.e)
+        if x == k("article:author") { return 2 }
+        if x == k("og:author") { return 4 }
+        if x == k("book:author") { return 6 }
+    }
+    if itemprop.on && key(h, itemprop.s, itemprop.e) == k("author") { 7 } else { 0 }
+}
+
+priv fn read_meta(h: [u8], m: Mark) -> Meta {
+    let name = Span {}
+    let property = Span {}
+    let itemprop = Span {}
+    let content = Span {}
+    let i = m.s
+    while next_attr(h, mut i, m.e) is .Some((n, v)) {
+        match n.e - n.s {
+            4 => if !name.on && key(h, n.s, n.e) == k("name") { name = v },
+            7 => if !content.on && key(h, n.s, n.e) == k("content") { content = v },
+            8 => { let x = key(h, n.s, n.e); if !property.on && x == k("property") { property = v } else if !itemprop.on && x == k("itemprop") { itemprop = v } }
+            _ => {}
+        }
+    }
+    Meta { id: if name.on { name } else if property.on { property } else { itemprop }, content, author: author_rank(h, name, property, itemprop) }
+}
+
+priv fn trimmed(h: [u8], v: Span) -> str { if v.on { value(h, v).trim().clone() } else { "" } }
+
+/// Whether `rel` has the token `want`, whatever its case.
+priv fn has_rel(h: [u8], rel: Span, want: u64) -> bool {
+    let i = rel.s
+    while i < rel.e {
+        while i < rel.e && is_ws(h[i]) { i += 1 }
+        let s = i
+        while i < rel.e && !is_ws(h[i]) { i += 1 }
+        if i > s && key(h, s, i) == want { return true }
+    }
+    false
+}
+
+/// What the link tags say.
+priv struct Links {
+    icon: str = ""
+    any_icon: str = ""
+    canonical: str = ""
+    alternates: Vec<str> = []
+}
+
+priv fn read_link(mut l: Links, h: [u8], m: Mark) {
+    let rel = attr(h, m.s, m.e, k("rel"))
+    let href = attr(h, m.s, m.e, k("href"))
+    if !rel.on || !href.on { return }
+    let low = std.text.lower(std.text.from_utf8_lossy(h[rel.s..rel.e]))
+    let to = trimmed(h, href)
+    if to.len() == 0 { return }
+    if low == "icon" && l.icon.len() == 0 { l.icon = to.clone() }
+    if low.contains("icon") && l.any_icon.len() == 0 { l.any_icon = to.clone() }
+    if l.canonical.len() == 0 && has_rel(h, rel, k("canonical")) { l.canonical = to.clone() }
+    if l.alternates.len() >= ALTERNATES_MAX || !has_rel(h, rel, k("alternate")) { return }
+    let o = api.Fields {}
+    o.text("href", to)
+    for name in ["hreflang", "type", "title"] {
+        let v = trimmed(h, attr(h, m.s, m.e, key(name, 0, name.len())))
+        if v.len() > 0 { o.text(name, v) }
+    }
+    l.alternates.push(o.object())
+}
+
+/// The end of the tag whose attributes start at `i`: a quoted value may hold a `>`.
+priv fn tag_end(h: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to {
+        i = std.bytes.find_byte3(h, i, to, '>', '"', '\'')
+        if i >= to || h[i] == '>' { return i }
+        let p = i - 1
+        while p > from && is_ws(h[p]) { p -= 1 }
+        if h[p] == '=' { i = std.bytes.find_byte(h, i + 1, to, h[i]) }
+        i += 1
+    }
+    to
+}
+
+/// The text of a heading, whitespace collapsed. It ends at the next tag of any heading.
+priv fn heading_text(h: [u8], from: u64) -> str {
+    let to = std.num.min(h.len, from + HEADING_BYTES)
+    let raw = std.bytes.Bytes.new()
+    let i = from
+    while i < to && raw.len() < HEADING_CHARS * 8 {
+        let lt = std.bytes.find_byte(h, i, to, '<')
+        push_decoded(mut raw, h, i, lt)
+        if lt + 1 >= to { break }
+        let s = if h[lt + 1] == '/' { lt + 2 } else { lt + 1 }
+        if s >= to || !(is_alpha(h[s]) || h[s] == '!') { raw.push_byte('<'); i = lt + 1; continue }
+        let e = s
+        while e < to && is_name_byte(h[e]) { e += 1 }
+        let t = key(h, s, e)
+        if is_heading(t) { break }
+        i = tag_end(h, e, to) + 1
+        if s == lt + 1 && (t == K_SCRIPT || t == k("style") || t == k("noscript") || t == k("template")) { i = std.num.min(raw_end(h[..to], t, e - s, i), to) }
+        if i > to { break }
+    }
+    one_spaced(raw.view_of(), HEADING_CHARS)
+}
+
+/// At most `max` characters of `t`, its whitespace collapsed.
+priv fn one_spaced(t: [u8], max: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let chars: u64 = 0
+    let gap = false
+    for b in t {
+        if is_ws(b) { gap = chars > 0; continue }
+        // Only whole characters: one ends where the next begins.
+        if (b & 0xc0) != 0x80 {
+            if chars + (if gap { 1 } else { 0 }) >= max { break }
+            if gap { out.push_byte(' '); chars += 1; gap = false }
+            chars += 1
+        }
+        out.push_byte(b)
+    }
+    text_of(move out)
+}
+
+/// The JSON objects in a block of JSON-LD.
+priv fn json_ld(text: [u8], room: u64) -> Vec<str> {
+    let t = std.bytes.trim_ascii(text)
+    if t.len == 0 || t.len > JSON_LD_BYTES { return [] }
+    let c = std.json.Cursor.new(t)
+    let whole = try { c.skip_value()?; c.at_end() } catch { std.json.Bad { .. } => false }
+    if !whole { return [] }
+    if t[0] == '{' { return if t.len > room { [] } else { [std.text.from_utf8_lossy(t)] } }
+    let out: Vec<str> = []
+    let std.json.Value.List { items } = std.json.Value.parse(std.text.from_utf8_lossy(t)) catch { std.json.Bad { .. } => return [] } else { return [] }
+    for i in 0..items.len() { if items[i].is_object() { out.push(items[i].encode()) } }
+    out
+}
+
+/// The metadata of a page as the API writes it, and its description.
+priv fn read_head(h: [u8], marks: Vec<Mark>, title: str) -> (api.Fields, str) {
+    let metas: Vec<Meta> = []
+    let links = Links {}
+    let language = Span {}
+    let headings: Vec<str> = []
+    let ld: Vec<str> = []
+    let ld_bytes: u64 = 0
+    for m in marks {
+        if m.tag == K_META { if metas.len() < METAS_MAX { let x = read_meta(h, m); if x.content.on && x.id.on { metas.push(x) } } }
+        else if m.tag == K_LINK { read_link(mut links, h, m) }
+        else if m.tag == K_HTML { if !language.on { language = attr(h, m.s, m.e, k("lang")) } }
+        else if m.tag == K_SCRIPT {
+            if ld.len() >= JSON_LD_ITEMS || ld_bytes >= JSON_LD_BYTES { continue }
+            let kind = trimmed(h, attr(h, m.s, m.e, k("type")))
+            if mime_of(kind) != "application/ld+json" { continue }
+            for item in json_ld(h[m.after..raw_end(h, K_SCRIPT, 6, m.after)], JSON_LD_BYTES) {
+                if ld.len() < JSON_LD_ITEMS && ld_bytes + item.len() <= JSON_LD_BYTES { ld_bytes += item.len(); ld.push(item.clone()) }
+            }
+        } else if headings.len() < HEADINGS_MAX {
+            let text = heading_text(h, m.after)
+            if text.len() == 0 { continue }
+            let o = api.Fields {}
+            o.number("level", (m.tag >> 8) - 48)
+            o.text("text", text)
+            headings.push(o.object())
+        }
+    }
+    let f = Facts {}
+    if title.len() > 0 { f.add("title", title.clone()) }
+    if links.icon.len() > 0 { f.add("favicon", links.icon) } else if links.any_icon.len() > 0 { f.add("favicon", links.any_icon) }
+    if language.on { f.add("language", value(h, language)) }
+    let author = ""
+    let rank: u64 = 8
+    for m in metas {
+        let x = key(h, m.id.s, m.id.e)
+        for i in 0..KNOWN.len {
+            if KNOWN[i] != x { continue }
+            let many = i == KNOWN.len - 1
+            if many || f.at(KNOWN_AS[i]) is .None { f.add(KNOWN_AS[i], value(h, m.content)) }
+            if many { let at = f.at(KNOWN_AS[i]) ?? 0; f.all[at].list = true }
+            break
+        }
+        if m.author > 0 && m.author < rank {
+            let who = trimmed(h, m.content)
+            if who.len() > 0 { author = who; rank = m.author }
+        }
+    }
+    for m in metas {
+        let name = value(h, m.id)
+        if name.len() == 0 || api.reserved(name) || structured(name) { continue }
+        f.add(name, value(h, m.content))
+    }
+    if f.at("title") is .None {
+        for name in ["ogTitle", "twitter:title"] { let t = f.first(name); if t.len() > 0 { f.add("title", t); break } }
+    }
+    if f.at("description") is .None { let d = f.first("ogDescription"); if d.len() > 0 { f.add("description", d) } }
+    let o = api.Fields {}
+    let description = ""
+    for x in f.all {
+        if x.name == "description" { description = std.text.join(x.values, ", "); o.text("description", description) }
+        else if x.list || x.values.len() > 1 { o.texts(x.name, x.values) } else { o.text(x.name, x.values[0]) }
+    }
+    if links.canonical.len() > 0 { o.text("canonicalUrl", links.canonical) }
+    if author.len() > 0 { o.text("author", author) }
+    if links.alternates.len() > 0 { o.raw("alternates", "[${std.text.join(links.alternates, ",")}]") }
+    if headings.len() > 0 { o.raw("headings", "[${std.text.join(headings, ",")}]") }
+    if ld.len() > 0 { o.raw("jsonLd", "[${std.text.join(ld, ",")}]") }
+    (o, description)
+}

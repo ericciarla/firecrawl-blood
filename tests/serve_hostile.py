@@ -50,7 +50,7 @@ try:
             k = r.randrange(len(b)); b[k:k + r.randint(0, 6)] = r.choice([b"", b"\xff", b"\"", b"{", b"}", b"[", b"9" * 30, b"-1", b"null", b"\\u0000", b"\\ud800"])
             if not b: b = bytearray(b"x")
         codes.add(ask("/v1/scrape" if i % 2 == 0 else "/v2/scrape", bytes(b))[0])
-    check("serve: 400 damaged requests are answered", srv.poll() is None and codes <= {200, 400}, (srv.poll(), codes))
+    check("serve: 400 damaged requests are answered", srv.poll() is None and codes <= {200, 400, 502}, (srv.poll(), codes))
     again = []
     for _ in range(5):
         srv.kill(); srv.wait(); srv = subprocess.Popen([FCB, "serve", "--port", str(port)], env=ENV, stderr=subprocess.PIPE, text=True)

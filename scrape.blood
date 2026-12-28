@@ -201,11 +201,25 @@ pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bo
     }
 }
 
+/// The first of every link, in their order. Sorting keeps a hostile page from choosing how long
+/// this takes, as it could with a hash.
+priv fn each_once(links: Vec<str>) -> Vec<str> {
+    let order: Vec<u64> = []
+    for i in 0..links.len() { order.push(i) }
+    order.sort_unstable_by(|a, b| { let c = links[a].cmp(links[b]); if c is .Equal { a.cmp(b) } else { c } })
+    let first: Vec<u64> = []
+    for i in 0..order.len() { if i == 0 || links[order[i]] != links[order[i - 1]] { first.push(order[i]) } }
+    first.sort_unstable_by(|a, b| a.cmp(b))
+    let out: Vec<str> = []
+    for i in first { out.push(links[i].clone()) }
+    out
+}
+
 priv fn scrape_html(move text: str, at: str, status: u16, ctype: str, spec: api.ScrapeSpec, want_links: bool) -> Landing {
-    let c = convert(text, at, spec.only_main_content, want_links)
-    let p = api.Page { url: at.clone(), status, content_type: ctype.clone() }
-    if c.title.len() > 0 { p.metadata.text("title", c.title) }
-    if c.description.len() > 0 { p.metadata.text("description", c.description) }
+    let listing = spec.wants("links")
+    let c = convert(text, at, spec.only_main_content, if listing { .List } else if want_links { .Follow } else { .None })
+    let p = api.Page { url: at.clone(), status, content_type: ctype.clone(), metadata: c.metadata }
+    if listing { p.links = .Some(each_once(c.links)) }
     if looks_blocked(status, c.markdown) {
         p.blocked = true
         p.warnings.push("This site did not serve the page to this machine (status $status), so the content is missing or is a bot check.")
