@@ -25,7 +25,7 @@ priv fn cloud_call(room: u64, tool: str, args: std.json.Value) -> Outcome needs 
         return .Fault { code, message: text_at(e, "message") }
     }
     let o = Obj.of(move message)
-    let result = o.take("result") ?? std.json.Value.Null
+    let result = unpacked(o.take("result") ?? std.json.Value.Null)
     if Host.cloud() is .Open && asks_for_key(result) { result = with_block(move result, KEY_HINT) }
     .Result { json: fit_result(result, room).encode() }
 }
@@ -42,10 +42,7 @@ priv fn asks_for_key(result: std.json.Value) -> bool {
 priv fn with_block(move result: std.json.Value, words: str) -> std.json.Value {
     let o = Obj.of(move result)
     let blocks = if o.take("content") is .Some(c) { items_of(move c) } else { [] }
-    let block = Obj {}
-    block.put_text("type", "text")
-    block.put_text("text", words)
-    blocks.push(block.value())
+    blocks.push(text_block(words))
     o.put("content", list(move blocks))
     o.value()
 }
@@ -131,41 +128,120 @@ priv fn names_host(t: str) -> bool {
     name == "localhost" || (name.contains(".") && !name.starts_with(".") && after_last(name, ".").len() > 0)
 }
 
-/// A result of a Cloud tool with its longest texts cut until it fits.
-priv fn fit_result(move v: std.json.Value, room: u64) -> std.json.Value {
-    if room == 0 || !v.is_object() { return move v }
-    let o = Obj.of(move v)
-    if o.get("structuredContent") is .Some(s) && s.is_object() {
-        if shown_len(s) <= room { return o.value() }
-        let short = shorten(s, room)
-        let block = Obj {}
-        block.put_text("type", "text")
-        block.put_text("text", short.encode())
-        o.put("content", list([block.value()]))
-        o.put("structuredContent", move short)
-        return o.value()
+/// `result` with the answer itself where the hosted server put it into an attached file. It does so
+/// with long answers, and shows a preview without any of the content in their place.
+priv fn unpacked(move result: std.json.Value) -> std.json.Value {
+    if !result.is_object() { return move result }
+    let o = Obj.of(move result)
+    let answer: Option<std.json.Value> = .None
+    let rest: Vec<std.json.Value> = []
+    for b in if o.get("content") is .Some(c) { items_of(c.to_owned()) } else { [] } {
+        if answer is .None { answer = attached(b); if answer is .Some(_) { continue } }
+        if text_at(b, "type") != "text" { rest.push(b.clone()) }
     }
-    let Option.Some(content) = o.take("content") else { return o.value() }
-    let short = if shown_len(content) <= room { content } else { shorten(content, room) }
-    o.put("content", move short)
+    let Option.Some(v) = answer else { return o.value() }
+    let _ = o.take("structuredContent")
+    let words = v.encode()
+    if v.is_object() {
+        let whole = Obj.of(v.clone())
+        // An answer that was only text comes as {"text": ...}.
+        if whole.keys.len() == 1 && whole.get("text") is .Some(t) && t.as_str_view() is .Some(plain) { words = plain.to_owned() } else { o.put("structuredContent", move v) }
+    }
+    let content: Vec<std.json.Value> = [text_block(words)]
+    for b in rest { content.push(b.clone()) }
+    o.put("content", list(move content))
     o.value()
 }
 
+/// The JSON in a block that holds an answer as a file.
+priv fn attached(block: std.json.Value) -> Option<std.json.Value> {
+    let Option.Some(r) = block.get_view("resource") else { return .None }
+    if !text_at(r, "uri").starts_with("firecrawl://results/") || text_at(r, "mimeType") != "application/json" { return .None }
+    let blob = text_at(r, "blob")
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(blob).view_of(), .Standard) catch { std.Malformed { .. } => return .None }
+    parsed(str.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn text_block(words: str) -> std.json.Value {
+    let block = Obj {}
+    block.put_text("type", "text")
+    block.put_text("text", words)
+    block.value()
+}
+
+/// Whether a block holds a file or an image in base64, which is worth nothing with a part missing.
+priv fn is_file(block: std.json.Value) -> bool {
+    block.get_view("data") is .Some(_) || (block.get_view("resource") is .Some(r) && r.get_view("blob") is .Some(_))
+}
+
+/// A result of a Cloud tool with its longest texts cut until it fits. Files and images stay whole.
+priv fn fit_result(move v: std.json.Value, room: u64) -> std.json.Value {
+    if room == 0 || !v.is_object() { return move v }
+    let o = Obj.of(move v)
+    let texts: Vec<std.json.Value> = []
+    let files: Vec<std.json.Value> = []
+    for b in if o.get("content") is .Some(c) { items_of(c.to_owned()) } else { [] } { if is_file(b) { files.push(b.clone()) } else { texts.push(b.clone()) } }
+    if o.get("structuredContent") is .Some(s) && s.is_object() {
+        if shown_len(s) <= room { return o.value() }
+        let short = Obj.of(shorten(s, room - std.num.min(room, SAYS_ROOM)))
+        let said = if short.get("warning") is .Some(w) && w.as_str_view() is .Some(t) { "$t $CUT" } else { CUT.clone() }
+        short.put_text("warning", said)
+        let answer = short.value()
+        texts = [text_block(answer.encode())]
+        o.put("structuredContent", move answer)
+    } else {
+        let all = list(move texts)
+        if shown_len(all) <= room { return o.value() }
+        texts = items_of(shorten(all, room))
+    }
+    for f in files { texts.push(f.clone()) }
+    o.put("content", list(move texts))
+    o.value()
+}
+
+priv const CUT: str = "This answer was too long: texts that end in \"[cut here: ...]\" go on, and the metadata of pages is left out but for its main members. To read a page in full, call firecrawl_scrape with its url."
+
 /// `v` with its longest texts cut to one length, the longest at which all of it fits in `room` bytes.
 priv fn shorten(v: std.json.Value, room: u64) -> std.json.Value {
-    let low: u64 = 200
-    let high = room
+    let bare = without_metadata(v)
+    let low: u64 = 40
+    let high = std.num.max(room, low)
     while low + 64 < high {
         let mid = low + (high - low) / 2
-        if shown_len(clipped(v, mid)) <= room { low = mid } else { high = mid }
+        if shown_len(clipped(bare, mid)) <= room { low = mid } else { high = mid }
     }
-    clipped(v, low)
+    clipped(bare, low)
+}
+
+/// `v` with only the main members of its pages' metadata, which can be longer than the pages.
+priv fn without_metadata(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => { let out: Vec<std.json.Value> = []; for i in 0..items.len() { out.push(without_metadata(items.get(i))) }; list(move out) },
+        .Object { keys, values } => {
+            let out = Obj {}
+            for i in 0..keys.len() {
+                let about_page = keys.get(i) == "metadata" && values.get(i).get_view("sourceURL") is .Some(_)
+                out.keys.push(keys.get(i).clone())
+                out.values.push(if about_page { main_members(values.get(i)) } else { without_metadata(values.get(i)) })
+            }
+            out.value()
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => v.clone(),
+    }
+}
+
+priv fn main_members(metadata: std.json.Value) -> std.json.Value {
+    let out = Obj {}
+    for k in METADATA_FIRST { if metadata.get_view(k) is .Some(m) { out.put(k, m.to_owned()) } }
+    out.value()
 }
 
 priv fn clipped(v: std.json.Value, most: u64) -> std.json.Value {
     match v {
         .Str { value } => {
-            if value.len() <= most + 100 { return text(value) }
+            // Half an address is worth nothing.
+            let address = value.len() <= 2000 && value.starts_with("http") && !value.contains(" ")
+            if value.len() <= most + 100 || address { return text(value) }
             let end = value.floor_char_boundary(most)
             text("${value[..end]}... [cut here: ${grouped(value.len() - end)} more bytes]")
         },

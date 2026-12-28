@@ -1,6 +1,6 @@
 // usage: node mktools.mjs DIR > pkg/mcp/tools.blood
 // DIR is where `npm install firecrawl-mcp` was run. The tools keep firecrawl-mcp's names, inputs and
-// outputs; EDITS below is every sentence that is not true of fcb.
+// outputs, but for the output schemas (see entry); EDITS below is every sentence that is not true of fcb.
 import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -157,7 +157,12 @@ const raw = s => {
 /** A tool's entry in tools/list, with its members in firecrawl-mcp's order. */
 function entry(tool, alone) {
   const t = { ...tool, description: edited(tool.name, tool.description, alone ? 3 : 2) }
-  if (HERE.includes(tool.name)) t.inputSchema = shown(tool, alone)
+  // Firecrawl's hosted server adds members of its own to its answers, and clients refuse an answer that
+  // breaks the schema they were shown. It answers for all other tools, and for some calls to these.
+  if (HERE.includes(tool.name)) {
+    t.inputSchema = shown(tool, alone)
+    t.outputSchema = { ...tool.outputSchema, additionalProperties: undefined }
+  } else delete t.outputSchema
   return JSON.stringify(t)
 }
 
