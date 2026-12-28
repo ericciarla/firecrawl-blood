@@ -118,10 +118,17 @@ priv struct Writer {
     pre: bool = false
     code: std.bytes.Bytes
     code_line: bool = false
+    /// Whether it may have hidden elements in it.
+    hides: bool = false
     /// The code element that is all there is to the open code block, and an element that names its
     /// language.
     only: u32 = 0
     label: u32 = 0
+    /// Where the last element that is a line of it ends, and where its text starts.
+    line_end: u32 = 0
+    line_from: u64 = 0
+    /// Where a pre element ends that holds the same code in several languages.
+    versions: u32 = 0
     grid: Grid = Grid {}
     in_grid: bool = false
     /// How much text the class and id rules dropped.
@@ -568,7 +575,9 @@ priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64, chosen: bool, mut at
     let tag = x.tag
     let next = x.end.to_u64()
     let after = x.after.to_u64()
-    if c.pre { return in_code_block(mut c, h, t, i) }
+    if c.pre { return in_code_block(mut c, h, t, i, mut at) }
+    // The label of a code block in several languages, which says it once more.
+    if x.end <= c.versions && tag != K_CODE { return next }
     if tag == K_MATH { on_math(mut c, h, t, i); return next }
     if x.what & W_SKIP != 0 && tag != K_BUTTON && !(chosen && x.what & W_RAW == 0) { return next }
     read_attrs(mut at, h, x.attrs.to_u64(), std.num.max(after, 1) - 1)
@@ -597,6 +606,7 @@ priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64, chosen: bool, mut at
         c.flat += 1
         c.heading = i
         ends(mut c, x.end, .Heading, 0)
+        if at.label.on && reads_as_label(h, t, i) { put_decoded(mut c, h, at.label.s, at.label.e, (i + 1).to_u32()); return next }
         return i + 1
     }
     if tag == K_LI { open_item(mut c, x.end); return i + 1 }
@@ -618,6 +628,8 @@ priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64, chosen: bool, mut at
     }
     if tag == K_IMG { on_image(mut c, h, x, i); return i + 1 }
     if tag == K_FRAME { on_frame(mut c, h, x, i); return i + 1 }
+    if tag == K_PRE && c.flat == 0 && has_versions(h, t, i) { c.versions = x.end; return open_block(mut c, i, x.end, .Block) }
+    if tag == K_PRE && c.flat == 0 || tag == K_CODE && x.end <= c.versions { return open_pre(mut c, h, t, i) }
     if tag == K_CODE || tag == K_KBD || tag == K_SAMP || tag == K_TT || (tag == K_PRE && c.flat > 0) {
         if !c.in_code {
             if tag == K_PRE { raise(mut c, SPACE) }
@@ -626,15 +638,6 @@ priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64, chosen: bool, mut at
             c.in_code = true
             c.flat += 1
         }
-        return i + 1
-    }
-    if tag == K_PRE {
-        raise(mut c, BLANK_LINE)
-        c.pre = true
-        c.code.clear()
-        c.label = 0
-        c.only = only_code(h, t, i)
-        ends(mut c, x.end, .Pre, i)
         return i + 1
     }
     if tag == K_HR {
@@ -694,13 +697,61 @@ priv const K_STRIKE: u64 = k("strike");
     i + 1
 }
 
+priv fn open_pre(mut c: Writer, h: [u8], t: Tree, i: u64) -> u64 {
+    raise(mut c, BLANK_LINE)
+    c.pre = true
+    c.code.clear()
+    c.label = 0
+    c.line_end = 0
+    let (s, next) = (t.nodes[i].after.to_u64(), t.nodes[i].end.to_u64())
+    let e = if next < t.nodes.len() { std.num.max(t.nodes[next].at.to_u64(), s) } else { h.len }
+    c.hides = std.bytes.find(h, s, e, "none") < e || std.bytes.find(h, s, e, "hidden") < e
+    c.only = only_code(h, t, i)
+    ends(mut c, t.nodes[i].end, .Pre, i)
+    i + 1
+}
+
+/// Whether a pre element holds the same code in several languages, of which the page shows one at a
+/// time: code elements that each name their own, and at most a short label behind them.
+priv fn has_versions(h: [u8], t: Tree, i: u64) -> bool {
+    let (at, n) = first_inside(t, t.codes, i)
+    if n < 2 { return false }
+    let end = t.nodes[i].end.to_u64()
+    let said: Vec<str> = []
+    let j = i + 1
+    while at < t.codes.len() && t.codes[at].to_u64() < end {
+        let code = t.codes[at].to_u64()
+        let x = t.nodes[code]
+        if x.tag != K_CODE || x.parent.to_u64() != i || code > j + 4 || said.len() == 8 || text_between(h, t, j, code) > 0 { return false }
+        let language = tag_language(h, x)
+        if language.len() == 0 { return false }
+        for other in said { if other == language { return false } }
+        said.push(language)
+        j = x.end.to_u64()
+        at += 1
+    }
+    end <= j + 100 && text_between(h, t, j, end) <= 40
+}
+
+/// How many bytes of text the nodes `i..end` have.
+priv fn text_between(h: [u8], t: Tree, i: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    for j in i..end { let x = t.nodes[j]; if x.tag == 0 { n += std.bytes.trim_ascii(h[x.at.to_u64()..x.after.to_u64()]).len } }
+    n
+}
+
 /// Elements in a code block: only their text counts, and whether they stand on their own lines.
-priv fn in_code_block(mut c: Writer, h: [u8], t: Tree, i: u64) -> u64 {
+priv fn in_code_block(mut c: Writer, h: [u8], t: Tree, i: u64, mut at: Attrs) -> u64 {
     let x = t.nodes[i]
     if x.tag == K_BR { c.code.push_byte('\n'); return i + 1 }
     if x.what & W_SKIP != 0 || x.tag == K_SVG { return x.end.to_u64() }
     let class = node_attr(h, x, K_CLASS)
-    if class.on && name_marks(CLASSES, h, class) & N_GUTTER != 0 { return x.end.to_u64() }
+    let marks = if class.on { name_marks(CLASSES, h, class) } else { 0u32 }
+    if marks & N_GUTTER != 0 { return x.end.to_u64() }
+    if c.hides && x.tag != K_CODE && x.after > x.attrs + 1 {
+        read_attrs(mut at, h, x.attrs.to_u64(), x.after.to_u64() - 1)
+        if at.hidden || (at.style.on && style_hides(h, at.style)) { return x.end.to_u64() }
+    }
     let only = c.only.to_u64()
     if only > 0 && (x.end.to_u64() <= only || i >= t.nodes[only].end.to_u64()) {
         if class.on && std.bytes.find(h, class.s, class.e, "lang") < class.e { c.label = i.to_u32() }
@@ -709,6 +760,11 @@ priv fn in_code_block(mut c: Writer, h: [u8], t: Tree, i: u64) -> u64 {
     if x.what & W_BLOCK != 0 {
         c.code_line = true
         ends(mut c, x.end, .Block, 0)
+    } else if marks & N_LINE != 0 {
+        // Lines with nothing between them are put below each other by the page's style.
+        if c.line_end.to_u64() == i && c.code.len() > 0 && (c.code.len() == c.line_from || last(c.code) != '\n') { c.code.push_byte('\n') }
+        c.line_end = x.end
+        c.line_from = c.code.len()
     }
     i + 1
 }

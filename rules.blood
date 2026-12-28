@@ -82,12 +82,15 @@ priv const N_TOP: u32 = 2
 priv const N_SKIP_LINK: u32 = 4
 /// The numbers beside lines of code.
 priv const N_GUTTER: u32 = 8
+/// A line of code.
+priv const N_LINE: u32 = 16
 
-priv const CLASS_FURNITURE: str = "navbar footer bottom sidebar side aside modal modal-container popup overlay ad ads advert lang-selector language social social-media social-links menu navigation breadcrumbs share widget cookie fc-decoration grecaptcha-badge"
+priv const CLASS_FURNITURE: str = "navbar footer sidebar side aside modal modal-container popup overlay ad ads advert lang-selector language social social-media social-links menu navigation breadcrumbs share widget cookie fc-decoration grecaptcha-badge"
 priv const CLASS_CONSENT: str = "cky-consent-container cky-modal cky-preference-center"
-priv const CLASS_TOP: str = "header top"
+priv const CLASS_TOP: str = "header top bottom"
 priv const CLASS_SKIP: str = "skip-link skip-to-content skip-to-content-link skip-main-content sl-skip-link md-skip vpskiplink mw-jump-link"
 priv const CLASS_GUTTER: str = "gutter linenos lineno linenumber line-number line-numbers-rows blob-num hljs-ln-numbers hljs-ln-n react-syntax-highlighter-line-number"
+priv const CLASS_LINE: str = "line"
 priv const ID_FURNITURE: str = "footer sidebar modal ad language-selector social nav breadcrumbs share widget cookie"
 priv const ID_CONSENT: str = "onetrust-consent-sdk onetrust-banner-sdk cybotcookiebotdialog truste-consent-track consent_blackbar osano-cm-window"
 
@@ -98,6 +101,7 @@ priv fn class_names() -> Tags {
     set_tags(mut t, CLASS_TOP, N_TOP)
     set_tags(mut t, CLASS_SKIP, N_SKIP_LINK)
     set_tags(mut t, CLASS_GUTTER, N_GUTTER)
+    set_tags(mut t, CLASS_LINE, N_LINE)
     t
 }
 
@@ -120,7 +124,7 @@ priv const LENGTHS: [u64; 32] = name_lengths()
 
 priv fn name_lengths() -> [u64; 32] {
     let all: [u64; 32] = [0; 32]
-    for list in [CLASS_FURNITURE, CLASS_CONSENT, CLASS_TOP, CLASS_SKIP, CLASS_GUTTER, ID_FURNITURE, ID_CONSENT] {
+    for list in [CLASS_FURNITURE, CLASS_CONSENT, CLASS_TOP, CLASS_SKIP, CLASS_GUTTER, CLASS_LINE, ID_FURNITURE, ID_CONSENT] {
         for name in list.split(" ") { let i = (name.byte(0) & 31).to_u64(); all[i] = all[i] | (1u64 << name.len()) }
     }
     all
@@ -350,6 +354,25 @@ priv fn is_hidden(h: [u8], t: Tree, i: u64, at: Attrs) -> bool {
     x.what & (W_VOID | W_SKIP) != 0 || !holds(t, t.codes, i)
 }
 
+/// Whether a heading shows its text only to those who see it, letter by letter perhaps, and has it
+/// as a label for the others.
+priv fn reads_as_label(h: [u8], t: Tree, i: u64) -> bool {
+    let own = Attrs {}
+    let j = i + 1
+    let hidden = false
+    while j < std.num.min(t.nodes[i].end.to_u64(), i + 32) {
+        let x = t.nodes[j]
+        if x.tag == 0 {
+            if std.bytes.trim_ascii(h[x.at.to_u64()..std.num.min(x.after.to_u64(), x.at.to_u64() + 200)]).len > 0 { return false }
+            j += 1
+            continue
+        }
+        read_attrs(mut own, h, x.attrs.to_u64(), std.num.max(x.after.to_u64(), 1) - 1)
+        if own.aria_hidden.on && is_hidden(h, t, j, own) { hidden = true; j = std.num.max(x.end.to_u64(), j + 1) } else { j += 1 }
+    }
+    hidden && j >= t.nodes[i].end.to_u64()
+}
+
 /// Letters in the texts inside node `i`, blanks aside, counted up to about `max`.
 priv fn letters(mut c: Place, h: [u8], t: Tree, i: u64, max: u64) -> u64 {
     let n: u64 = 0
@@ -359,8 +382,11 @@ priv fn letters(mut c: Place, h: [u8], t: Tree, i: u64, max: u64) -> u64 {
         let x = t.nodes[at]
         c.peek -= 1
         if x.tag == 0 {
-            let to = std.num.min(x.after.to_u64(), x.at.to_u64() + 4 * max)
-            for j in x.at.to_u64()..to { if h[j] > 32 && (h[j] & 0xc0) != 0x80 { n += 1 } }
+            let j = x.at.to_u64()
+            // The blanks that a text starts with say nothing about its length.
+            while j < x.after.to_u64() && is_ws(h[j]) { j += 1 }
+            let to = std.num.min(x.after.to_u64(), j + 4 * max)
+            while j < to { if h[j] > 32 && (h[j] & 0xc0) != 0x80 { n += 1 }; j += 1 }
             c.peek -= std.num.min(c.peek, to - x.at.to_u64())
         }
         at = if x.what & W_SKIP != 0 { std.num.max(x.end.to_u64(), at + 1) } else { at + 1 }

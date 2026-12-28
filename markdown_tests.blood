@@ -195,3 +195,42 @@ test "a cookie banner is known by its name" {
         assert main_md("<div class='x $name'>Text.</div>") == "Text."
     }
 }
+
+test "a heading that is a button, or shown letter by letter, keeps its text" {
+    assert main_md("<h3><button>\n        Is it easy?</button></h3><p>Yes.</p>") == "### Is it easy?\n\nYes."
+    assert main_md("<h2 aria-label='New here'><span aria-hidden='true'>N</span><span aria-hidden='true'>ew here</span></h2>") == "## New here"
+    assert main_md("<h2 aria-label='Other'>New <span aria-hidden='true'>#</span></h2>") == "## New"
+}
+
+test "lines of code that only the page's style puts below each other are lines" {
+    assert main_md("<pre><code><span class='line'>a</span><span class='line'></span><span class='line'>  b</span></code></pre>") == "```\na\n\n  b\n```"
+    assert main_md("<pre><code><span class='line'>a</span>\n<span class='line'></span>\n<span class='line'>b</span></code></pre>") == "```\na\n\nb\n```"
+    assert main_md("<pre><code><span class='line'>a\n</span><span class='line'>b\n</span></code></pre>") == "```\na\nb\n```"
+    assert main_md("<pre><code>a<span style='display:none'>b</span><span hidden>c</span></code></pre>") == "```\na\n```"
+}
+
+test "code in several languages is a block for each" {
+    let page = "<pre><input type=checkbox><code class='language-mjs'>import a</code><code class='language-cjs'>require(a)</code><div><span>javascript</span><button>copy</button></div></pre><p>Text.</p>"
+    assert main_md(page) == "```mjs\nimport a\n```\n\n```cjs\nrequire(a)\n```\n\nText."
+    assert main_md("<pre><input type=checkbox><code class='language-mjs'>import a</code></pre>") == "```mjs\nimport a\n```"
+    assert main_md("<pre><code class='language-js'>a</code><code class='language-js'>b</code></pre>") == "```js\nab\n```"
+    assert main_md("<div class='mw-highlight mw-highlight-lang-html'><pre>a</pre></div>") == "```html\na\n```"
+}
+
+test "stars in bold and italics do not end them" {
+    assert main_md("<p><b>func (f *Foo)Add(g *Foo) *Foo;</b></p>") == "**func (f \\*Foo)Add(g \\*Foo) \\*Foo;**"
+    assert main_md("<p><i>M*A*S*H</i> <b>2 * 3</b> <em>**kwargs</em></p>") == "*M\\*A\\*S\\*H* **2 * 3** **kwargs"
+    assert main_md("<p><b>Prices*</b> and *this*</p>") == "**Prices**\\* and *this*"
+}
+
+test "the class bottom is furniture only outside the main content" {
+    assert main_md("<div class='bottom'><h2>Causes</h2></div>") == "## Causes"
+    assert main_md("<body><p>Text.</p><div class='bottom'>About us</div></body>") == "Text."
+}
+
+test "rows with a paragraph in each cell are a table" {
+    let long = "A sentence about it that goes on for a while. ".repeat(7)
+    let rows = "<tr><td><p>Name</p></td><td><p>$long</p></td></tr>".repeat(5)
+    assert main_md("<table>$rows</table>").starts_with("| Name | A sentence")
+    assert main_md("<table><tr><td><p>(1)</p></td><td><p>$long</p></td></tr></table>").starts_with("(1)\n\nA sentence")
+}

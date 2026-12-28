@@ -2,7 +2,7 @@
 namespace fcb
 
 /// Class prefixes that name a language (Local's list).
-priv const LANGUAGE_CLASS: [str; 8] = ["language-", "lang-", "highlight-source-", "highlight-", "brush:", "sourceCode-", "hljs-language-", "source-"]
+priv const LANGUAGE_CLASS: [str; 9] = ["mw-highlight-lang-", "language-", "lang-", "highlight-source-", "highlight-", "brush:", "sourceCode-", "hljs-language-", "source-"]
 priv const NO_LANGUAGE: [str; 10] = ["none", "text", "plain", "plaintext", "default", "notranslate", "highlight", "code", "wrap", "nohighlight"]
 
 priv fn language_byte(b: u8) -> bool { is_alpha(b) || (b >= '0' && b <= '9') || b == '+' || b == '#' }
@@ -35,7 +35,7 @@ priv fn language_in(h: [u8], s: u64, e: u64) -> str {
             while at < v.e && is_ws(h[at]) { at += 1 }
             let from = at
             while at < v.e && !is_ws(h[at]) { at += 1 }
-            if from == at || (h[from] != 'l' && h[from] != 'h' && h[from] != 'b' && h[from] != 's') { continue }
+            if from == at || (h[from] != 'l' && h[from] != 'h' && h[from] != 'b' && h[from] != 's' && h[from] != 'm') { continue }
             for prefix in LANGUAGE_CLASS {
                 let w: [u8] = prefix
                 if !std.bytes.starts_with(h[from..at], w) { continue }
@@ -47,14 +47,18 @@ priv fn language_in(h: [u8], s: u64, e: u64) -> str {
     ""
 }
 
-/// The language of the pre element `i`: from its own tag, from a code element that opens the block,
+/// The language of the pre element `i`: from its own tag, from a code element that its text is in,
 /// or from up to three elements around it.
 priv fn code_language(h: [u8], t: Tree, i: u64) -> str {
     let own = tag_language(h, t.nodes[i])
     if own.len() > 0 { return own }
-    let end = t.nodes[i].end.to_u64()
+    let end = std.num.min(t.nodes[i].end.to_u64(), i + 32)
     let inner = i + 1
-    while inner < end && t.nodes[inner].tag == 0 && std.bytes.trim_ascii(h[t.nodes[inner].at.to_u64()..t.nodes[inner].after.to_u64()]).len == 0 { inner += 1 }
+    while inner < end && t.nodes[inner].tag != K_CODE {
+        let x = t.nodes[inner]
+        if x.tag == 0 && std.bytes.trim_ascii(h[x.at.to_u64()..x.after.to_u64()]).len > 0 { break }
+        inner = if x.what & W_SKIP != 0 { std.num.max(x.end.to_u64(), inner + 1) } else { inner + 1 }
+    }
     if inner < end && t.nodes[inner].tag == K_CODE {
         let name = tag_language(h, t.nodes[inner])
         if name.len() > 0 { return name }

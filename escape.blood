@@ -104,6 +104,7 @@ priv fn close_emphasis(mut c: Writer, m: InlineMark) {
         let (ch, n) = char_before(c.out, k)
         if ch != '*' && side_of(ch) != Side.Blank { break }
         k -= n
+        if ch == '*' && k > low && c.out.byte(k - 1) == '\\' { k -= 1 }
     }
     if k <= m.from { take_out(mut c, m.from, sign.len()); return }
     let whole = k == c.out.len()
@@ -235,7 +236,7 @@ priv fn before_marks(mut c: Writer, h: [u8], w: u64, e: u64, at: u32, block: u64
         while k < e {
             let (ch, n) = char_at(h, k)
             let next = side_of(ch)
-            if next == Side.Letter || (next == Side.Sign && !tight) { break }
+            if next == Side.Letter || (next == Side.Sign && !tight && ch != '*' && ch != '~') { break }
             k = std.num.min(k + n, e)
         }
     }
@@ -343,22 +344,33 @@ priv fn in_label(out: std.bytes.Bytes, e: u64) -> bool {
     false
 }
 
+/// Whether the stars in a text could end the bold or italics it is in. A name such as "*args" that is
+/// all there is stays outside of them.
+priv fn ends_marks(c: Writer, h: [u8], at: u32) -> bool {
+    let word = std.bytes.trim_ascii(h)
+    let name = word.len > 0 && word[0] == '*' && for b in word { if is_ws(b) { break false } } else { true }
+    for m in c.marks { if (m.kind == MarkKind.Strong || m.kind == MarkKind.Emphasis) && !m.spent && at >= m.waits && (m.on || !name) { return true } }
+    false
+}
+
 /// Text on its way to [[words]], with a backslash before what would be read as Markdown or HTML:
 /// tags, backticks without a partner, the end of a link. Inside a link, brackets that have no
-/// partner get one too; balanced ones stay, as `[Talk [video]](url)` is a link. Stars and
-/// underscores stay as they are, for the sake of those who read the Markdown itself.
+/// partner get one too; balanced ones stay, as `[Talk [video]](url)` is a link. Stars get one in
+/// bold and italics, where they would end them. Elsewhere they and underscores stay as they are, for
+/// the sake of those who read the Markdown itself.
 priv fn put_text(mut c: Writer, h: [u8], at: u32) {
     let n = h.len
     if n == 0 { return }
     let bars = c.in_grid && std.bytes.find_byte(h, 0, n, '|') < n
     let linked = !c.in_code && c.marks.len() > 0 && in_link(c, at)
+    let starred = !c.in_code && c.marks.len() > 0 && std.bytes.find_byte(h, 0, n, '*') < n && ends_marks(c, h, at)
     // "](", "]:" and "~~~" may also come from two texts.
     let split = false
     if c.gap == 0 && !c.in_code && (h[0] == '(' || h[0] == ':' || h[0] == '~') {
         let e = c.out.len() - closed_len(c)
         split = if h[0] == '~' { last(c.out) == '~' } else { char_before(c.out, e).0 == ']' && (h[0] == '(' || in_label(c.out, e)) }
     }
-    if !bars && !split && (c.in_code || std.bytes.find_byte3(h, 0, n, '<', '`', ']') == n) && !(linked && std.bytes.find_byte(h, 0, n, '[') < n) { words(mut c, h, at); return }
+    if !bars && !split && !starred && (c.in_code || std.bytes.find_byte3(h, 0, n, '<', '`', ']') == n) && !(linked && std.bytes.find_byte(h, 0, n, '[') < n) { words(mut c, h, at); return }
     let t = std.bytes.Bytes.with_capacity(n + 8)
     if c.in_code {
         for b in h { if b == '|' { push_escape(mut t) }; t.push_byte(b) }
@@ -377,6 +389,7 @@ priv fn put_text(mut c: Writer, h: [u8], at: u32) {
             if !pair { push_escape(mut t) } else if i == 0 || h[i - 1] != '`' { inside = !inside }
         } else if b == '|' { if bars { push_escape(mut t) } }
         else if inside { }
+        else if b == '*' { if starred && !((if i == 0 { c.gap > 0 } else { is_ws(h[i - 1]) }) && i + 1 < n && is_ws(h[i + 1])) { push_escape(mut t) } }
         else if b == '<' {
             let start = opens_tag(h, i)
             // "<div" alone on a line starts HTML as well.
