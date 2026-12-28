@@ -172,10 +172,13 @@ test "a crawl delay means one page at a time, spaced out" {
     assert c.next(100) is .Wait { ms: 2500 }
     assert c.next(2599) is .Wait { ms: 1 }
     assert c.next(2600) is .Fetch(_)
-    let own = Crawl.new(CrawlSpec { url: "https://e.com/", delay_ms: .Some(0), concurrency: 8 }, test_key())?
+    assert c.site_delay_ms() == 2500
+    let own = Crawl.new(CrawlSpec { url: "https://e.com/", delay_ms: 100, concurrency: 8, sitemap: .Skip }, test_key())?
     let .Fetch(r2) = own.next(0) else { assert false; return }
     let _ = own.landed(r2, answer(slow, r2), 0)
-    assert own.width() == 8
+    let .Fetch(p2) = own.next(0) else { assert false; return }
+    let _ = own.landed(p2, answer(slow, p2), 0)
+    assert own.width() == 1 && own.site_delay_ms() == 0 && own.next(0) is .Wait { ms: 100 }
 }
 
 test "Crawl-delay: ours before everybody's, capped, and nonsense is none" {

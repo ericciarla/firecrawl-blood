@@ -1,0 +1,193 @@
+/// Formulas, and small raised and lowered text.
+namespace fcb
+
+priv const K_NOTE: u64 = k("annotation");
+priv const K_ENCODING: u64 = k("encoding");
+priv const K_ALTTEXT: u64 = k("alttext");
+priv const K_DISPLAY: u64 = k("display");
+priv const K_MSUP: u64 = k("msup");
+priv const K_MSUB: u64 = k("msub");
+priv const K_MSUBSUP: u64 = k("msubsup");
+priv const K_MOVER: u64 = k("mover");
+priv const K_MUNDER: u64 = k("munder");
+priv const K_MUNDEROVER: u64 = k("munderover");
+priv const K_MFRAC: u64 = k("mfrac");
+priv const K_MSQRT: u64 = k("msqrt");
+
+/// Writes a formula as LaTeX between dollar signs: the source that the page gives for it, or what
+/// its parts come to.
+priv fn on_math(mut c: Writer, h: [u8], t: Tree, i: u64) {
+    if c.in_code || c.pre { return }
+    let x = t.nodes[i]
+    let source = std.bytes.Bytes.new()
+    let alt = node_attr(h, x, K_ALTTEXT)
+    if alt.on { push_text(mut source, h, alt.s, alt.e) }
+    else if !push_annotation(mut c.place, mut source, h, t, i) { push_parts(mut c.place, mut source, h, t, i) }
+    let tex = bare_tex(source.view_of())
+    if tex.len == 0 { return }
+    let shown = node_attr(h, x, K_DISPLAY)
+    let sign = if c.flat == 0 && shown.on && eq(h[shown.s..shown.e], "block") { "$$" } else { "$" }
+    c.hold = true
+    ready(mut c, i.to_u32())
+    c.hold = false
+    if last(c.out) == '\\' { settle(mut c.out) }
+    c.out.push_str(sign)
+    push_tex(mut c.out, tex, c.in_grid, brackets_fit(tex))
+    c.out.push_str(sign)
+    c.ours = c.out.len()
+}
+
+/// LaTeX without the blanks around it and the "{\displaystyle ...}" that Wikipedia puts there.
+priv fn bare_tex(s: [u8]) -> [u8] {
+    let v = std.bytes.trim_ascii(s)
+    let style: [u8] = "{\\displaystyle"
+    if std.bytes.starts_with(v, style) && v[v.len - 1] == '}' { v = std.bytes.trim_ascii(v[style.len..(v.len - 1)]) }
+    v
+}
+
+/// Whether the square brackets of a formula can stand in the text of a link.
+priv fn brackets_fit(tex: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 1 < tex.len {
+        if tex[i] == '\\' { if tex[i + 1] == '[' || tex[i + 1] == ']' { return false }; i += 1 }
+        i += 1
+    }
+    balanced(tex, false)
+}
+
+/// Pushes LaTeX on one line, with nothing in it that Markdown or HTML would take for its own.
+priv fn push_tex(mut out: std.bytes.Bytes, v: [u8], in_table: bool, balanced: bool) {
+    for i in 0..v.len {
+        let b = v[i]
+        if is_ws(b) { if last(out) != ' ' { out.push_byte(' ') } }
+        else if b == '<' { out.push_str("\\lt ") }
+        else if b == '`' { out.push_str("\\text{\u{2018}}") }
+        else if b == '|' && in_table { out.push_str(if i > 0 && v[i - 1] == '\\' { "Vert " } else { "\\vert " }) }
+        else if !balanced && (b == '[' || b == ']') { out.push_str(if b == '[' { "\\lbrack " } else { "\\rbrack " }) }
+        else if b == '$' && (i == 0 || v[i - 1] != '\\') { out.push_str("\\$") }
+        else {
+            // "](" would end a link.
+            if (b == '(' || b == ':') && last(out) == ']' { out.push_byte(' ') }
+            out.push_byte(b)
+        }
+    }
+    // One left at the end would take the dollar sign with it.
+    if last(out) == '\\' { out.push_byte(' ') }
+}
+
+/// Pushes the LaTeX source that a formula carries with it.
+priv fn push_annotation(mut c: Place, mut out: std.bytes.Bytes, h: [u8], t: Tree, i: u64) -> bool {
+    let j = i + 1
+    while j < t.nodes[i].end.to_u64() && c.peek > 0 {
+        let x = t.nodes[j]
+        c.peek -= 1
+        if x.tag == K_NOTE {
+            let kind = node_attr(h, x, K_ENCODING)
+            if kind.on && std.bytes.find(h, kind.s, kind.e, "tex") < kind.e && x.end.to_u64() == j + 2 && t.nodes[j + 1].tag == 0 {
+                push_text(mut out, h, t.nodes[j + 1].at.to_u64(), t.nodes[j + 1].after.to_u64())
+                return true
+            }
+        }
+        j += 1
+    }
+    false
+}
+
+/// Pushes the text of a formula, with its powers, indices, fractions and roots as LaTeX has them.
+priv fn push_parts(mut c: Place, mut out: std.bytes.Bytes, h: [u8], t: Tree, i: u64) {
+    // Where the braces that are open end.
+    let open: Vec<u32> = []
+    let end = t.nodes[i].end.to_u64()
+    let j = i + 1
+    while j < end && c.peek > 0 {
+        while open.len() > 0 && open[open.len() - 1].to_u64() <= j { out.push_byte('}'); open.truncate(open.len() - 1) }
+        let x = t.nodes[j]
+        c.peek -= 1
+        if x.tag == K_NOTE || x.tag == K_ANNOTATION { j = std.num.max(x.end.to_u64(), j + 1); continue }
+        if x.tag == 0 {
+            for b in std.bytes.trim_ascii(h[x.at.to_u64()..x.after.to_u64()]) { if b != '{' && b != '}' { out.push_byte(b) } }
+            j += 1
+            continue
+        }
+        let up = t.nodes[x.parent.to_u64()].tag
+        let part = part_of(h, t, j)
+        if part > 0 && part < 4 {
+            let upper = up == K_MSUP || up == K_MOVER || part == 3
+            let script = up == K_MSUP || up == K_MSUB || up == K_MSUBSUP || up == K_MOVER || up == K_MUNDER || up == K_MUNDEROVER
+            if script && part > 1 { out.push_byte(if upper { '^' } else { '_' }) }
+            if (script && part > 1) || up == K_MFRAC { out.push_byte('{'); open.push(x.end) }
+        }
+        if x.tag == K_MFRAC { out.push_str("\\frac") }
+        if x.tag == K_MSQRT { out.push_str("\\sqrt{"); open.push(x.end) }
+        j += 1
+    }
+    for _ in open { out.push_byte('}') }
+}
+
+/// Which child node `j` is of the element around it, up to the third; 4 for any other.
+priv fn part_of(h: [u8], t: Tree, j: u64) -> u64 {
+    let at = t.nodes[j].parent.to_u64() + 1
+    let n: u64 = 1
+    for _ in 0..6 {
+        if at == j { return n }
+        if at > j { break }
+        if t.nodes[at].tag != 0 { n += 1 }
+        at = t.nodes[at].end.to_u64()
+    }
+    4
+}
+
+/// Raised and lowered digits, signs and letters have characters of their own. Words stay plain
+/// text, as in "4th", and so do letters that stand alone in "XIVe" or for a note.
+priv const RAISED: str = "0\u{2070}1\u{b9}2\u{b2}3\u{b3}4\u{2074}5\u{2075}6\u{2076}7\u{2077}8\u{2078}9\u{2079}+\u{207a}-\u{207b}\u{2212}\u{207b}=\u{207c}(\u{207d})\u{207e}"
+priv const LOWERED: str = "0\u{2080}1\u{2081}2\u{2082}3\u{2083}4\u{2084}5\u{2085}6\u{2086}7\u{2087}8\u{2088}9\u{2089}+\u{208a}-\u{208b}\u{2212}\u{208b}=\u{208c}(\u{208d})\u{208e}"
+priv const RAISED_LETTERS: str = "i\u{2071}j\u{2b2}k\u{1d4f}m\u{1d50}n\u{207f}p\u{1d56}t\u{1d57}u\u{1d58}v\u{1d5b}x\u{2e3}y\u{2b8}z\u{1dbb}T\u{1d40}"
+priv const LOWERED_LETTERS: str = "a\u{2090}e\u{2091}h\u{2095}i\u{1d62}j\u{2c7c}k\u{2096}l\u{2097}m\u{2098}n\u{2099}o\u{2092}p\u{209a}r\u{1d63}s\u{209b}t\u{209c}u\u{1d64}v\u{1d65}x\u{2093}"
+
+priv const RAISED_IN_SUM: str = "a\u{1d43}b\u{1d47}c\u{1d9c}d\u{1d48}e\u{1d49}f\u{1da0}g\u{1d4d}h\u{2b0}l\u{2e1}o\u{1d52}r\u{2b3}s\u{2e2}w\u{2b7}"
+
+/// Appends the partner of `ch` in a list of pairs.
+priv fn push_partner(mut out: std.bytes.Bytes, pairs: str, ch: u32) -> bool {
+    let p: [u8] = pairs
+    let i: u64 = 0
+    while i < p.len {
+        let (from, n) = char_at(p, i)
+        let (_, m) = char_at(p, i + n)
+        if from == ch { out.push_bytes(p[(i + n)..(i + n + m)]); return true }
+        i += n + m
+    }
+    false
+}
+
+/// Takes in a sup or sub element that holds one short text, and returns the node to go on with.
+priv fn on_raised(mut c: Writer, h: [u8], t: Tree, i: u64) -> u64 {
+    let x = t.nodes[i]
+    let end = x.end.to_u64()
+    if c.in_code || end > i + 4 { return i + 1 }
+    let text = std.bytes.Bytes.new()
+    let node: u64 = 0
+    for j in (i + 1)..end {
+        let y = t.nodes[j]
+        if y.tag == 0 {
+            if y.after - y.at > 40 { return i + 1 }
+            push_text(mut text, h, y.at.to_u64(), y.after.to_u64())
+            node = j
+        } else if y.tag != K_I && y.tag != K_EM && y.tag != K_SPAN && y.tag != K_B { return i + 1 }
+    }
+    let v = std.bytes.trim_ascii(text.view_of())
+    if v.len == 0 || v.len > 12 { return i + 1 }
+    let up = x.tag == K_SUP
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let word = false
+    while at < v.len {
+        let (ch, n) = char_at(v, at)
+        let letter = !push_partner(mut out, if up { RAISED } else { LOWERED }, ch)
+        // A letter with no other beside it, and right behind what it belongs to.
+        if letter && (word || c.gap > 0 || (!push_partner(mut out, if up { RAISED_LETTERS } else { LOWERED_LETTERS }, ch) && !(up && n < v.len && push_partner(mut out, RAISED_IN_SUM, ch)))) { return i + 1 }
+        word = letter
+        at += n
+    }
+    put_text(mut c, out.view_of(), node.to_u32())
+    end
+}

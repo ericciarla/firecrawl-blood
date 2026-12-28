@@ -154,6 +154,9 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, st
     }
 }
 
+/// How many failed pages `crawl --out` names.
+priv const FAILED_SHOWN: u64 = 50
+
 priv fn save_pages(res: CrawlOutcome, dir: str, secs: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     std.sys.Fs.make_dir_all(dir) catch { e => { std.sys.Stdio.eprintln("$dir: ${std.text.show(e)}"); return 1 } }
     let slots: Vec<u64> = []
@@ -167,6 +170,8 @@ priv fn save_pages(res: CrawlOutcome, dir: str, secs: str) -> u8 needs { std.sys
         if failed.len() > 0 { "!$failed" } else { "$name\t${one_line(p.url)}\t${one_line(p.title)}" }
     }
     for line in index { if line.starts_with("!") { std.sys.Stdio.eprintln(line[1..]); return 1 } }
+    for e in res.errors[..std.num.min(res.errors.len(), FAILED_SHOWN)] { std.sys.Stdio.eprintln("failed: ${one_line(e.url)}: ${one_line(e.error)}") }
+    if res.errors.len() > FAILED_SHOWN { std.sys.Stdio.eprintln("failed: ${res.errors.len() - FAILED_SHOWN} more, all of which are in the output without --out") }
     std.sys.Stdio.eprintln("${res.pages.len()} pages in ${secs}s, ${res.errors.len()} errors, ${res.robots_blocked.len()} skipped by robots.txt, saved to $dir")
     for line in index { say(line); say("\n") }
     0
@@ -290,9 +295,9 @@ pub fn main() -> u8 {
         let keychain = (std.sys.Env.var("FCB_KEYCHAIN") ?? "") == "1"
         let login = login_path()
         try {
-            provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct } {
+            provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct, Patient } {
                 if keychain || !(std.os.target() is .MacOs) { return provide { ToCloud(login, !open) } { run_as(a) } }
-                provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter, ToCloud(login, !open) } { run_as(a) }
+                provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter, Patient, ToCloud(login, !open) } { run_as(a) }
             }
         } catch {
             e => { std.sys.Stdio.eprintln("cannot set up host lookups: ${std.text.show(e)}"); 1 }

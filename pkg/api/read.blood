@@ -275,11 +275,11 @@ priv fn unread(v: std.json.Value) -> Vec<str> {
 }
 
 /// Seconds, as Firecrawl's API has it.
-priv fn delay_ms(v: std.json.Value) -> Option<u64> fails { Fault } {
-    let .Some(m) = member(v, "delay") else { return .None }
+priv fn delay_ms(v: std.json.Value) -> u64 fails { Fault } {
+    let .Some(m) = member(v, "delay") else { return 0 }
     let s = m.as_f64() ?? fail bad("'delay' must be a number of seconds.")
     if !(s >= 0.0 && s <= 60.0) { fail bad("'delay' is in seconds, from 0 to 60.") }
-    .Some((s * 1000.0).to_u64())
+    (s * 1000.0).to_u64()
 }
 
 priv fn read_crawl(c: Config, r: Request, v: std.json.Value) -> Call fails { Fault } {

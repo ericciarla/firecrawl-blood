@@ -43,7 +43,7 @@ priv layer Still: std.sys.Clock {
 priv fn crawl_site(url: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.HostLookup, std.tasks.Tasks } {
     let spec = api.CrawlSpec { url: url.clone(), limit: o.limit, max_depth: o.max_depth, concurrency: o.concurrency }
     let c = api.Crawl.new(move spec, test_key()) catch { api.Fault { .. } => return CrawlOutcome {} }
-    provide { Still } { run_crawl(move c, true, false) }
+    provide { Still, std.sys.Stdio.Null } { run_crawl(move c, true, false) }
 }
 
 priv fn map_site(url: str, limit: u64, search: str) -> Vec<str> needs { Web, http.HostLookup } {

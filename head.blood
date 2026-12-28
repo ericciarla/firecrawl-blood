@@ -44,19 +44,23 @@ priv fn attr(h: [u8], s: u64, e: u64, want: u64) -> Span {
     Span {}
 }
 
-/// The names Firecrawl gives to well-known meta tags.
+/// The names Firecrawl gives to well-known meta tags: first those that stand under property=, then
+/// those under name=. Many pages use the other one, which counts where the right one is missing.
 priv const KNOWN: [u64; 24] = [
     k("og:title"), k("og:description"), k("og:url"), k("og:image"), k("og:audio"), k("og:determiner"), k("og:locale"), k("og:site_name"),
-    k("og:video"), k("article:section"), k("article:tag"), k("article:published_time"), k("article:modified_time"), k("dcterms.keywords"),
-    k("dc.description"), k("dc.subject"), k("dcterms.subject"), k("dcterms.audience"), k("dc.type"), k("dcterms.type"), k("dc.date"),
-    k("dc.date.created"), k("dcterms.created"), k("og:locale:alternate"),
+    k("og:video"), k("article:published_time"), k("article:modified_time"), k("og:locale:alternate"),
+    k("article:section"), k("article:tag"), k("dcterms.keywords"), k("dc.description"), k("dc.subject"), k("dcterms.subject"),
+    k("dcterms.audience"), k("dc.type"), k("dcterms.type"), k("dc.date"), k("dc.date.created"), k("dcterms.created"),
 ];
 priv const KNOWN_AS: [str; 24] = [
     "ogTitle", "ogDescription", "ogUrl", "ogImage", "ogAudio", "ogDeterminer", "ogLocale", "ogSiteName",
-    "ogVideo", "articleSection", "articleTag", "publishedTime", "modifiedTime", "dcTermsKeywords",
-    "dcDescription", "dcSubject", "dcTermsSubject", "dcTermsAudience", "dcType", "dcTermsType", "dcDate",
-    "dcDateCreated", "dcTermsCreated", "ogLocaleAlternate",
+    "ogVideo", "publishedTime", "modifiedTime", "ogLocaleAlternate",
+    "articleSection", "articleTag", "dcTermsKeywords", "dcDescription", "dcSubject", "dcTermsSubject",
+    "dcTermsAudience", "dcType", "dcTermsType", "dcDate", "dcDateCreated", "dcTermsCreated",
 ];
+priv const BY_PROPERTY: u64 = 12
+/// The one that is a list: a page may have a version in each language.
+priv const LOCALES: u64 = 11
 /// Written from other tags, so a meta tag of that name is not copied.
 priv const STRUCTURED: [str; 5] = ["canonicalUrl", "author", "alternates", "headings", "jsonLd"]
 
@@ -70,6 +74,8 @@ priv struct Fact {
     values: Vec<str>
     /// Written as a list even when there is one value.
     list: bool = false
+    /// From the attribute where this name belongs.
+    sure: bool = false
 }
 
 priv struct Facts { all: Vec<Fact> = [] }
@@ -89,30 +95,40 @@ priv fn Facts.add(mut f: Facts, name: str, move value: str) {
     if f.at(name) is .Some(i) { if name != "title" { f.all[i].values.push(value) } } else { f.all.push(Fact { name: name.clone(), values: [value] }) }
 }
 
+/// Adds what a well-known tag says, unless one before it did.
+priv fn Facts.add_known(mut f: Facts, i: u64, sure: bool, move value: str) {
+    let .Some(at) = f.at(KNOWN_AS[i]) else {
+        f.all.push(Fact { name: KNOWN_AS[i], values: [value], list: i == LOCALES, sure })
+        return
+    }
+    if i == LOCALES { f.all[at].values.push(value) } else if sure && !f.all[at].sure { f.all[at].values = [value]; f.all[at].sure = true }
+}
+
 priv struct Meta {
     /// name, property or itemprop, whichever comes first in that order.
     id: Span
+    /// The names under property= and under name=, or 0.
+    property: u64
+    name: u64
     content: Span
     /// How good a source of the author's name it is, from 1; 0 is none.
     author: u64
 }
 
-/// Local's order for the author: name=author, article:author, og:author, book:author, itemprop.
-priv fn author_rank(h: [u8], name: Span, property: Span, itemprop: Span) -> u64 {
-    if name.on {
-        let x = key(h, name.s, name.e)
-        if x == k("author") { return 1 }
-        if x == k("article:author") { return 3 }
-        if x == k("og:author") { return 5 }
-    }
-    if property.on {
-        let x = key(h, property.s, property.e)
-        if x == k("article:author") { return 2 }
-        if x == k("og:author") { return 4 }
-        if x == k("book:author") { return 6 }
-    }
-    if itemprop.on && key(h, itemprop.s, itemprop.e) == k("author") { 7 } else { 0 }
+/// The API's order for the author: name=author, article:author, og:author, book:author, itemprop.
+/// property=author is no known tag, but comes before article:author, which is often an address.
+priv fn author_rank(name: u64, property: u64, itemprop: u64) -> u64 {
+    if name == k("author") { return 1 }
+    if property == k("author") { return 2 }
+    if property == k("article:author") { return 3 }
+    if name == k("article:author") { return 4 }
+    if property == k("og:author") { return 5 }
+    if name == k("og:author") { return 6 }
+    if property == k("book:author") { return 7 }
+    if itemprop == k("author") { 8 } else { 0 }
 }
+
+priv fn key_in(h: [u8], v: Span) -> u64 { if v.on { key(h, v.s, v.e) } else { 0 } }
 
 priv fn read_meta(h: [u8], m: Node) -> Meta {
     let name = Span {}
@@ -128,7 +144,8 @@ priv fn read_meta(h: [u8], m: Node) -> Meta {
             _ => {}
         }
     }
-    Meta { id: if name.on { name } else if property.on { property } else { itemprop }, content, author: author_rank(h, name, property, itemprop) }
+    let (n, p) = (key_in(h, name), key_in(h, property))
+    Meta { id: if name.on { name } else if property.on { property } else { itemprop }, property: p, name: n, content, author: author_rank(n, p, key_in(h, itemprop)) }
 }
 
 priv fn trimmed(h: [u8], v: Span) -> str { if v.on { value(h, v).trim().clone() } else { "" } }
@@ -145,6 +162,12 @@ priv fn has_rel(h: [u8], rel: Span, want: u64) -> bool {
     false
 }
 
+/// `href` as a whole address, or "".
+priv fn whole(page: str, href: str) -> str {
+    let u = std.url.resolve(page, href) catch { std.Malformed { .. } => return "" }
+    u.href()
+}
+
 /// What the link tags say.
 priv struct Links {
     icon: str = ""
@@ -153,7 +176,7 @@ priv struct Links {
     alternates: Vec<str> = []
 }
 
-priv fn read_link(mut l: Links, h: [u8], m: Node) {
+priv fn read_link(mut l: Links, h: [u8], m: Node, page: str) {
     let rel = node_attr(h, m, k("rel"))
     let href = node_attr(h, m, K_HREF)
     if !rel.on || !href.on { return }
@@ -162,10 +185,12 @@ priv fn read_link(mut l: Links, h: [u8], m: Node) {
     if to.len() == 0 { return }
     if low == "icon" && l.icon.len() == 0 { l.icon = to.clone() }
     if low.contains("icon") && l.any_icon.len() == 0 { l.any_icon = to.clone() }
-    if l.canonical.len() == 0 && has_rel(h, rel, k("canonical")) { l.canonical = to.clone() }
+    if l.canonical.len() == 0 && has_rel(h, rel, k("canonical")) { l.canonical = whole(page, to) }
     if l.alternates.len() >= ALTERNATES_MAX || !has_rel(h, rel, k("alternate")) { return }
+    let at = whole(page, to)
+    if at.len() == 0 { return }
     let o = api.Fields {}
-    o.text("href", to)
+    o.text("href", at)
     for name in ["hreflang", "type", "title"] {
         let v = trimmed(h, node_attr(h, m, k(name)))
         if v.len() > 0 { o.text(name, v) }
@@ -231,8 +256,9 @@ priv fn json_ld(text: [u8], room: u64) -> Vec<str> {
     out
 }
 
-/// The metadata of a page as the API writes it, and its description.
-priv fn read_head(h: [u8], t: Tree, title: str) -> (api.Fields, str) {
+/// The metadata of the page at `page` as the API writes it, and its description. The API joins the
+/// canonical address and the other languages' to the page's own, and leaves the icon as it stands.
+priv fn read_head(h: [u8], t: Tree, title: str, page: str) -> (api.Fields, str) {
     let metas: Vec<Meta> = []
     let links = Links {}
     let language = Span {}
@@ -243,7 +269,7 @@ priv fn read_head(h: [u8], t: Tree, title: str) -> (api.Fields, str) {
         let i = note.to_u64()
         let m = t.nodes[i]
         if m.tag == K_META { if metas.len() < METAS_MAX { let x = read_meta(h, m); if x.content.on && x.id.on { metas.push(x) } } }
-        else if m.tag == K_LINK { read_link(mut links, h, m) }
+        else if m.tag == K_LINK { read_link(mut links, h, m, page) }
         else if m.tag == K_HTML { if !language.on { language = node_attr(h, m, k("lang")) } }
         else if m.tag == K_SCRIPT {
             if ld.len() >= JSON_LD_ITEMS || ld_bytes >= JSON_LD_BYTES { continue }
@@ -268,15 +294,11 @@ priv fn read_head(h: [u8], t: Tree, title: str) -> (api.Fields, str) {
     if links.icon.len() > 0 { f.add("favicon", links.icon) } else if links.any_icon.len() > 0 { f.add("favicon", links.any_icon) }
     if language.on { f.add("language", value(h, language)) }
     let author = ""
-    let rank: u64 = 8
+    let rank: u64 = 9
     for m in metas {
-        let x = key(h, m.id.s, m.id.e)
         for i in 0..KNOWN.len {
-            if KNOWN[i] != x { continue }
-            let many = i == KNOWN.len - 1
-            if many || f.at(KNOWN_AS[i]) is .None { f.add(KNOWN_AS[i], value(h, m.content)) }
-            if many { let at = f.at(KNOWN_AS[i]) ?? 0; f.all[at].list = true }
-            break
+            if KNOWN[i] != m.property && KNOWN[i] != m.name { continue }
+            f.add_known(i, KNOWN[i] == (if i < BY_PROPERTY { m.property } else { m.name }), value(h, m.content))
         }
         if m.author > 0 && m.author < rank {
             let who = trimmed(h, m.content)
@@ -285,7 +307,7 @@ priv fn read_head(h: [u8], t: Tree, title: str) -> (api.Fields, str) {
     }
     for m in metas {
         let name = value(h, m.id)
-        if name.len() == 0 || api.reserved(name) || structured(name) { continue }
+        if api.reserved(name) || structured(name) { continue }
         f.add(name, value(h, m.content))
     }
     if f.at("title") is .None {

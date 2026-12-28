@@ -57,13 +57,10 @@ priv fn shape_of(mime: str, body: [u8]) -> Shape {
     if std.bytes.find_byte(body, 0, std.num.min(body.len, 1024), 0) < std.num.min(body.len, 1024) { .Other } else { .Html }
 }
 
-/// Characters of `md` that are not blank, counted up to `max`.
-priv fn visible(md: str, max: u64) -> u64 {
+/// Characters in `b[from..to]` that are not blank.
+priv fn visible(b: [u8], from: u64, to: u64) -> u64 {
     let n: u64 = 0
-    let b: [u8] = md
-    for i in 0..b.len {
-        if b[i] > 32 && (b[i] & 0xc0) != 0x80 { n += 1; if n >= max { break } }
-    }
+    for x in b[from..to] { n += if x > 32 && (x & 0xc0) != 0x80 { 1 } else { 0 } }
     n
 }
 
@@ -75,7 +72,10 @@ priv const MOUNTS: [str; 13] = [
 
 /// Whether a page builds its content with JavaScript, so that little of it is here (Local's rule).
 pub fn needs_browser(page: str, md: str) -> bool {
-    let seen = visible(md, 12_000)
+    let b: [u8] = md
+    let seen: u64 = 0
+    let at: u64 = 0
+    while at < b.len && seen < 12_000 { seen += visible(b, at, std.num.min(at + 1024, b.len)); at += 1024 }
     // More text than that is a page, or a menu without one when nearly all of it is links.
     if seen >= 12_000 || (seen >= 1500 && link_share(md) <= 60) { return false }
     let head = std.text.lower(page[..page.floor_char_boundary(std.num.min(page.len(), 200_000))])
@@ -98,20 +98,21 @@ priv fn link_share(md: str) -> u64 {
     let depth: u64 = 0
     let pending: u64 = 0
     let i: u64 = 0
-    while i < b.len {
-        let c = b[i]
-        if c == '[' { depth += 1; pending = 0 } else if c == ']' && depth > 0 {
-            depth -= 1
-            if i + 1 < b.len && b[i + 1] == '(' {
-                linked += pending
-                i = std.bytes.find_byte(b, i, b.len, ')')
-            }
-            pending = 0
-        } else if c > 32 && (c & 0xc0) != 0x80 {
-            total += 1
-            if depth > 0 { pending += 1 }
+    loop {
+        let next = std.bytes.find_byte2(b, i, b.len, '[', ']')
+        let n = visible(b, i, next)
+        total += n
+        if depth > 0 { pending += n }
+        if next >= b.len { break }
+        i = next + 1
+        if b[next] == '[' { depth += 1; pending = 0; continue }
+        if depth == 0 { total += 1; continue }
+        depth -= 1
+        if i < b.len && b[i] == '(' {
+            linked += pending
+            i = std.num.min(std.bytes.find_byte(b, i, b.len, ')') + 1, b.len)
         }
-        i += 1
+        pending = 0
     }
     if total == 0 { 0 } else { linked * 100 / total }
 }

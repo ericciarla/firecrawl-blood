@@ -41,20 +41,38 @@ pub enum LinkUse {
 
 @inline priv fn lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
 
+priv const ONES: u64 = 0x0101010101010101
+
+/// Eight bytes with the letters A to Z in lower case.
+@inline priv fn lower_word(w: u64) -> u64 {
+    let low = w & (0x7f * ONES)
+    // The top bit of a byte is set where it is at least "A", and where it is more than "Z".
+    let upper = ((low + 0x3f * ONES) ^ (low + 0x25 * ONES)) & (w ^ (0x80 * ONES)) & (0x80 * ONES)
+    w | (upper >> 2)
+}
+
+/// Up to eight bytes from `s`, the first one lowest.
+@inline priv fn word_at(h: [u8], s: u64, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    if s + 8 <= h.len { return std.bytes.load_u64_le(h, s) & (0xffffffffffffffff >> (64 - 8 * n)) }
+    let w: u64 = 0
+    for i in 0..n { w = w | (h[s + i].to_u64() << (8 * i)) }
+    w
+}
+
 /// A name as one integer: up to 8 bytes packed lowercase, longer ones hashed with the top bit set.
+@overflow(wrap)
 priv fn key(h: [u8], s: u64, e: u64) -> u64 {
-    let k: u64 = 0
-    if e - s <= 8 {
-        let sh: u64 = 0
-        for i in s..e {
-            k = k | (lower_byte(h[i]).to_u64() << sh)
-            sh += 8
-        }
-        return k
+    if e - s <= 8 { return lower_word(word_at(h, s, e - s)) }
+    let hash: u64 = e - s
+    let i = s
+    while i < e {
+        let n = if e - i < 8 { e - i } else { 8 }
+        hash = (hash ^ lower_word(word_at(h, i, n))) * 0x9e3779b97f4a7c15
+        hash = hash ^ (hash >> 29)
+        i += n
     }
-    k = 0xcbf29ce484222325
-    for i in s..e { k = (k ^ lower_byte(h[i]).to_u64()).wrapping_mul(0x100000001b3) }
-    k | 0x8000000000000000
+    hash | 0x8000000000000000
 }
 
 priv fn k(name: str) -> u64 { key(name, 0, name.len()) }
@@ -73,6 +91,7 @@ priv const K_DIV: u64 = k("div");
 priv const K_EM: u64 = k("em");
 priv const K_FOOTER: u64 = k("footer");
 priv const K_H1: u64 = k("h1");
+priv const K_H2: u64 = k("h2");
 priv const K_H6: u64 = k("h6");
 priv const K_HEAD: u64 = k("head");
 priv const K_HEADER: u64 = k("header");
@@ -210,6 +229,13 @@ pub struct Conversion {
 
 /// Text shorter than this may be all there is of a page whose content is in noscript elements.
 priv const THIN: u64 = 400
+/// What such elements hold beyond a line that asks for JavaScript.
+priv const CONTENT: u64 = 80
+
+/// Whether a short text is only there to ask for JavaScript.
+priv fn asks_for_scripts(md: [u8]) -> bool {
+    md.len < 1000 && std.text.lower(std.text.from_utf8_lossy(md)).contains("javascript")
+}
 
 /// Converts an HTML document to Markdown, resolving links against `base`, and reads its metadata.
 /// `links` also collects every link on the page, furniture included.
@@ -220,13 +246,13 @@ pub fn convert(html: str, base: str, how: Conversion) -> Page {
     let picks = picks_of(h, t, how)
     let w = write_main(html, t, site, how.main_only, picks)
     let title = title_of(h, t)
-    let (metadata, description) = read_head(h, t, title)
+    let (metadata, description) = read_head(h, t, title, base)
     // Forums and the like put the whole page there for visitors without JavaScript.
-    if w.out.len() < THIN && t.noscript > THIN {
+    if w.out.len() < THIN && t.noscript > CONTENT {
         let plain = read_page(html, true)
         let from_plain = picks_of(h, plain, how)
         let again = write_main(html, plain, site, how.main_only, from_plain)
-        if again.out.len() > w.out.len() * 2 + THIN {
+        if again.out.len() > w.out.len() * 2 + CONTENT && !asks_for_scripts(again.out.view_of()) {
             w = again
             t = plain
             picks = from_plain

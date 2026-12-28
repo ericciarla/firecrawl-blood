@@ -111,7 +111,7 @@ test "html ends elements where a browser would" {
 
 test "html leaves out what is not content" {
     let page = "<head><title>T</title><script>1</script></head><body><header>Top</header><main><header>Kept</header><svg><path d=''/></svg><p hidden>h</p><form><input name=q><select><option>o</select><button>Go</button></form><pre><button>in code</button></pre><script>2</script><style>s</style><noscript>n</noscript><template><p>t</p></template><iframe src=/v></iframe></main><div class=cookie>c</div><aside>s</aside></body>"
-    assert clean(page, true) == "<body><main><header>Kept</header><form></form><pre><button>in code</button></pre><iframe src=/v></iframe></main></body>"
+    assert clean(page, true) == "<body><main><header>Kept</header><pre><button>in code</button></pre><iframe src=/v></iframe></main></body>"
     let whole = clean(page, false)
     for kept in ["<header>Top</header>", "<path d=''/></svg>", "<p hidden>h</p>", "<input name=q>", "<option>o</option></select><button>Go</button>", "<div class=cookie>", "<aside>s</aside>"] { assert whole.contains(kept) }
     for gone in ["<title", "<script", "<style", "<noscript", "<template"] { assert !whole.contains(gone) }

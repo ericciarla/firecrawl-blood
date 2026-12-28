@@ -14,6 +14,7 @@ test "a request that names a private address stays here, wherever the address st
             "{\"a\":{\"b\":[{\"c\":\"see <a href='http://nas.home.arpa/'>\"}]}}", "{\"http://box.lan/\":1}", "{\"webhook\":{\"url\":\"http://169.254.169.254/latest\"}}", "{\"url\":\"https://example.com/?next=http%3A%2F%2F10.0.0.8%2F\"}",
             "{\"url\":\"https://example.com/?next=http%253A%252F%252F10.0.0.8%252F\"}", "{\"url\":\"http://u:p@10.0.0.8/\"}", "{\"url\":\"http://2130706433/\"}", "{\"url\":\"http://0x7f.1/\"}", "not json http://10.0.0.8/", "{\"url\":\"http://10.0.0.8/\"",
             "{\"actions\":[{\"type\":\"executeJavascript\",\"script\":\"fetch('http://127.0.0.1:9222/json')\"}]}", "{\"url\":\"https://example.com/\",\"origin\":\"ws://localhost:9222\"}",
+            "{\"url\":\"file:///etc/passwd\"}", "{\"html\":\"<a href=http://10&#46;0.0.8/x>\"}", "{\"html\":\"http%3A//10%26%2346;0.0.8/\"}", "{\"url\":\"http%252525253A%252525252F%252525252F10.0.0.8\"}",
         ] {
             if !stays("/v2/x", body) { std.test.fail_msg("went out: $body") }
         }
@@ -27,6 +28,7 @@ test "everything else may go" {
             "", "{}", "{\"url\":\"https://example.com/a?b=c#d\"}", "{\"url\":\"example.com\"}", "{\"urls\":[\"https://example.com/*\",\"https://e.com\"]}", "{\"query\":\"how do I read .env.local in next.js\"}", "{\"query\":\"localhost refused to connect\"}",
             "{\"query\":\"python 3.12.1.2 or 8.8.8.8\"}", "{\"query\":\"time 10:30:45, ratio 16:9, C::method, a::b\"}", "{\"query\":\"what is http: and https://\"}", "{\"query\":\"100% sure %zz %\"}", "{\"prompt\":\"fetch(`https://$${host}/x`)\"}",
             "{\"url\":\"https://proxied.example.com/\"}", "{\"schema\":{\"type\":\"object\",\"properties\":{\"site_url\":{\"type\":\"string\"},\"hostname\":{\"type\":\"string\"}}}}", "{\"limit\":10,\"ok\":true,\"none\":null}",
+            "{\"query\":\"profile://x and file: a.txt, R&D at AT&amp;T &#64; home\"}", "{\"query\":\"Zürich 東京 %C3%A9 50%25\"}",
         ] { assert kept_here("/v2/x?limit=5", "application/json", std.bytes.of_str(body)) == "" }
     }
 }
@@ -41,6 +43,38 @@ test "the fields of a form are read, and the files in it are the caller's to sen
         assert kept_here("/v2/parse", FORM, std.bytes.of_str(form("{\"url\":\"http://10.0.0.8/\"}", "x"))).len() > 0
         assert kept_here("/v2/parse", "Multipart/Form-Data; Boundary=\"XyZ\"", std.bytes.of_str(form("http://10.0.0.8/", "x"))).len() > 0
         assert kept_here("/v2/parse", "multipart/form-data", std.bytes.of_str(form("", "http://10.0.0.8/"))).len() > 0
+    }
+}
+
+test "what cannot be read is not sent, and says why" {
+    let zeros = std.bytes.Bytes.new()
+    for b in std.bytes.of_str("{\"url\":\"http://10.0.0.8/\"}") { zeros.push_byte(b); zeros.push_byte(0) }
+    let wide = std.bytes.Bytes.into_vec(move zeros)
+    let nested = "http://10.0.0.8/%"
+    for _ in 0..12 { nested = std.text.replace(nested, "%", "%25") }
+    let field = std.text.replace(form("aHR0cDovLzEwLjAuMC44Lw==", "x"), "options\"\r\n", "options\"\r\nContent-Transfer-Encoding: BASE64\r\n")
+    provide { Names } {
+        for (ctype, body) in [
+            ("application/json", wide.clone()), ("application/json; charset=utf-16le", wide.clone()), ("application/json; charset=\"UTF-7\"", std.bytes.of_str("{}")), ("text/plain", [104, 105, 255]),
+            (FORM, std.bytes.of_str(field)), (FORM, std.bytes.of_str(std.text.replace(form("x", "x"), "options\"\r\n", "options\"\r\nContent-Type: text/plain; charset=cp037\r\n"))),
+        ] {
+            let why = kept_here("/v2/x", ctype, body.view_of())
+            if !why.contains("cannot check") { std.test.fail_msg("$ctype: $why") }
+        }
+        assert kept_here("/v2/x?a=$nested", "", []).len() > 0
+        assert kept_here("/v2/x", "application/json; charset=UTF-8", std.bytes.of_str("{\"q\":\"é\"}")) == ""
+    }
+}
+
+test "only a part with a file name is a file" {
+    let named = std.text.replace(form("http://10.0.0.8/", "x"), "\"options\"", "\"filename\"")
+    let odd = std.text.replace(form("http://10.0.0.8/", "x"), "\"options\"", "\"a; filename=b\"")
+    let star = std.text.replace(form("{}", "http://10.0.0.8/"), "filename=\"a.html\"", "FileName*=UTF-8''a.html")
+    provide { Names } {
+        assert kept_here("/v2/parse", FORM, std.bytes.of_str(named)).len() > 0
+        assert kept_here("/v2/parse", FORM, std.bytes.of_str(odd)).len() > 0
+        assert kept_here("/v2/parse", FORM, std.bytes.of_str(star)) == ""
+        assert kept_here("/v2/parse", "multipart/form-data; x=\"a;b\"; boundary=XyZ; charset=utf-8", std.bytes.of_str(form("{}", "http://10.0.0.8/"))) == ""
     }
 }
 

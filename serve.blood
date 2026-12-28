@@ -159,6 +159,8 @@ priv fn Desk.pass_on(d: Desk, mut req: http.Request, path: str) -> http.Response
     if !api.is_json_type(ctype) && ((req.header("Origin") ?? "").len() > 0 || api.from_elsewhere(req.header("Sec-Fetch-Site") ?? "")) {
         return sent(api.fault_reply(api.Fault { code: "CROSS_SITE_REQUEST", error: "fcb does not pass requests from web pages on to Firecrawl cloud. Call it from a program." }))
     }
+    let coding = std.text.ascii_lower_str(req.header("Content-Encoding") ?? "").trim().clone()
+    if coding.len() > 0 && coding != "identity" { return sent(api.fault_reply(api.Fault { code: "UNSUPPORTED_CONTENT_TYPE", error: "Send this request without Content-Encoding. fcb reads what it passes on to Firecrawl cloud." })) }
     let method = req.method()
     let cfg = signed_in(d.cloud)
     // With a token set, the caller's bearer is that token, which is nobody else's business.
