@@ -1,0 +1,75 @@
+name: copy releases
+
+# Runs in firecrawl/firecrawl-blood and copies the releases of kllymx/firecrawl-blood.
+# A release often comes out after its tag has arrived, so this also looks every hour.
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+  schedule:
+    - cron: "23 * * * *"
+
+permissions: {}
+
+concurrency: copy-releases
+
+jobs:
+  releases:
+    # Skipped everywhere else.
+    if: github.repository == 'firecrawl/firecrawl-blood'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Copy new and changed releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE: kllymx/firecrawl-blood
+        run: |
+          latest=$(gh api "repos/$SOURCE/releases/latest" --jq .tag_name)
+          for repo in "$SOURCE" "$GH_REPO"; do
+            mkdir -p "$repo"
+            gh api --paginate --slurp "repos/$repo/releases" | jq 'add | map(select(.draft | not) | {
+              tag: .tag_name, name: (.name // ""), prerelease,
+              body: ((.body // "") | gsub("\r"; "") | sub("\\s+$"; "")),
+              files: [.assets[] | {name, digest}]
+            })' > "$repo/releases.json"
+            gh api --paginate "repos/$repo/git/matching-refs/tags/v" --jq '.[] | "\(.object.sha) \(.ref)"' | sort > "$repo/tags"
+          done
+          # Only versions whose tag has arrived and is the same in both.
+          comm -12 "$SOURCE/tags" "$GH_REPO/tags" | sed -n 's|.* refs/tags/\(v[0-9]\)|\1|p' > tags
+
+          # A bare #7 in the notes would point at the copy's own issues, so name the source.
+          jq -c --rawfile tags tags --slurpfile copy "$GH_REPO/releases.json" --arg source "$SOURCE" '
+            ($tags | split("\n")) as $tags | ($copy[0] | INDEX(.tag)) as $copy
+            | reverse[] | select(.tag | IN($tags[]))
+            | .body |= gsub("(?<before>^|[^\\w/&`\\[])#(?<n>\\d+)\\b"; "\(.before)\($source)#\(.n)")
+            | $copy[.tag] as $old | .files -= ($old.files // [])
+            | select(.files != [] or del(.files) != ($old | del(.files)))
+            | .exists = ($old != null)
+          ' "$SOURCE/releases.json" > changes.jsonl
+
+          while read -r change <&3; do
+            tag=$(jq -r .tag <<< "$change")
+            jq -r .body <<< "$change" > notes.md
+            flags=(--verify-tag --notes-file notes.md --title "$(jq -r .name <<< "$change")"
+              --prerelease="$(jq .prerelease <<< "$change")")
+            files=()
+            for name in $(jq -r '.files[].name' <<< "$change"); do
+              gh release download "$tag" --repo "$SOURCE" --pattern "$name" --dir "files/$tag"
+              files+=("files/$tag/$name")
+            done
+            if [ "$(jq .exists <<< "$change")" = true ]; then
+              gh release edit "$tag" "${flags[@]}"
+              [ ${#files[@]} = 0 ] || gh release upload "$tag" "${files[@]}" --clobber
+            else
+              gh release create "$tag" "${files[@]}" "${flags[@]}" --latest=false
+            fi
+          done 3< changes.jsonl
+
+          if grep -qxF "$latest" tags && [ "$latest" != "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" ]; then
+            gh release edit "$latest" --latest
+          fi
