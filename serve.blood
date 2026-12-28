@@ -177,6 +177,12 @@ priv fn Desk.pass_on(d: Desk, mut req: http.Request, path: str) -> http.Response
     if its_type.len() > 0 { out.with_content_type(its_type) } else { out }
 }
 
+priv fn no_route(path: str, status: u16) -> api.Fault {
+    if no_passage(path, CloudCfg {}) is .Some(f) { return f }
+    if status == 405 { return api.Fault { code: "METHOD_NOT_ALLOWED", error: "This server does not take this method." } }
+    api.Fault { code: "NOT_FOUND", error: "This server has the Firecrawl v2 API: /v2/scrape, /v2/map, /v2/crawl and /v2/batch/scrape." }
+}
+
 priv layer ApiRoutes(d: Desk): http.Exchange needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let id: u32 = 0
@@ -201,7 +207,8 @@ priv layer ApiRoutes(d: Desk): http.Exchange needs { std.sys.Clock } {
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if d.refusal(req) is .Some(no) { return http.Outcome.Reply(no) }
-        if meta.route_id >= R_WORK { return http.Outcome.Reply(http.Response.status(meta.match_status)) }
+        // What the router turned away: a method no route has, or a path it takes for an attempt to climb out.
+        if meta.route_id >= R_WORK { return http.Outcome.Reply(sent(api.fault_reply(no_route(std.text.from_utf8_lossy(req.path()), meta.match_status)))) }
         match api.read(d.config, request_of(req, "")) {
             .Reply(reply) => http.Outcome.Reply(sent(reply)),
             .Job(call) => {

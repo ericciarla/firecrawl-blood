@@ -54,7 +54,7 @@ priv fn Search.over(s: Search) -> bool { s.too_many || s.found.len() > 0 }
 pub fn kept_here(target: str, content_type: str, body: [u8]) -> str needs { http.HostLookup } {
     let s = Search {}
     in_text(mut s, target)
-    let kind = std.text.lower(content_type)
+    let kind = std.text.ascii_lower_str(content_type)
     if body.len > 0 && !s.over() {
         let boundary = if kind.starts_with("multipart/") { attr_in(content_type, kind, "boundary") } else { "" }
         if boundary.len() > 0 { in_form(mut s, body, std.text.trim_matches(boundary, ";")) } else { in_body(mut s, std.text.from_utf8_lossy(body)) }
@@ -96,7 +96,7 @@ priv fn in_json(mut s: Search, v: std.json.Value) needs { http.HostLookup } {
             .Str { value } => {
                 in_text(mut s, value)
                 let t = value.trim()
-                if is_url && !s.over() && t.len() > 0 && !t.contains("://") && !t.contains(" ") { check_host(mut s, t, authority_of(t)) }
+                if is_url && !s.over() && t.len() > 0 && !t.contains("://") && !t.contains(" ") { check_host(mut s, t, authority_of(std.text.trim_matches(t, "/\\"))) }
             }
             .List { items } => for i in 0..items.len() { left.push((items.get(i), is_url)) },
             .Object { keys, values } => for i in 0..keys.len() {
@@ -143,7 +143,8 @@ priv fn authority_of(rest: str) -> str {
 priv fn check_host(mut s: Search, shown: str, authority: str) needs { http.HostLookup } {
     let a = std.text.trim_matches(authority, ".;:!*")
     if a.len() == 0 || s.public.contains(a) || s.over() { return }
-    // What no URL can hold, such as "$HOST" in a piece of code, leads nowhere.
+    // What no host has in it, such as "$$HOST" in a piece of code, leads nowhere.
+    for x in std.bytes.of_str(a) { if !(host_byte(x) || x == ':' || x == '[' || x == ']' || x == '%') { return } }
     let _ = std.url.parse("http://$a/") catch { std.Malformed { .. } => return }
     if s.public.len() >= HOSTS_MAX { s.too_many = true; return }
     if is_private_url("http://$a/") { s.found = short_of(shown); return }
@@ -158,25 +159,28 @@ priv fn in_plain(mut s: Search, text: str) needs { http.HostLookup } {
     let b: [u8] = text
     let i: u64 = 0
     while i < b.len && !s.over() {
-        if b[i] == ':' && i >= 4 && (ends_in(b, i, "http") || ends_in(b, i, "https") || ends_in(b, i, "ws") || ends_in(b, i, "wss") || ends_in(b, i, "ftp")) {
-            let j = i + 1
-            while j < b.len && (b[j] == '/' || b[j] == '\\') { j += 1 }
-            if j > i + 1 && j < b.len {
-                let a = authority_of(std.text.from_utf8_lossy(b[j..std.num.min(j + 2048, b.len)]))
-                check_host(mut s, "http://$a", a)
-                i = j
-                continue
-            }
-        }
         let starts = (host_byte(b[i]) || b[i] == ':' || b[i] == '[') && (i == 0 || !(host_byte(b[i - 1]) || b[i - 1] == ':'))
         if !starts { i += 1; continue }
         let j = if b[i] == '[' { i + 1 } else { i }
         let e = j
         let colons: u64 = 0
         while e < b.len && (host_byte(b[e]) || b[e] == ':') { if b[e] == ':' { colons += 1 }; e += 1 }
-        in_word(mut s, b[j..e], colons, e < b.len && b[e] == '/')
+        let is_path = e < b.len && (b[e] == '/' || b[e] == '\\')
+        if is_path && e > j && b[e - 1] == ':' && ends_with_scheme(b, e - 1) {
+            while e < b.len && (b[e] == '/' || b[e] == '\\') { e += 1 }
+            let a = authority_of(std.text.from_utf8_lossy(b[e..std.num.min(e + 2048, b.len)]))
+            check_host(mut s, "http://$a", a)
+            i = e
+            continue
+        }
+        in_word(mut s, b[j..e], colons, is_path)
         i = std.num.max(e, i + 1)
     }
+}
+
+priv fn ends_with_scheme(b: [u8], at: u64) -> bool {
+    for w in ["http", "https", "ws", "wss", "ftp"] { if ends_in(b, at, w) { return true } }
+    false
 }
 
 priv fn ends_in(b: [u8], at: u64, word: str) -> bool {
@@ -195,6 +199,8 @@ priv fn in_word(mut s: Search, word: [u8], colons: u64, has_path: bool) {
     let colon = w.find(":") ?? w.len()
     let name = w[..colon].clone()
     if !(http.parse_ip(name) is .None) { if http.is_private(name) { s.found = w }; return }
+    let after = if colon < w.len() { w[(colon + 1)..].clone() } else { "" }
+    if after.contains(".") && http.is_private(after) && !(http.parse_ip(after) is .None) { s.found = w; return }
     let port = colon + 1 < w.len() && w.byte(colon + 1) >= '0' && w.byte(colon + 1) <= '9'
     if (port || has_path) && (name == "localhost" || ends_privately(name)) { s.found = w }
 }

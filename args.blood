@@ -91,11 +91,7 @@ priv fn Args.valued(mut a: Args, flag: str, v: str) -> bool {
             if has_control(v) { a.reject("--user-agent: control characters cannot be sent") }
             a.user_agent = v.trim().clone()
         }
-        "--options" => {
-            let o = std.json.Value.parse(v) catch { std.json.Bad { .. } => std.json.Value.Null }
-            if !o.is_object() { a.reject("--options: give a JSON object, such as '{\"symbol\":\"AAPL\"}'") }
-            a.options = v.clone()
-        }
+        "--options" => a.options = v.clone(),
         "--allowed-host" => {
             let name = api.host_name(v)
             if name.len() == 0 || v.contains("/") || v.contains("*") { a.reject("--allowed-host $v: give one host name, such as host.docker.internal") }

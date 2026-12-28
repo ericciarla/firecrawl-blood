@@ -91,7 +91,7 @@ priv fn error_in(body: str) -> str {
 priv fn cmd_scrape(a: Args) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     let cloud = cloud_cfg()
     let c = api_config()
-    let done = std.tasks.par_map_dynamic(a.targets, std.num.min(std.num.max(a.concurrency ?? 16, 1), 64)) { u => scrape_one(u, a, c, cloud) }
+    let done = std.tasks.for_n_bounded(a.targets.len(), std.num.min(std.num.max(a.concurrency ?? 16, 1), 64)) { i => scrape_one(a.targets[i], a, c, cloud) }
     let failed = false
     for p in done {
         if !p.ok { failed = true }
@@ -209,6 +209,10 @@ priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 
 /// Prints what the cloud answered, or why it did not.
 priv fn cmd_cloud(a: Args) -> u8 needs { Uplink, http.HostLookup, std.sys.Env, std.sys.Stdio } {
+    if !(std.json.Value.parse(a.options) catch { std.json.Bad { .. } => std.json.Value.Null }).is_object() {
+        std.sys.Stdio.eprintln("--options: give a JSON object, such as '{\"symbol\":\"AAPL\"}'")
+        return 1
+    }
     let cfg = cloud_cfg()
     let query = std.text.join(a.targets, " ")
     let answer = try {

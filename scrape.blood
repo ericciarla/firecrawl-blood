@@ -116,13 +116,13 @@ priv fn link_share(md: str) -> u64 {
     if total == 0 { 0 } else { linked * 100 / total }
 }
 
-/// The value of attribute `name` in the text of a tag, both in lower case for the search.
+/// The value of attribute `name` in the text of a tag. `low` is the tag in lower case, letter for
+/// letter: `std.text.lower` can change how many bytes there are.
 priv fn attr_in(tag: str, low: str, name: str) -> str {
     let at = low.find("$name=") ?? return ""
     let v = tag[(at + name.len() + 1)..].trim()
     if v.len() == 0 { return "" }
-    let q = v[..1].clone()
-    if q == "\"" || q == "'" { return v[1..(v.find_from(q, 1) ?? v.len())].clone() }
+    if v.byte(0) == '"' || v.byte(0) == '\'' { return v[1..(v.find_from(if v.byte(0) == '"' { "\"" } else { "'" }, 1) ?? v.len())].clone() }
     v[..(v.find(" ") ?? v.len())].clone()
 }
 
@@ -138,12 +138,12 @@ pub fn refresh_target(page: str, base: str) -> str {
         let end = std.bytes.find_byte(b, i, b.len, '>')
         let tag = page[i..end].clone()
         i = end
-        let low = std.text.lower(tag)
+        let low = std.text.ascii_lower_str(tag)
         if !low.contains("http-equiv") || std.text.lower(attr_in(tag, low, "http-equiv").trim()) != "refresh" { continue }
         let value = decode_entities(attr_in(tag, low, "content"))
         let cut = std.num.min(value.find(";") ?? value.len(), value.find(",") ?? value.len())
         let wait = std.num.parse_f64(value[..cut].trim()) catch { std.Malformed { .. } => return "" }
-        let at = std.text.lower(value).find("url=") ?? return ""
+        let at = std.text.ascii_lower_str(value).find("url=") ?? return ""
         if !(wait <= 5.0) { return "" }
         let to = std.text.trim_matches(value[(at + 4)..].trim(), "\"'").trim()
         if to.len() == 0 { return "" }

@@ -110,7 +110,8 @@ priv fn refuses(status: u16) -> bool { status == 401 || status == 402 || status 
 
 /// Why a request for `path` may not be passed on, if it may not.
 priv fn no_passage(path: str, cfg: CloudCfg) -> Option<api.Fault> {
-    let plain = std.text.replace(std.text.replace(std.text.lower(path), "%2e", "."), "\\", "/")
+    let plain = std.text.ascii_lower_str(path)
+    for (coded, c) in [("%2e", "."), ("%2f", "/"), ("%5c", "/"), ("\\", "/")] { plain = std.text.replace(plain, coded, c) }
     for part in plain.split("/") {
         if part == "." || part == ".." { return .Some(api.Fault { code: "BAD_REQUEST", error: "The path may not contain '.' or '..' segments." }) }
     }
@@ -132,7 +133,7 @@ priv fn with_sign_in(status: u16, move body: Vec<u8>) -> Vec<u8> {
     let v = std.json.Value.parse(std.text.from_utf8_lossy(body.view_of())) catch { std.json.Bad { .. } => return body }
     let std.json.Value.Object { keys, values } = v else { return body }
     let error = text_at(v, "error")
-    let low = std.text.lower(error)
+    let low = std.text.ascii_lower_str(error)
     let about = status == 401 || !(v.get_view("signup_url") is .None) || !(v.get_view("signupUrl") is .None)
     for w in ["keyless", "api key", "unauthorized", "authenticate with"] { if low.contains(w) { about = true } }
     if !about || error.len() == 0 { return body }
