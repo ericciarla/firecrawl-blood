@@ -1,0 +1,55 @@
+name: copy commits
+
+# Pushes main and version tags to firecrawl/firecrawl-blood.
+# main there only ever fast-forwards. If the copy has commits of its own, this
+# fails and changes nothing.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v[0-9]*"]
+
+permissions: {}
+
+# Every run pushes all that is missing, so a waiting run can be replaced by a newer one.
+concurrency: copy-commits
+
+jobs:
+  push:
+    # Skipped in the copy and in forks, which have this file too.
+    if: github.repository == 'kllymx/firecrawl-blood'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Holds the deploy key, for main and version tags only.
+    environment:
+      name: company-copy
+      deployment: false
+    steps:
+      - name: Push main and version tags
+        shell: bash
+        env:
+          COPY: git@github.com:firecrawl/firecrawl-blood.git
+          DEPLOY_KEY: ${{ secrets.COPY_DEPLOY_KEY }}
+          # From https://api.github.com/meta
+          HOST_KEY: github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+        run: |
+          echo "$HOST_KEY" > known_hosts
+          eval "$(ssh-agent)" > /dev/null
+          ssh-add -q - <<< "$DEPLOY_KEY"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$PWD/known_hosts -o GlobalKnownHostsFile=/dev/null"
+
+          git clone --quiet --bare "https://github.com/$GITHUB_REPOSITORY.git" source.git
+          cd source.git
+          git fetch --quiet --no-tags "$COPY" main
+          extra=$(git log --oneline main..FETCH_HEAD)
+          if [ -n "$extra" ]; then
+            echo "$extra"
+            echo "::error title=Nothing was copied::main in the copy has commits that main here doesn't have. They are listed in the log. Merge them into main here, then run this again."
+            exit 1
+          fi
+
+          # Without --force, git won't move a tag that exists. --atomic makes it all or nothing.
+          if ! git tag --list 'v[0-9]*' --format='%(refname)' | xargs git push --atomic "$COPY" main; then
+            echo "::error title=Nothing was copied::The copy refused the push. If the log says a tag already exists, that version points to another commit there."
+            exit 1
+          fi
