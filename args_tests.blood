@@ -1,0 +1,20 @@
+namespace fcb
+
+test "flags are read before the command as well as after it" {
+    let lines: Vec<Vec<str>> = [["--browser", "never", "scrape", "https://e.com/"], ["scrape", "https://e.com/", "--browser", "never"], ["scrape", "--browser=never", "https://e.com/"]]
+    for argv in lines {
+        let a = parse_args(argv)
+        assert a.bad == ""
+        assert a.cmd == "scrape"
+        assert a.targets == ["https://e.com/"]
+        assert a.idle_flags() == []
+    }
+}
+
+test "--browser takes what Local's does, and nothing else" {
+    let wrong: Vec<str> = []
+    for (value, fine) in [("auto", true), ("Never", true), ("off", true), ("always", true), ("chrome", false), ("", false)] {
+        if (parse_args(["--browser", value.clone(), "scrape", "https://e.com/"]).bad == "") != fine { wrong.push(value.clone()) }
+    }
+    assert wrong == []
+}

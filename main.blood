@@ -249,6 +249,7 @@ priv fn with_environment(mut a: Args) needs { std.sys.Env } {
         a.user_agent = env_or("FIRECRAWL_LOCAL_USER_AGENT", "")
         if has_control(a.user_agent) { a.reject("FIRECRAWL_LOCAL_USER_AGENT: control characters cannot be sent") }
     }
+    if a.browser.len() == 0 { a.set_browser("FIRECRAWL_LOCAL_BROWSER", env_or("FIRECRAWL_LOCAL_BROWSER", "auto")) }
     if !a.allow_private { a.allow_private = !one_of(["", "0", "f", "false", "n", "no", "off"][..], std.text.lower(env_or("FIRECRAWL_LOCAL_ALLOW_PRIVATE", ""))) }
 }
 
@@ -259,6 +260,7 @@ priv fn run(a: Args) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, 
     let (least, most) = targets_of(a.cmd)
     if a.cmd.len() == 0 || a.targets.len() < least { say(HELP); return 2 }
     if a.targets.len() > most { std.sys.Stdio.eprintln("${a.cmd}: '${a.targets[most]}' is one too many"); return 2 }
+    if a.browser == "always" { std.sys.Stdio.eprintln("warning: --browser always: fcb does not run a browser") }
     for f in a.idle_flags() { std.sys.Stdio.eprintln("warning: $f does nothing for fcb ${a.cmd}") }
     if a.cmd == "scrape" { return cmd_scrape(a) }
     if a.cmd == "crawl" { return cmd_crawl(a) }

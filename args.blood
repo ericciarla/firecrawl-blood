@@ -36,6 +36,8 @@ pub struct Args {
     /// JSON for a data provider.
     options: str = "{}"
     no_browser: bool = false
+    /// When Local would use its browser: auto, never or always.
+    browser: str = ""
     bad: str = ""
 }
 
@@ -56,6 +58,12 @@ priv fn Args.number(mut a: Args, flag: str, text: str, max: u64) -> u64 {
 priv fn has_control(s: str) -> bool {
     for b in std.bytes.of_str(s) { if b < 32 || b == 127 { return true } }
     false
+}
+
+/// fcb has no browser, so only `always` asks for something it can't do.
+pub fn Args.set_browser(mut a: Args, from: str, v: str) {
+    a.browser = std.text.lower(v)
+    if !one_of(["auto", "never", "off", "always"][..], a.browser) { a.reject("$from must be auto, never or always, not '$v'") }
 }
 
 /// Flags that take a value.
@@ -97,6 +105,7 @@ priv fn Args.valued(mut a: Args, flag: str, v: str) -> bool {
             if name.len() == 0 || v.contains("/") || v.contains("*") { a.reject("--allowed-host $v: give one host name, such as host.docker.internal") }
             a.allowed_hosts.push(name)
         }
+        "--browser" => a.set_browser(flag, v),
         "--max-chars" => a.max_chars = a.number(flag, v, COUNT_MAX),
         "--repeat" => a.repeat = a.number(flag, v, COUNT_MAX),
         _ => return false,
@@ -161,7 +170,7 @@ priv fn one_of(list: [str], s: str) -> bool {
 }
 
 priv fn takes(cmd: str, flag: str) -> bool {
-    if flag == "--json" { return true }
+    if flag == "--json" || flag == "--browser" { return true }
     match cmd {
         "scrape" => one_of(PAGE_FLAGS[..], flag) || flag == "--concurrency",
         "crawl" => one_of(PAGE_FLAGS[..], flag) || one_of(SITE_FLAGS[..], flag),
