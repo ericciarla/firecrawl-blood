@@ -122,8 +122,18 @@ pub fn plain_body(mut r: http.ClientResponse) -> Option<Vec<u8>> {
         })
     }
     // Servers write all sorts here ("none", "utf-8") over a body that is not coded at all.
-    if enc.contains("br") || enc.contains("zstd") || enc.contains("compress") { return .None }
+    if is_foreign(enc) { return .None }
     .Some(b)
+}
+
+/// Whether a body is compressed in a way that is never asked for and can't be read.
+priv fn is_foreign(enc: str) -> bool { enc.contains("br") || enc.contains("zstd") || enc.contains("compress") }
+
+/// Why `plain_body` had nothing for a body that came with this Content-Encoding.
+pub fn undecoded(encoding: str) -> str {
+    let enc = std.text.lower(encoding)
+    if !enc.contains("gzip") && !enc.contains("deflate") && is_foreign(enc) { return "The site sent the page compressed as '${encoding.trim()}', which fcb did not ask for and can't read." }
+    "The compressed body is damaged or too large."
 }
 
 /// The body as text, in the charset the page declares. Empties `r.body`.

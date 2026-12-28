@@ -178,7 +178,7 @@ pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bo
         }
         let ctype = r.header("Content-Type") ?? ""
         let mime = mime_of(ctype)
-        let .Some(body) = plain_body(mut r) else { return failed("FETCH_FAILED", "The compressed body is damaged or too large.") }
+        let .Some(body) = plain_body(mut r) else { return failed("FETCH_FAILED", undecoded(r.header("Content-Encoding") ?? "")) }
         let file = if spec.wants("rawBase64") { std.enc.base64_str(body.view_of(), .Standard) } else { "" }
         if file.len() > 0 && spec.formats.len() == 1 {
             return with_file(Landing { got: .Page(api.Page { url: at, status, content_type: ctype, blocked: looks_blocked(status, "") }) }, move file)

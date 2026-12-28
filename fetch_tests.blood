@@ -229,3 +229,9 @@ test "the file SSL_CERT_FILE names takes the place of the system's certificates"
         assert provide { RootsIn("/gone.pem") } { pem_now() } == "failed"
     }
 }
+
+test "a body that can't be unpacked says whose fault it is" {
+    assert undecoded("gzip") == "The compressed body is damaged or too large."
+    assert undecoded("br").contains("'br'")
+    assert undecoded("gzip, br") == "The compressed body is damaged or too large."
+}
