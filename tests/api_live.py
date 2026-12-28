@@ -3,7 +3,7 @@
 
 Loopback only.
 """
-import http.client, http.server, json, os, re, socket, subprocess, sys, threading, time
+import base64, http.client, http.server, json, os, re, socket, subprocess, sys, threading, time
 FCB = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./fcb")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("FCB_", "FIRECRAWL"))} | {"FIRECRAWL_CLOUD": "off"}
 results = []
@@ -38,6 +38,7 @@ r = cli("scrape", s.url + "/a", "http://127.0.0.1:1/", s.url + "/b"); v = J(r.st
 s.log.clear(); r = cli("scrape", s.url + "/h", "-H", "X-One: 1", "--header", "accept-language: de", "--header", "Host: evil.example"); h = s.log[0][2]; check("scrape: headers reach the site, and cannot change where it goes", h.get("X-One") == "1" and h.get("accept-language", h.get("Accept-Language")) == "de" and "evil" not in str(h), h)
 far = Site(slow); near = Site(lambda p: (302, {"Location": far.url + "/x"}, "")); cli("scrape", near.url + "/", "-H", "Authorization: Bearer secret", "-H", "Cookie: a=b"); check("scrape: secrets are not taken along to another site", near.log[0][2].get("Authorization") and not {"Authorization", "Cookie"} & set(far.log[0][2]), far.log)
 r = cli("scrape", s.url + "/f", "--format", "links,rawHtml", "--format", "html"); d = J(r.stdout)["data"]; check("scrape: only the formats that were asked for", {k for k in d if k not in ("metadata", "source")} == {"links", "rawHtml", "html"} and "<title>" in d["rawHtml"] and "<title>" not in d["html"], d)
+blob = bytes(range(256)) * 9; f = Site(lambda p: (200, {"Content-Type": "application/zip"}, blob)); r = cli("scrape", f.url + "/x.zip", "--format", "rawBase64"); q = cli("scrape", s.url + "/f", "--format", "rawBase64,markdown"); d, e = J(r.stdout).get("data", {}), J(q.stdout).get("data", {}); check("scrape: a file as it is", base64.b64decode(d.get("rawBase64", "")) == blob and "markdown" not in d and b"<title>/f" in base64.b64decode(e.get("rawBase64", "")) and "body of" in e.get("markdown", ""), (r.stdout[:200], r.stderr, q.stdout[:200]))
 r = cli("scrape", s.url + "/t", "--include-tags", ".note, footer", "--markdown"); q = cli("scrape", s.url + "/t", "--exclude-tags", "#b,h1", "--markdown"); check("scrape: tags in and out", "A note" in r.stdout and "body of" not in r.stdout and "A note" in q.stdout and "body of" not in q.stdout and "# Page" not in q.stdout, (r.stdout, q.stdout))
 r = cli("scrape", s.url + "/t", "--include-tags", "p[", "--markdown"); check("scrape: a selector that cannot be read is an error", r.returncode == 1 and "p[" in r.stderr, r)
 r = cli("scrape", s.url + "/t", "--format", "screenshot,markdown"); check("scrape: what it cannot make is said", r.returncode == 0 and "screenshot" in J(r.stdout)["data"].get("warning", ""), r.stdout)

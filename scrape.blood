@@ -179,8 +179,12 @@ pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bo
         let ctype = r.header("Content-Type") ?? ""
         let mime = mime_of(ctype)
         let .Some(body) = plain_body(mut r) else { return failed("FETCH_FAILED", "The compressed body is damaged or too large.") }
+        let file = if spec.wants("rawBase64") { std.enc.base64_str(body.view_of(), .Standard) } else { "" }
+        if file.len() > 0 && spec.formats.len() == 1 {
+            return with_file(Landing { got: .Page(api.Page { url: at, status, content_type: ctype, blocked: looks_blocked(status, "") }) }, move file)
+        }
         let kind = document_kind(body, mime, at)
-        if kind != doc.Kind.Web { return Landing { got: scrape_document(kind, move body, at, status, ctype, spec, deadline) } }
+        if kind != doc.Kind.Web { return with_file(Landing { got: scrape_document(kind, move body, at, status, ctype, spec, deadline) }, move file) }
         let shape = shape_of(mime, body)
         if shape == Shape.Other { return failed("UNSUPPORTED_CONTENT_TYPE", "fcb does not parse '$mime'.") }
         let text = if body.len() == 0 { "" } else { charset.text(move body, ctype) }
@@ -188,7 +192,7 @@ pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bo
             let p = api.Page { url: at, status, content_type: ctype }
             if spec.wants("markdown") { p.markdown = .Some(text.clone()) }
             if spec.wants("rawHtml") { p.raw_html = .Some(text) }
-            return Landing { got: .Page(p) }
+            return with_file(Landing { got: .Page(p) }, move file)
         }
         if refreshes < REFRESHES_MAX {
             let next = refresh_target(text, at)
@@ -199,8 +203,19 @@ pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bo
                 continue
             }
         }
-        return scrape_html(move text, at, status, ctype, spec, how)
+        return with_file(scrape_html(move text, at, status, ctype, spec, how), move file)
     }
+}
+
+/// The page with the bytes it was made from, as the API's rawBase64.
+priv fn with_file(move l: Landing, move file: str) -> Landing {
+    if file.len() == 0 { return l }
+    let Landing { got, links, title, moved } = move l
+    let with = match move got {
+        .Page(p) => { p.extra.text("rawBase64", file); api.Scraped.Page(p) }
+        other => other,
+    }
+    Landing { got: with, links, title, moved }
 }
 
 /// The first of every link, in their order. Sorting keeps a hostile page from choosing how long
