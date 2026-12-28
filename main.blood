@@ -10,6 +10,11 @@ usage:
   fcb map <url> [--limit N] [--search TEXT] [--public-only]
   fcb serve [--port 3002] [--allow-private] [--allowed-host NAME]...
                   POST /v2/scrape on 127.0.0.1
+  fcb mcp [--public-only] [--max-chars N]
+                  Firecrawl's tools for AI agents, over MCP on stdin and stdout
+  fcb init [--agent NAME]... [--public-only] [--dry-run]
+                  adds those tools to Claude Code, Claude Desktop, Cursor, Windsurf,
+                  Gemini CLI and Codex
 
 Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried
 through Firecrawl cloud, as Firecrawl Local does. FIRECRAWL_CLOUD=off turns that off;
@@ -34,6 +39,7 @@ priv struct Args {
     search: str = ""
     repeat: u64 = 1
     port: u16 = 3002
+    max_chars: u64 = 40_000
     bad: str = ""
 }
 
@@ -84,6 +90,7 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         else if x == "--search" && has_next { a.search = next; i += 1 }
         else if (x == "--port" || x == "-p") && has_next { a.port = port_flag(mut a, next); i += 1 }
         else if x == "--allowed-host" && has_next { host_flag(mut a, next); i += 1 }
+        else if x == "--max-chars" && has_next { a.max_chars = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
         else if x == "--repeat" && has_next { a.repeat = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
         else if x.starts_with("-") && x != "-" { if a.bad.len() == 0 { a.bad = "unknown flag $x" } }
         else if a.cmd.len() == 0 { a.cmd = x }
@@ -225,15 +232,16 @@ priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return 0 }
     if a.cmd.len() == 0 || a.cmd == "help" || a.cmd == "--help" || a.cmd == "-h" { say(HELP); return 0 }
     if a.bad.len() > 0 { std.sys.Stdio.eprintln(a.bad); say(HELP); return 2 }
-    if a.targets.len() == 0 && a.cmd != "serve" { say(HELP); return 2 }
+    if a.targets.len() == 0 && a.cmd != "serve" && a.cmd != "mcp" { say(HELP); return 2 }
     if a.cmd == "scrape" { return cmd_scrape(a) }
     if a.cmd == "crawl" { return cmd_crawl(a) }
     if a.cmd == "map" { return cmd_map(a) }
     if a.cmd == "file" { return cmd_file(a) }
+    if a.cmd == "mcp" { return cmd_mcp(a.max_chars) }
     if a.cmd == "serve" { return cmd_serve(a.port, a.allowed_hosts) }
     std.sys.Stdio.eprintln("unknown command ${a.cmd}")
     say(HELP)
@@ -245,6 +253,7 @@ priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let argv = std.os.args()
+        if argv.len() > 0 && argv[0] == "init" { return cmd_init(argv) }
         let a = parse_args(argv)
         let cfg = http.ClientReactorConfig.default()
             .with_allow_http(true)
