@@ -50,8 +50,20 @@ priv fn type_by_name(ext: str) -> str {
         "txt" | "text" | "md" | "markdown" | "csv" | "tsv" | "log" => "text/plain",
         "json" => "application/json",
         "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         _ => "",
     }
+}
+
+priv fn text_page(move text: str, at: str, ctype: str, spec: api.ScrapeSpec) -> api.Scraped {
+    let p = api.Page { url: at.clone(), status: 200, content_type: ctype.clone() }
+    let none = [f.name.clone() for f in spec.formats if f.name != "markdown"]
+    if none.len() > 0 { p.warnings.push("This file is plain text, so it has no ${std.text.join(none, ", ")}.") }
+    if spec.wants("markdown") { p.markdown = .Some(text) }
+    .Page(p)
 }
 
 /// Reads a document on this machine, as a scrape reads one from the web.
@@ -80,7 +92,7 @@ priv fn parse_file(d: Desk, path: str, content_type: str, options: str) -> api.R
         let shape = shape_of(mime, bytes)
         if shape == Shape.Other || (mime.len() == 0 && !starts_like_html(bytes)) { return failed_reply("UNSUPPORTED_CONTENT_TYPE", "fcb cannot read this kind of file: $path") }
         let text = if bytes.len() == 0 { "" } else { charset.text(move bytes, ctype) }
-        if shape == Shape.Html { scrape_html(move text, at, 200, ctype, spec, false).got } else { api.Scraped.Page(api.Page { url: at, status: 200, content_type: ctype, markdown: .Some(text) }) }
+        if shape == Shape.Html { scrape_html(move text, at, 200, ctype, spec, false).got } else { text_page(move text, at, ctype, spec) }
     }
     api.scrape_reply(path, spec, got)
 }
