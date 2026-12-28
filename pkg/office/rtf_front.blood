@@ -1,0 +1,359 @@
+/// The front of an RTF file: its fonts, styles, lists, and what it says about itself. Each
+/// reader stops before the brace that ends its group.
+namespace fcb.office
+
+/// The code page of a font's character set, or 0 for the document's own.
+priv fn charset_page(charset: i64) -> u64 {
+    match charset {
+        77 => 10000, 128 => 932, 129 => 949, 134 => 936, 136 => 950, 161 => 1253, 162 => 1254, 163 => 1258, 177 => 1255
+        178 => 1256, 179 => 1256, 180 => 1256, 186 => 1257, 204 => 1251, 222 => 874, 238 => 1250
+        _ => 0,
+    }
+}
+
+/// In place of a code page, that a font has this table of symbols.
+priv const SYMBOL_PAGE: u64 = 1 << 32
+
+/// Goes one group down or up. False when the group that the reader is in ends.
+fn Lex.stays(mut x: Lex, t: Lexeme, mut depth: u64) -> bool {
+    if t == Lexeme.End { return false }
+    if t == Lexeme.Open { depth += 1 }
+    if t == Lexeme.Close {
+        if depth == 0 { x.i -= 1; return false }
+        depth -= 1
+    }
+    true
+}
+
+fn Rtf.read_fonts(mut r: Rtf) {
+    let depth: u64 = 0
+    let font: Option<i64> = .None
+    let name: str = ""
+    loop {
+        let t = r.x.next()
+        if !r.x.stays(t, mut depth) { return }
+        if t == Lexeme.Text && font is .Some(f) {
+            // The name, up to a semicolon.
+            if name.len() < 64 { name.push(std.text.from_utf8_lossy(r.x.d[r.x.a..r.x.b])) }
+            if name.contains(";") {
+                let k = symbol_font(name[..(name.find(";") ?? 0)])
+                if k != 0 { r.fonts.insert(f, SYMBOL_PAGE + k) }
+                name = ""
+            }
+        }
+        if t != Lexeme.Word { continue }
+        let w = r.x.word().0
+        if w == Rw.Font { font = if r.x.has { .Some(r.x.num) } else { .None }; name = "" }
+        else if (w == Rw.Charset || w == Rw.FontPage) && r.x.has && font is .Some(f) {
+            let page = if w == Rw.Charset { charset_page(r.x.num) } else { std.num.max(r.x.num, 0).to_u64() }
+            if page != 0 || w == Rw.Charset { r.fonts.insert(f, page) }
+        }
+    }
+}
+
+/// Says that a style is based on none.
+priv const NO_STYLE: i64 = 222
+
+fn Rtf.read_styles(mut r: Rtf) {
+    let depth: u64 = 0
+    let id: Option<i64> = .None
+    let s = RtfStyle {}
+    let name = std.bytes.Bytes.new()
+    let ids: Vec<i64> = []
+    loop {
+        let t = r.x.next()
+        // A style's name is the text at the end of its group.
+        if t == Lexeme.Close && depth == 1 {
+            if id.take() is .Some(k) {
+                let text = coded(name.view_of(), page_label(r.page))
+                while text.ends_with(";") { text = own(text[..(text.len() - 1)]) }
+                s.styled = styled_by_name(text)
+                if s.heading == 0 { let h = heading_by_name(text); if h != UNSET { s.heading = h } }
+                r.styles.insert(k, std.mem.replace(mut s, RtfStyle {}))
+                ids.push(k)
+            }
+            name.clear()
+        }
+        if !r.x.stays(t, mut depth) { break }
+        if t == Lexeme.Hex && depth == 1 { name.push_byte(r.x.byte) }
+        else if t == Lexeme.Text && depth == 1 { if name.len() < 1000 { name.push_bytes(r.x.d[r.x.a..r.x.b]) } }
+        if t != Lexeme.Word { continue }
+        match r.x.word().0 {
+            .Style => { id = .Some(if r.x.has { r.x.num } else { 0 }); s = RtfStyle {}; name.clear() },
+            .BasedOn => { s.base = if r.x.has && r.x.num != NO_STYLE { .Some(r.x.num) } else { .None } },
+            .Outline => { if r.x.has && r.x.num >= 0 && r.x.num < 9 { s.heading = (r.x.num + 1).to_u8() } },
+            .Bold => { s.look.set |= BOLD; if r.x.on() { s.look.on |= BOLD } else { s.look.on &= ~BOLD } },
+            .Italic => { s.look.set |= ITALIC; if r.x.on() { s.look.on |= ITALIC } else { s.look.on &= ~ITALIC } },
+            _ => (),
+        }
+    }
+    for k in ids { r.settle_style(k) }
+}
+
+/// Gives a style what it inherits. A circle of styles ends where it would start over.
+fn Rtf.settle_style(mut r: Rtf, id: i64) {
+    let way: Vec<(i64, RtfStyle)> = []
+    let at: Option<i64> = .Some(id)
+    let above = RtfStyle {}
+    while at is .Some(k) {
+        let .Some(s) = r.styles.get_cloned(k) else { break }
+        if s.done {
+            // One without a definition of its own yet is on the way itself.
+            above = s
+            break
+        }
+        at = s.base
+        s.done = true
+        r.styles.insert(k, s.clone())
+        way.push((k, s))
+    }
+    while way.try_pop() is .Some(w) {
+        let s = w.1
+        s.look = s.look.on(above.look)
+        if s.heading == 0 { s.heading = above.heading }
+        if s.styled == Styled.None { s.styled = above.styled }
+        above = s.clone()
+        r.styles.insert(w.0, s)
+    }
+}
+
+/// What a level's text and the places of the numbers in it are made of.
+struct LevelText {
+    /// 1 while the text is read, 2 for the places.
+    reading: u8 = 0
+    /// Bytes, or characters with a bit above them.
+    text: Vec<u32> = []
+    places: Vec<u32> = []
+    legal: bool = false
+    skip: u64 = 0
+}
+
+priv const WHOLE: u32 = 0x8000_0000
+
+fn LevelText.push(mut l: LevelText, c: u32) {
+    if l.skip > 0 { l.skip -= 1; return }
+    if l.reading == 1 && l.text.len() < 300 { l.text.push(c) }
+    if l.reading == 2 && l.places.len() < 300 { l.places.push(c) }
+}
+
+/// Takes a token of a level's text.
+fn LevelText.take(mut l: LevelText, x: Lex, t: Lexeme, w: Rw) {
+    if l.reading == 0 { return }
+    if t == Lexeme.Hex { l.push(x.byte.to_u32()) }
+    else if t == Lexeme.Text { for i in x.a..std.num.min(x.b, x.a + 300) { l.push(x.d[i].to_u32()) } }
+    else if t == Lexeme.Symbol && (x.byte == '\\' || x.byte == '{' || x.byte == '}') { l.push(x.byte.to_u32()) }
+    else if w == Rw.Unicode && x.has {
+        l.skip = 0
+        l.push((if x.num < 0 { x.num + 65536 } else { x.num }).to_u32() | WHOLE)
+        l.skip = 1
+    }
+}
+
+/// The text begins with its length; a place says which of its characters is a level's number.
+fn LevelText.pattern(l: LevelText, page: u64) -> Pattern {
+    let out: str = ""
+    let raw = std.bytes.Bytes.new()
+    let wide = page == 932 || page == 936 || page == 949 || page == 950
+    let label = page_label(page)
+    let left: u64 = if l.text.len() == 0 { 0 } else { l.text[0].to_u64() & 0xff }
+    let i: u64 = 1
+    let place: u32 = 0
+    while i < l.text.len() && left > 0 {
+        let c = l.text[i]
+        i += 1
+        place += 1
+        left -= 1
+        let level = c <= 8 && l.places.contains(place)
+        if !level && c < 0x100 {
+            if c >= 0x20 { raw.push_byte(c.to_u8()) }
+            // Two bytes make one character here.
+            if wide && c > 0x80 && i < l.text.len() && l.text[i] < 0x100 && !(page == 932 && c >= 0xa0 && c < 0xe0) { raw.push_byte(l.text[i].to_u8()); i += 1 }
+            continue
+        }
+        if raw.len() > 0 { out.push(coded(raw.view_of(), label)); raw.clear() }
+        if level { out.push_byte((LEVEL_REF + c.to_u8()) & 127); continue }
+        let b = std.bytes.Bytes.new()
+        if (c & ~WHOLE) >= 0x20 { b.push_scalar(c & ~WHOLE) }
+        out.push(b.into_str_lossy())
+    }
+    if raw.len() > 0 { out.push(coded(raw.view_of(), label)) }
+    Pattern { text: out, legal: l.legal }
+}
+
+/// Gives a level its text. A number that would show as nothing but a bullet is one.
+priv fn set_pattern(mut l: Level, text: LevelText, page: u64) {
+    if !is_counted(l.marker) { return }
+    let p = text.pattern(page)
+    let numbered = false
+    let d: [u8] = p.text
+    for c in d { if c >= LEVEL_REF && c < LEVEL_REF + 9 { numbered = true } }
+    if p.text.len() > 0 && !numbered && spoken(trimmed(p.text)) is .None { l.marker = .Some(.Bullet) } else { l.pattern = p }
+}
+
+priv fn number_kind(n: i64) -> Option<Marker> {
+    match n {
+        1 => .Some(.UpperRoman), 2 => .Some(.LowerRoman), 3 => .Some(.UpperAlpha), 4 => .Some(.LowerAlpha), 23 => .Some(.Bullet), 255 => .None
+        _ => .Some(.Decimal),
+    }
+}
+
+priv fn is_counted(m: Option<Marker>) -> bool { m is .Some(k) && k.ordered() }
+
+priv const MAX_RTF_LISTS: u64 = 10_000
+
+fn Rtf.read_lists(mut r: Rtf) {
+    let depth: u64 = 0
+    let list: Option<u64> = .None
+    let id: Option<i64> = .None
+    let v: Vec<Level> = []
+    // The depth of the level being read, or 0.
+    let level: u64 = 0
+    let text = LevelText {}
+    loop {
+        let t = r.x.next()
+        if t == Lexeme.Close {
+            text.reading = 0
+            text.skip = 0
+            if level != 0 && depth == level {
+                level = 0
+                let k = v.len() - 1
+                set_pattern(mut v[k], text, r.page)
+                text = LevelText {}
+            }
+            if list is .Some(l) && l == depth {
+                list = .None
+                while v.len() < 9 { v.push(Level {}) }
+                v.truncate(9)
+                let done = std.mem.replace(mut v, [])
+                if id.take() is .Some(k) && r.levels.len() < MAX_RTF_LISTS { r.bases.insert(k, r.levels.len()); r.levels.push(done) }
+            }
+        }
+        if !r.x.stays(t, mut depth) { return }
+        let w = if t == Lexeme.Word { r.x.word().0 } else { Rw.Other }
+        match w {
+            .List => { list = .Some(depth); id = .None; v.clear(); level = 0 },
+            .ListId => { if list is .Some(_) && r.x.has { id = .Some(r.x.num) } },
+            .LevelStart => { if v.len() < 100 { v.push(Level {}); level = depth }; text = LevelText {} },
+            .LevelKind => { if level != 0 { let k = v.len() - 1; v[k].marker = number_kind(if r.x.has { r.x.num } else { 0 }) } },
+            .LevelFrom => { if level != 0 && r.x.has { let k = v.len() - 1; v[k].start = std.num.max(r.x.num, 0).to_u64() } },
+            .LevelText => { if level != 0 { text.reading = 1 } },
+            .LevelNumbers => { if level != 0 { text.reading = 2 } },
+            .LevelLegal => { if level != 0 { text.legal = r.x.on() } },
+            _ => text.take(r.x, t, w),
+        }
+    }
+}
+
+/// How one level of a list differs from the list's definition.
+struct LevelChange { start: Option<u64> = .None, kind: Option<i64> = .None, text: LevelText = LevelText {} }
+
+fn Rtf.read_overrides(mut r: Rtf) {
+    let depth: u64 = 0
+    // The depth of the override and of the level in it, plus one.
+    let over: u64 = 0
+    let inner: u64 = 0
+    let base: Option<i64> = .None
+    let number: Option<i64> = .None
+    let v: Vec<LevelChange> = []
+    loop {
+        let t = r.x.next()
+        if t == Lexeme.Close {
+            if v.len() > 0 { let k = v.len() - 1; v[k].text.reading = 0; v[k].text.skip = 0 }
+            if inner == depth + 1 { inner = 0 }
+            if over == depth + 1 {
+                over = 0
+                let changes = std.mem.replace(mut v, [])
+                if base.take() is .Some(b) && number.take() is .Some(n) { r.add_list(n, b, changes) }
+            }
+        }
+        if !r.x.stays(t, mut depth) { return }
+        let w = if t == Lexeme.Word { r.x.word().0 } else { Rw.Other }
+        let k = v.len()
+        match w {
+            .Override => { over = depth + 1; inner = 0; base = .None; number = .None; v.clear() },
+            .ListId => { if over != 0 && r.x.has { base = .Some(r.x.num) } },
+            .ListNumber => { if over != 0 && r.x.has { number = .Some(r.x.num) } },
+            .OverrideLevel => { if k < 100 { v.push(LevelChange {}); inner = depth + 1 } },
+            .LevelKind => { if inner != 0 { v[k - 1].kind = .Some(if r.x.has { r.x.num } else { 0 }) } },
+            .LevelFrom => { if inner != 0 && r.x.has { v[k - 1].start = .Some(std.num.max(r.x.num, 0).to_u64()) } },
+            .LevelText => { if inner != 0 { v[k - 1].text.reading = 1 } },
+            .LevelNumbers => { if inner != 0 { v[k - 1].text.reading = 2 } },
+            .LevelLegal => { if inner != 0 { v[k - 1].text.legal = r.x.on() } },
+            _ => { if k > 0 { v[k - 1].text.take(r.x, t, w) } },
+        }
+    }
+}
+
+fn Rtf.add_list(mut r: Rtf, number: i64, base: i64, changes: Vec<LevelChange>) {
+    if r.numbers.len() >= MAX_RTF_LISTS { return }
+    let n = plain_numbers()
+    if r.bases.get_cloned(base) is .Some(i) { n.levels = r.levels[i].clone() }
+    for i in 0..std.num.min(changes.len(), 9) {
+        if changes[i].kind is .Some(k) { n.levels[i].marker = number_kind(k) }
+        if changes[i].start is .Some(s) { n.levels[i].start = s }
+        if changes[i].text.text.len() > 0 { set_pattern(mut n.levels[i], changes[i].text, r.page) }
+    }
+    r.lists.insert(number, r.numbers.len())
+    r.numbers.push(n)
+}
+
+/// The text of the group the reader is in, without groups that start with `\*`.
+fn Rtf.group_text(mut r: Rtf) -> str {
+    let out: str = ""
+    let raw = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let hidden: u64 = 0
+    let skip: u64 = 0
+    let label = page_label(r.page)
+    loop {
+        let t = r.x.next()
+        if !r.x.stays(t, mut depth) { break }
+        if hidden > depth { hidden = 0 }
+        if t == Lexeme.Symbol && r.x.byte == '*' && hidden == 0 { hidden = depth }
+        if hidden != 0 || out.len() + raw.len() > MAX_FACT { continue }
+        if t == Lexeme.Hex { if skip > 0 { skip -= 1 } else { raw.push_byte(r.x.byte) } }
+        else if t == Lexeme.Text {
+            let from = r.x.a + std.num.min(skip, r.x.b - r.x.a)
+            skip = 0
+            raw.push_bytes(r.x.d[from..std.num.min(r.x.b, from + MAX_FACT)])
+        }
+        else if t == Lexeme.Word && r.x.word().0 == Rw.Unicode && r.x.has {
+            if raw.len() > 0 { out.push(coded(raw.view_of(), label)); raw.clear() }
+            let c = (if r.x.num < 0 { r.x.num + 65536 } else { r.x.num }).to_u32()
+            let b = std.bytes.Bytes.new()
+            if c < 0xd800 || (c >= 0xe000 && c <= 0x10ffff) { b.push_scalar(c) }
+            out.push(b.into_str_lossy())
+            skip = 1
+        }
+    }
+    if raw.len() > 0 { out.push(coded(raw.view_of(), label)) }
+    out
+}
+
+fn Rtf.read_info(mut r: Rtf, mut facts: Facts) {
+    let depth: u64 = 0
+    loop {
+        let t = r.x.next()
+        if !r.x.stays(t, mut depth) { return }
+        if t != Lexeme.Word { continue }
+        let (w, arg) = r.x.word()
+        if w == Rw.Fact && depth > 0 { let text = r.group_text(); facts.add(RTF_FACTS[arg.to_u64()], text) }
+        else if w == Rw.Count && r.x.has && r.x.num > 0 { facts.add(if arg == 1 { "pageCount" } else { "wordCount" }, "${r.x.num}") }
+        else if w == Rw.Time && depth > 0 { let time = r.group_time(); facts.add(if arg == 1 { "created" } else { "modified" }, time) }
+    }
+}
+
+/// A date and time as its parts give it, or an empty text.
+fn Rtf.group_time(mut r: Rtf) -> str {
+    let v: [u64; 5] = [0; 5]
+    let depth: u64 = 0
+    loop {
+        let t = r.x.next()
+        if !r.x.stays(t, mut depth) { break }
+        if t != Lexeme.Word || !r.x.has || r.x.num < 0 { continue }
+        let i: u64 = match r.x.word().0 { .Year => 0, .Month => 1, .Day => 2, .Hour => 3, .Minute => 4, _ => continue }
+        v[i] = r.x.num.to_u64()
+    }
+    if v[0] < 1900 || v[0] > 9999 || v[1] == 0 || v[1] > 12 || v[2] == 0 || v[2] > 31 || v[3] > 23 || v[4] > 59 { return "" }
+    "${v[0]}-${two(v[1])}-${two(v[2])}T${two(v[3])}:${two(v[4])}:00"
+}

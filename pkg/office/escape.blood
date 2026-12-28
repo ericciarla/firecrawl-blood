@@ -1,0 +1,267 @@
+/// Minimal escaping: a character is escaped only where it could be Markdown in its place.
+namespace fcb.office
+
+/// Where a run of text is written.
+priv const IN_BLOCK: u8 = 0
+priv const IN_HEADING: u8 = 1
+priv const IN_CELL: u8 = 2
+
+/// What surrounds a run, as bits. The run starts a line, where block syntax could form.
+priv const LINE_START: u8 = 1
+/// It stands between emphasis marks.
+priv const STYLED: u8 = 2
+/// Markup follows it, or something unknown.
+priv const THEN_MARKUP: u8 = 4
+/// Something that is not a space follows it.
+priv const THEN_SOLID: u8 = 8
+/// It is inside a link's text, where a bracket would end it.
+priv const IN_LABEL: u8 = 16
+
+/// The bit of a character that only works in pairs, by which later runs say what they hold.
+priv const D_STAR: u8 = 1
+priv const D_UNDER: u8 = 2
+priv const D_TILDE: u8 = 4
+priv const D_TICK: u8 = 8
+priv const D_BRACKET: u8 = 16
+priv const D_DOLLAR: u8 = 32
+
+/// For each byte: 1 if it may need escaping anywhere, 2 if it also works in pairs.
+priv const CLASS: [u8; 256] = classes()
+
+priv fn classes() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for c in b"\\[<!|&\n" { t[c.to_u64()] = 1 }
+    for c in b"*_~`]$" { t[c.to_u64()] = 3 }
+    t
+}
+
+@inline priv fn pair_slot(c: u8) -> u64 {
+    if c == '*' { 0 } else if c == '_' { 1 } else if c == '~' { 2 } else if c == '`' { 3 } else if c == ']' { 4 } else { 5 }
+}
+
+priv fn is_punct(c: u32) -> bool { (c >= 0x21 && c <= 0x2f) || (c >= 0x3a && c <= 0x40) || (c >= 0x5b && c <= 0x60) || (c >= 0x7b && c <= 0x7e) }
+
+/// Whether the run of one paired character at `d[j..end]` could close a pair begun before it.
+priv fn closes(d: [u8], j: u64, end: u64) -> bool {
+    let c = d[j]
+    if c == '`' || c == ']' { return true }
+    let has_prev = j > 0
+    let has_next = end < d.len()
+    let prev: u32 = if has_prev { scalar(d, back(d, j)).to_u32() } else { 0 }
+    let next: u32 = if has_next { scalar(d, end).to_u32() } else { 0 }
+    if has_prev && is_space(prev) { return false }
+    if c == '$' { return !(has_next && next >= '0' && next <= '9') }
+    let next_word = has_next && is_alnum(next)
+    if has_prev && is_punct(prev) && next_word { return false }
+    c != '_' || !(has_prev && is_alnum(prev) && next_word)
+}
+
+/// The paired characters in `s` that could close a pair, as bits.
+priv fn closers(s: str) -> u8 {
+    let d: [u8] = s
+    let out: u8 = 0
+    let j: u64 = 0
+    while j < d.len() {
+        if CLASS[d[j].to_u64()] < 2 { j += 1; continue }
+        let end = j + 1
+        while end < d.len() && d[end] == d[j] { end += 1 }
+        let bit: u8 = 1u8 << pair_slot(d[j]).to_u8()
+        if (out & bit) == 0 && closes(d, j, end) { out = out | bit }
+        j = end
+    }
+    out
+}
+
+/// Whether the rest of the line is only `c` and spaces: a rule or an underline.
+priv fn only(d: [u8], from: u64, c: u8) -> bool {
+    let i = from
+    while i < d.len() && d[i] != '\n' { if d[i] != c && d[i] != ' ' && d[i] != '\t' { return false }; i += 1 }
+    true
+}
+
+priv fn entity_ahead(d: [u8], at: u64) -> bool {
+    let i = at + 1
+    if i < d.len() && d[i] == '#' { return true }
+    let from = i
+    while i < d.len() && std.text.is_ascii_alnum(d[i]) { i += 1 }
+    i > from && i < d.len() && d[i] == ';'
+}
+
+/// Appends document text with its Markdown escaped. `later` is what the runs after it may close.
+priv fn escape(mut out: std.bytes.Bytes, s: str, ctx: u8, how: u8, later: u8) {
+    let d: [u8] = s
+    let n = d.len()
+    let line = !((how & LINE_START) != 0 && ctx == IN_BLOCK)
+    // Nearly all text has nothing to escape.
+    let i: u64 = 0
+    if line {
+        while i < n && CLASS[d[i].to_u64()] == 0 { i += 1 }
+        if i == n { out.push_bytes(d); return }
+    }
+    // The last place each paired character could close, plus one.
+    let last: [u64; 6] = [0; 6]
+    let j = i
+    while j < n {
+        if CLASS[d[j].to_u64()] < 2 { j += 1; continue }
+        let end = j + 1
+        while end < n && d[end] == d[j] { end += 1 }
+        if closes(d, j, end) { last[pair_slot(d[j])] = end }
+        j = end
+    }
+    let styled = (how & STYLED) != 0
+    let label = (how & IN_LABEL) != 0
+    let markup = (how & THEN_MARKUP) != 0
+    let solid_end = (how & (THEN_MARKUP | THEN_SOLID)) != 0
+    out.push_bytes(d[0..i])
+    while i < n {
+        let from = i
+        if line {
+            while i < n && CLASS[d[i].to_u64()] == 0 { i += 1 }
+            out.push_bytes(d[from..i])
+            if i == n { return }
+        }
+        let c = d[i]
+        if c == '\n' {
+            out.push_byte('\n')
+            if ctx == IN_BLOCK { line = false }
+            i += 1
+            continue
+        }
+        let start = !line
+        if start {
+            let w = scalar(d, i)
+            if is_space(w.to_u32()) { let e = i + (w >> 32); out.push_bytes(d[i..e]); i = e; continue }
+            line = true
+        }
+        let solid = if i + 1 < n { !is_space(scalar(d, i + 1).to_u32()) } else { solid_end }
+        let hit = false
+        if CLASS[c.to_u64()] >= 2 {
+            let slot = pair_slot(c)
+            let paired = markup || (later & (1u8 << slot.to_u8())) != 0 || last[slot] > i + 1
+            hit = if c == '*' { styled || start || (solid && paired) }
+                else if c == '`' { styled || paired }
+                else if c == '~' { styled || (solid && paired) }
+                else if c == '$' { solid && paired }
+                else if c == ']' { label }
+                else {
+                    let inside = i > 0 && is_alnum(scalar(d, back(d, i)).to_u32()) && i + 1 < n && is_alnum(scalar(d, i + 1).to_u32())
+                    styled || (solid && !inside && paired)
+                }
+        }
+        else if c == '\\' { hit = true }
+        else if c == '[' { hit = label || markup || (later & D_BRACKET) != 0 || last[4] > i + 1 }
+        else if c == '<' { hit = i + 1 < n && (std.text.is_ascii_alpha(d[i + 1]) || d[i + 1] == '/' || d[i + 1] == '!' || d[i + 1] == '?') }
+        else if c == '!' { hit = i + 1 == n && markup }
+        else if c == '|' { hit = ctx == IN_CELL }
+        else if c == '&' { if entity_ahead(d, i) { out.push_str("&amp;"); i += 1; continue } }
+        else if start {
+            if c == '#' {
+                let k = i
+                while k < n && d[k] == '#' { k += 1 }
+                hit = k == n || is_space(scalar(d, k).to_u32())
+            }
+            else if c == '-' { hit = !solid || only(d, i, '-') }
+            else if c == '+' { hit = !solid }
+            else if c == '>' { hit = true }
+            else if c == '=' { hit = only(d, i, '=') }
+            else if is_digit(c) {
+                let k = i
+                while k < n && is_digit(d[k]) { k += 1 }
+                if k < n && (d[k] == '.' || d[k] == ')') && (k + 1 == n || is_space(scalar(d, k + 1).to_u32())) {
+                    out.push_bytes(d[i..k])
+                    out.push_byte('\\')
+                    out.push_byte(d[k])
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+        if hit { out.push_byte('\\') }
+        let len = scalar(d, i) >> 32
+        out.push_bytes(d[i..(i + len)])
+        i += len
+    }
+}
+
+priv fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7f && c < 0xa0) }
+
+/// A link's address, percent-encoded or bracketed where Markdown would end it early.
+priv fn push_url(mut out: std.bytes.Bytes, url: str) {
+    let d: [u8] = url
+    let bracket = false
+    let i: u64 = 0
+    while i < d.len() {
+        let c = scalar(d, i)
+        let x = c.to_u32()
+        if (is_space(x) && !is_control(x)) || x == '(' || x == ')' { bracket = true; break }
+        i += c >> 32
+    }
+    if bracket { out.push_byte('<') }
+    i = 0
+    while i < d.len() {
+        let c = scalar(d, i)
+        let e = i + (c >> 32)
+        let x = c.to_u32()
+        if x == '<' || x == '>' || x == '|' || is_control(x) {
+            for b in d[i..e] { out.push_byte('%'); out.push_hex(b.to_u64(), 2, .Upper) }
+        } else { out.push_bytes(d[i..e]) }
+        i = e
+    }
+    if bracket { out.push_byte('>') }
+}
+
+/// Text with control characters as spaces.
+priv fn uncontrolled(s: str) -> str {
+    let d: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let c = scalar(d, i)
+        let e = i + (c >> 32)
+        if is_control(c.to_u32()) { out.push_byte(' ') } else { out.push_bytes(d[i..e]) }
+        i = e
+    }
+    out.into_str_lossy()
+}
+
+/// The longest run of backticks in `s`.
+priv fn ticks(s: str) -> u64 {
+    let d: [u8] = s
+    let most: u64 = 0
+    let run: u64 = 0
+    for c in d { if c == '`' { run += 1; most = std.num.max(most, run) } else { run = 0 } }
+    most
+}
+
+priv fn push_times(mut out: std.bytes.Bytes, c: u8, n: u64) { for _ in 0..n { out.push_byte(c) } }
+
+priv fn push_code(mut out: std.bytes.Bytes, s: str, ctx: u8) {
+    let d: [u8] = s
+    let fence = ticks(s) + 1
+    push_times(mut out, '`', fence)
+    let pad = d.len() > 0 && (d[0] == '`' || d[d.len() - 1] == '`')
+    if pad { out.push_byte(' ') }
+    // A row is split into cells before code is read, so a pipe stays syntax there, and the
+    // backslashes before it have to be doubled to leave its own escape standing.
+    let slashes: u64 = 0
+    for c in d {
+        if c == '|' && ctx == IN_CELL { push_times(mut out, '\\', slashes + 1); slashes = 0 }
+        else if c == '\\' { slashes += 1 }
+        else { slashes = 0 }
+        out.push_byte(if c == '\n' { ' ' } else { c })
+    }
+    if pad { out.push_byte(' ') }
+    push_times(mut out, '`', fence)
+}
+
+/// A formula's source, where a bare dollar sign would end it early, and in a cell a bare pipe.
+priv fn push_tex(mut out: std.bytes.Bytes, s: str, ctx: u8, inline: bool) {
+    let t = trimmed(s)
+    let d: [u8] = t
+    let slashes: u64 = 0
+    for c in d {
+        if (c == '$' || (c == '|' && ctx == IN_CELL)) && slashes % 2 == 0 { out.push_byte('\\') }
+        out.push_byte(if c == '\n' && inline { ' ' } else { c })
+        slashes = if c == '\\' { slashes + 1 } else { 0 }
+    }
+}

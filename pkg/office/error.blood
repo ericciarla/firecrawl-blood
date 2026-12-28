@@ -1,0 +1,49 @@
+/// Office documents as Markdown: DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, EPUB, DOC, XLS and PPT.
+/// Bytes in, Markdown and metadata out. Nothing here opens a file or a connection.
+namespace fcb.office
+
+enum Error {
+    /// None of the formats this package reads.
+    Unknown
+    /// A format or version that is known but can't be read. `what` says so in a sentence.
+    Unsupported { what: str }
+    /// Nothing useful could be read from the document.
+    Malformed { detail: str }
+    /// The document needs a password.
+    Encrypted
+    /// The document asks for more than a fixed safety limit allows.
+    Limit { limit: str, detail: str }
+    /// A part no output is possible without is missing.
+    Missing { part: str }
+    /// The time for it was over.
+    Late
+}
+
+/// Fixed caps against hostile input. Real documents are orders of magnitude below them.
+priv const MAX_ENTRIES: u64 = 100_000
+priv const MAX_XML_DEPTH: u64 = 256
+priv const MAX_XML_NODES: u64 = 2_000_000
+priv const MAX_GRID_SLOTS: u64 = 4_000_000
+priv const MAX_EXPANSION: u64 = 4_000_000
+priv const MAX_EXPANSION_TEXT: u64 = 67_108_864
+priv const MAX_RECORD_DEPTH: u64 = 64
+priv const MAX_RECORDS: u64 = 16_000_000
+
+fn Error.message(e: Error) -> str {
+    match e {
+        .Unknown => "not an Office document",
+        .Unsupported(what) => "unsupported input: $what",
+        .Malformed(detail) => "malformed document: $detail",
+        .Encrypted => "document is encrypted",
+        .Limit { limit, detail } => "resource limit exceeded ($limit): $detail",
+        .Missing(part) => "missing required part: $part",
+        .Late => "it took too long",
+    }
+}
+
+/// Whether skipping an optional part must not hide this failure.
+priv fn is_fatal(e: Error) -> bool { e is .Limit { .. } | .Late }
+
+priv fn malformed(detail: str) -> Error { .Malformed(detail.clone()) }
+
+priv fn too_big(limit: str, detail: str) -> Error { .Limit { limit: limit.clone(), detail: detail.clone() } }

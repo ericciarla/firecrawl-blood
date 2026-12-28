@@ -1,0 +1,870 @@
+/// Word's binary format (DOC, Word 97 to 2003): the text in its pieces, with the runs of
+/// formatting over it ([MS-DOC]).
+namespace fcb.office
+
+/// Bytes `a` to `b` of one of the file's streams: 0 the document, 1 the tables, 2 the data.
+@derive(Copy)
+struct Bit { a: u64 = 0, b: u64 = 0, from: u8 = 0 }
+
+/// A stretch of the text and where its bytes are. `prm` is what changes in it.
+struct DocPiece { cp: u64, end: u64, at: u64, wide: bool, prm: Vec<Bit> = [], small: Vec<u8> = [] }
+
+/// A stretch of the document stream with the same formatting.
+@derive(Copy)
+struct DocRun { a: u64, b: u64, style: u16, how: Bit }
+
+priv const P_IN_TABLE: u32 = 1
+priv const P_ROW_END: u32 = 2
+priv const P_INNER_CELL: u32 = 4
+priv const P_INNER_ROW: u32 = 8
+priv const P_OUTLINE: u32 = 16
+priv const P_LIST: u32 = 32
+priv const P_LEVEL: u32 = 64
+priv const P_DEPTH: u32 = 128
+
+/// What is set of a paragraph, as bits, and the values. The first four are on or off in `on`.
+@derive(Copy)
+struct DocPap { set: u32 = 0, on: u32 = 0, outline: u8 = 0, list: u16 = 0, level: u8 = 0, depth: i64 = 0 }
+
+fn DocPap.merge(p: DocPap, o: DocPap) -> DocPap {
+    DocPap {
+        set: p.set | o.set, on: (p.on & ~o.set) | o.on
+        outline: if (o.set & P_OUTLINE) != 0 { o.outline } else { p.outline }
+        list: if (o.set & P_LIST) != 0 { o.list } else { p.list }
+        level: if (o.set & P_LEVEL) != 0 { o.level } else { p.level }
+        depth: if (o.set & P_DEPTH) != 0 { o.depth } else { p.depth }
+    }
+}
+
+struct DocStyle {
+    look: u8 = 0, pap: DocPap = DocPap {}, heading: u8 = 0, styled: Styled = .None
+    /// The number of its font, in Word 6.
+    font: u64 = 0xffff
+    base: u64 = 0xfff, para: Bit = Bit {}, char: Bit = Bit {}, done: bool = false
+}
+
+/// A list as one kind of its paragraphs uses it. Those of the same `count` number on from each other.
+struct DocList { levels: Vec<Level>, count: u64, first: [Option<u64>; 9], used: u32 = 0 }
+
+struct DocCount { id: u64, values: [u64; 9] = [0; 9], begun: u32 = 0, again: u32 = 0 }
+
+struct DocNote { cp: u64, id: str, from: u64, to: u64 }
+
+/// A shape anchored in the text, and one with text of its own.
+struct DocAnchor { cp: u64, shape: u64, alt: str = "" }
+
+struct DocBox { shape: u64, from: u64, to: u64 }
+
+struct DocFile {
+    /// The streams, as [[Bit]] numbers them.
+    s: [Vec<u8>; 3]
+    /// Whether Word 6 or 95 wrote it, and what its text is encoded in. The tables are in the
+    /// document's stream then, and the third stream holds the changes as Word 97 writes them.
+    old: bool = false
+    label: str = "windows-1252"
+    /// The code page of each font, 0 when it says nothing, and the numbers that Word 6 counts.
+    fonts: Vec<u64> = []
+    /// Which table of symbols each font uses.
+    symbols: Vec<u64> = []
+    numbers: [u64; 10] = [0; 10]
+    pieces: Vec<DocPiece> = []
+    chars: Vec<DocRun> = []
+    paras: Vec<DocRun> = []
+    styles: Vec<DocStyle> = []
+    lists: Vec<DocList> = []
+    counts: Vec<DocCount> = []
+    /// Sorted by where they are referred to.
+    notes: Vec<DocNote> = []
+    anchors: Vec<DocAnchor> = []
+    /// Text boxes, until they are shown.
+    boxes: Vec<DocBox> = []
+    /// Bytes of text that may still be read. No file says anything twice.
+    left: u64 = 0
+    spent: u64 = 0
+    /// The runs found last.
+    char_at: u64 = 0
+    para_at: u64 = 0
+}
+
+/// Reads the next property change of a list of them: its code and operand. False at the end.
+priv fn next_sprm(d: [u8], mut i: u64, end: u64, mut op: u64, mut a: u64, mut b: u64) -> bool {
+    if i + 2 > end { return false }
+    op = u16_at(d, i)
+    i += 2
+    let len: u64 = match op >> 13 {
+        0 => 1, 1 => 1, 2 => 2, 4 => 2, 5 => 2, 3 => 4, 7 => 3
+        _ => if op == 0xd608 { u16_at(d, i) + 1 } else if i < end { d[i].to_u64() + 1 } else { 0 },
+    }
+    if len == 0 || i + len > end { return false }
+    a = i
+    b = i + len
+    i += len
+    true
+}
+
+/// Text that a revision took out, next to the styles.
+priv const DELETED: u8 = 0x80
+
+/// Applies changes to a look whose style has `base`.
+priv fn apply_look(d: [u8], a: u64, b: u64, look: u8, base: u8) -> u8 {
+    let out = look
+    let i = a
+    let op: u64 = 0
+    let x: u64 = 0
+    let y: u64 = 0
+    while next_sprm(d, mut i, b, mut op, mut x, mut y) {
+        if op == 0x0800 { out = if (d[x] & 1) != 0 { out | DELETED } else { out & ~DELETED }; continue }
+        let bit: u8 = if op == 0x0835 { BOLD } else if op == 0x0836 { ITALIC } else if op == 0x0837 || op == 0x2a53 { STRIKE } else { continue }
+        let v = d[x]
+        if v == 0 { out &= ~bit } else if v == 1 { out |= bit }
+        else if v == 0x80 { out = (out & ~bit) | (base & bit) }
+        else if v == 0x81 { out = (out & ~bit) | (~base & bit) }
+    }
+    out
+}
+
+/// The operand of the last change `want`, as a number, or `.None`.
+priv fn sprm_value(d: [u8], a: u64, b: u64, want: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    let i = a
+    let op: u64 = 0
+    let x: u64 = 0
+    let y: u64 = 0
+    while next_sprm(d, mut i, b, mut op, mut x, mut y) {
+        if op != want { continue }
+        let v: u64 = 0
+        let k = std.num.min(y, x + 4)
+        while k > x { k -= 1; v = v * 256 + d[k].to_u64() }
+        out = .Some(v)
+    }
+    out
+}
+
+/// Reads what changes about a paragraph. `data` can hold it when it is long.
+priv fn read_pap(d: [u8], a: u64, b: u64, data: [u8]) -> DocPap {
+    let p = DocPap {}
+    let long = false
+    let i = a
+    let op: u64 = 0
+    let x: u64 = 0
+    let y: u64 = 0
+    while next_sprm(d, mut i, b, mut op, mut x, mut y) {
+        let flag: u32 = match op { 0x2416 => P_IN_TABLE, 0x2417 => P_ROW_END, 0x244b => P_INNER_CELL, 0x244c => P_INNER_ROW, _ => 0 }
+        if flag != 0 {
+            p.set |= flag
+            if d[x] != 0 { p.on |= flag } else { p.on &= ~flag }
+        }
+        else if op == 0x2640 { p.set |= P_OUTLINE; p.outline = if d[x] < 9 { d[x] + 1 } else { 0 } }
+        else if op == 0x260a { p.set |= P_LEVEL; p.level = d[x] }
+        else if op == 0x460b { p.set |= P_LIST; p.list = u16_at(d, x).to_u16() }
+        else if op == 0x6649 { p.set |= P_DEPTH; p.depth = u32_at(d, x).to_u32().to_i32().to_i64() }
+        else if op == 0x664a { p.set |= P_DEPTH; p.depth += u32_at(d, x).to_u32().to_i32().to_i64() }
+        else if op == 0x6646 && !long {
+            long = true
+            let (f, t) = long_pap(data, u32_at(d, x))
+            let none: [u8] = ""
+            if t > f { p = p.merge(read_pap(data, f, t, none)) }
+        }
+    }
+    p
+}
+
+/// Where in the data stream the changes of a long paragraph are.
+priv fn long_pap(data: [u8], at: u64) -> (u64, u64) {
+    let n = u16_at(data, at)
+    if at + 2 + n > data.len() { (0, 0) } else { (at + 2, at + 2 + n) }
+}
+
+/// Reads the properties of a table's row: where its cells end and how they merge.
+priv fn read_tap(d: [u8], a: u64, b: u64, data: [u8], mut props: Vec<CellProp>, mut header: bool) {
+    let long = false
+    let i = a
+    let op: u64 = 0
+    let x: u64 = 0
+    let y: u64 = 0
+    while next_sprm(d, mut i, b, mut op, mut x, mut y) {
+        if op == 0x3404 { header = d[x] != 0 }
+        else if op == 0x6646 && !long {
+            long = true
+            let (f, t) = long_pap(data, u32_at(d, x))
+            let none: [u8] = ""
+            if t > f { read_tap(data, f, t, none, mut props, mut header) }
+        }
+        else if op == 0xd62b && x + 3 <= y {
+            let k = d[x + 1].to_u64()
+            if k < props.len() { props[k].below = d[x + 2] == 1; props[k].top = d[x + 2] == 3 }
+        }
+        else if op == 0xd608 && x + 3 <= y {
+            let n = d[x + 2].to_u64()
+            if n > 63 || x + 3 + (n + 1) * 2 > y { continue }
+            props.clear()
+            let cells = x + 3 + (n + 1) * 2
+            for k in 0..n {
+                let p = CellProp { right: u16_at(d, x + 5 + k * 2).to_u16().to_i16().to_i64() }
+                if cells + k * 20 + 2 <= y {
+                    let f = u16_at(d, cells + k * 20)
+                    p.follows = (f & 3) == 1
+                    p.first = (f & 3) >= 2
+                    p.below = ((f >> 5) & 3) == 1
+                    p.top = ((f >> 5) & 3) == 3
+                }
+                props.push(p)
+            }
+        }
+    }
+}
+
+/// A stream's part that the header at `at` gives the place and length of, or an empty one.
+fn DocFile.part(f: DocFile, at: u64) -> (u64, u64) {
+    let a = u32_at(f.s[0], at)
+    let n = u32_at(f.s[0], at + 4)
+    if n == 0 || a + n > f.s[1].len() { (0, 0) } else { (a, a + n) }
+}
+
+priv fn doc(mut c: Cfb, limits: fcb.doc.Limits, mut warnings: Vec<str>) -> Doc fails { Error } {
+    let w = c.stream("WordDocument")? ?? []
+    let magic = u16_at(w, 0)
+    if magic != 0xa5ec && magic != 0xa5dc { fail .Unsupported("Word documents from before Word 6 can't be read") }
+    let flags = u16_at(w, 10)
+    if (flags & 0x100) != 0 { fail .Encrypted }
+    if magic == 0xa5dc { return old_doc(move w, limits, mut warnings)? }
+    let one = (flags & 0x200) != 0
+    let table = c.stream(if one { "1Table" } else { "0Table" })?
+    if table is .None { table = c.stream(if one { "0Table" } else { "1Table" })? }
+    let left = w.len()
+    let f = DocFile { s: [w, table ?? [], c.stream("Data")? ?? []], left }
+    f.read_pieces(0x1a2)?
+    f.chars = f.read_runs(0xfa, false)
+    f.paras = f.read_runs(0x102, true)
+    f.read_styles(0xa2)
+    f.read_symbols(0x112)
+    f.read_lists()
+    let at: [u64; 8] = [0; 8]
+    for i in 0..7u64 { at[i + 1] = at[i] + u32_at(f.s[0], 0x4c + i * 4) }
+    f.read_notes(0xaa, 0xb2, at[1], "fn")
+    f.read_notes(0x20a, 0x212, at[5], "en")
+    f.notes.sort_by { a, b => a.cp.cmp(b.cp) }
+    f.read_boxes(at[6])
+    f.finish(at[1], limits, mut warnings)?
+}
+
+/// Reads the text up to `end`, then the notes.
+fn DocFile.finish(mut f: DocFile, end: u64, limits: fcb.doc.Limits, mut warnings: Vec<str>) -> Doc fails { Error } {
+    let out = Doc {}
+    out.blocks = f.read(0, end, limits)?
+    // Those whose place is not known are at the end.
+    let rest = std.mem.replace(mut f.boxes, [])
+    for b in rest { for x in move f.read(b.from, b.to, limits)? { out.blocks.push(x) } }
+    for i in 0..f.notes.len() {
+        let (a, b) = (f.notes[i].from, f.notes[i].to)
+        let blocks = if a < b { f.read(a, b, limits)? } else { [] }
+        out.notes.push(Note { id: own(f.notes[i].id), blocks })
+    }
+    if f.left == 0 { warnings.push("The document repeats itself, so its end is missing.") }
+    out
+}
+
+/// Reads the piece table: which bytes the text is made of, in order.
+fn DocFile.read_pieces(mut f: DocFile, at: u64) fails { Error } {
+    let a = u32_at(f.s[0], at)
+    let n = u32_at(f.s[0], at + 4)
+    if n == 0 || (f.old && (u16_at(f.s[0], 10) & 4) == 0) {
+        // Without one the text lies in one stretch.
+        let from = u32_at(f.s[0], 0x18)
+        let to = u32_at(f.s[0], 0x1c)
+        if to > from { f.pieces.push(DocPiece { cp: 0, end: to - from, at: from, wide: false }) }
+        return
+    }
+    let end = a + n
+    if end > f.s[1].len() { fail malformed("the table of the document's text is outside the file") }
+    let changes: Vec<Bit> = []
+    let i = a
+    while i < end && f.s[1][i] == 1 {
+        let len = u16_at(f.s[1], i + 1)
+        if i + 3 + len <= end { changes.push(if f.old { f.renew(i + 3, i + 3 + len) } else { Bit { a: i + 3, b: i + 3 + len, from: 1 } }) }
+        i += 3 + len
+    }
+    if i >= end || f.s[1][i] != 2 { fail malformed("the table of the document's text can't be read") }
+    let size = std.num.min(u32_at(f.s[1], i + 1), end - std.num.min(end, i + 5))
+    i += 5
+    if size < 16 { fail malformed("the table of the document's text is empty") }
+    let count = (size - 4) / 12
+    for k in 0..count {
+        let p = i + (count + 1) * 4 + k * 8
+        let raw = u32_at(f.s[1], p + 2)
+        let prm = u16_at(f.s[1], p + 6)
+        let wide = (raw & 0x4000_0000) == 0 && !f.old
+        let at = raw & 0x3fff_ffff
+        let piece = DocPiece { cp: u32_at(f.s[1], i + k * 4), end: u32_at(f.s[1], i + k * 4 + 4), at: if wide || f.old { at } else { at / 2 }, wide }
+        if (prm & 1) != 0 { if (prm >> 1) < changes.len() { piece.prm.push(changes[prm >> 1]) } }
+        else if prm != 0 {
+            // One change, by a short number of its own.
+            let op: u64 = if f.old { new_sprm(((prm >> 1) & 0x7f).to_u8()) } else { match (prm >> 1) & 0x7f { 0x0c => 0x260a, 0x18 => 0x2416, 0x19 => 0x2417, 0x55 => 0x0835, 0x56 => 0x0836, 0x57 => 0x0837, 0x78 => 0x2640, _ => 0 } }
+            if op != 0 { piece.small = [op.to_u8(), (op >> 8).to_u8(), (prm >> 8).to_u8()] }
+        }
+        f.pieces.push(piece)
+    }
+}
+
+/// The runs of characters or paragraphs, from the pages that list them.
+fn DocFile.read_runs(mut f: DocFile, at: u64, paras: bool) -> Vec<DocRun> {
+    let out: Vec<DocRun> = []
+    let (a, b) = f.part(at)
+    if b - a < 8 { return out }
+    let width: u64 = if f.old { 2 } else { 4 }
+    let n = (b - a - 4) / (4 + width)
+    // A page counts once, however often it is named.
+    let seen: Vec<bool> = Vec.filled(f.s[0].len() / 512 + 1, false)
+    for i in 0..n {
+        let from = a + (n + 1) * 4 + i * width
+        let page = if f.old { u16_at(f.s[1], from) } else { u32_at(f.s[1], from) & 0x3f_ffff }
+        let p = page * 512
+        if p + 512 > f.s[0].len() || seen[page] { continue }
+        seen[page] = true
+        let count = f.s[0][p + 511].to_u64()
+        let step: u64 = if !paras { 1 } else if f.old { 7 } else { 13 }
+        // Runs of a page share what is said of them.
+        let known: Vec<(u64, Bit)> = []
+        for k in 0..count {
+            let slot = p + (count + 1) * 4 + k * step
+            if slot >= p + 511 { break }
+            let run = DocRun { a: u32_at(f.s[0], p + k * 4), b: u32_at(f.s[0], p + k * 4 + 4), style: 0, how: Bit {} }
+            let o = p + f.s[0][slot].to_u64() * 2
+            if o > p && o < p + 511 {
+                let size = f.s[0][o].to_u64()
+                if !paras { if o + 1 + size <= p + 512 { run.how = Bit { a: o + 1, b: o + 1 + size } } }
+                else {
+                    let from = if size == 0 { o + 2 } else { o + 1 }
+                    let len = if size == 0 { f.s[0][o + 1].to_u64() * 2 } else { size * 2 - 1 }
+                    if len >= 2 && from + len <= p + 512 { run.style = u16_at(f.s[0], from).to_u16(); run.how = Bit { a: from + 2, b: from + len } }
+                }
+                if f.old {
+                    let how = run.how
+                    let j: u64 = 0
+                    while j < known.len() && known[j].0 != o { j += 1 }
+                    if j == known.len() { known.push((o, f.renew(how.a, how.b))) }
+                    run.how = known[j].1
+                }
+            }
+            out.push(run)
+        }
+    }
+    out.sort_by { a, b => a.a.cmp(b.a) }
+    out
+}
+
+/// The run around a place in the document stream, looking at the one found last first.
+priv fn run_at(v: Vec<DocRun>, mut last: u64, at: u64) -> Option<DocRun> {
+    if last < v.len() && v[last].a <= at && at < v[last].b && (last + 1 == v.len() || v[last + 1].a > at) { return .Some(v[last]) }
+    let i = v.view_of().partition_point { r => r.a <= at }
+    if i == 0 || at >= v[i - 1].b { return .None }
+    last = i - 1
+    .Some(v[last])
+}
+
+fn DocFile.read_styles(mut f: DocFile, at: u64) {
+    let (a, b) = f.part(at)
+    if b - a < 6 { return }
+    let head = u16_at(f.s[1], a)
+    let count = u16_at(f.s[1], a + 2)
+    let base = std.num.max(u16_at(f.s[1], a + 4), 8)
+    let i = a + 2 + head
+    for _ in 0..std.num.min(count, 0xfff) {
+        if i + 2 > b { break }
+        let size = u16_at(f.s[1], i)
+        i += 2
+        if i + size > b { break }
+        let s = if size == 0 { DocStyle {} } else { read_doc_style(f.s[1], i, i + size, base, f.old) }
+        if f.old {
+            let (p, c) = (s.para, s.char)
+            s.para = f.renew(p.a, p.b)
+            s.char = f.renew(c.a, c.b)
+        }
+        if sprm_value(f.s[s.char.from.to_u64()], s.char.a, s.char.b, 0x4a4f) is .Some(v) { s.font = v }
+        f.styles.push(s)
+        i += size
+    }
+    for k in 0..f.styles.len() { f.settle_style(k) }
+}
+
+/// Which fonts have symbols. A font's name is after 39 bytes, or after 5 in Word 6 and 95.
+fn DocFile.read_symbols(mut f: DocFile, at: u64) {
+    let (a, b) = f.part(at)
+    let i = a + if f.old { 2 } else { 4 }
+    while i + 6 <= b {
+        let end = std.num.min(i + f.s[1][i].to_u64() + 1, b)
+        let name: str = ""
+        let k = i + if f.old { 6 } else { 40 }
+        while k + 2 <= end {
+            let c = if f.old { f.s[1][k].to_u64() } else { u16_at(f.s[1], k) }
+            if c == 0 { break }
+            push_scalar(mut name, c.to_u32())
+            k += if f.old { 1 } else { 2 }
+        }
+        f.symbols.push(symbol_font(name))
+        i = end
+    }
+}
+
+/// The font of the text at `p`, or 0xffff.
+fn DocFile.font(mut f: DocFile, piece: u64, p: u64) -> u64 {
+    let font: u64 = 0xffff
+    if run_at(f.paras, mut f.para_at, p) is .Some(r) && r.style.to_u64() < f.styles.len() { font = f.styles[r.style].font }
+    if run_at(f.chars, mut f.char_at, p) is .Some(r) && sprm_value(f.s[r.how.from.to_u64()], r.how.a, r.how.b, 0x4a4f) is .Some(v) { font = v }
+    for x in f.pieces[piece].prm { if sprm_value(f.s[x.from.to_u64()], x.a, x.b, 0x4a4f) is .Some(v) { font = v } }
+    font
+}
+
+/// The table of symbols for the text at `p`.
+fn DocFile.symbol_font(mut f: DocFile, piece: u64, p: u64) -> u64 {
+    let font = f.font(piece, p)
+    if font < f.symbols.len() { f.symbols[font] } else { 0 }
+}
+
+priv fn read_doc_style(d: [u8], a: u64, b: u64, head: u64, old: bool) -> DocStyle {
+    let s = DocStyle {}
+    let sti = u16_at(d, a) & 0xfff
+    let second = u16_at(d, a + 2)
+    s.base = second >> 4
+    let para = (second & 15) == 1
+    // The length, the name and a zero, in one or two bytes each.
+    let unit: u64 = if old { 1 } else { 2 }
+    let n = if !old { u16_at(d, a + head) } else if a + head < b { d[a + head].to_u64() } else { 0 }
+    let name: str = ""
+    let end = a + head + unit + n * unit
+    if end > b { return s }
+    if old { push_latin(mut name, d, a + head + 1, end) } else { push_utf16(mut name, d, a + head + 2, end) }
+    s.styled = styled_by_name(name)
+    let h = heading_by_name(name)
+    if sti >= 1 && sti <= 9 { s.heading = sti.to_u8() } else if h != UNSET { s.heading = h }
+    let at = head + unit * 2 + n * unit
+    for k in 0..std.num.min(u16_at(d, a + 4) & 15, 3) {
+        at += at % 2
+        let size = u16_at(d, a + at)
+        let from = a + at + 2
+        if from + size > b { break }
+        if para && k == 0 { s.para = Bit { a: std.num.min(from + 2, from + size), b: from + size, from: 1 } }
+        if (para && k == 1) || (!para && k == 0) { s.char = Bit { a: from, b: from + size, from: 1 } }
+        at += 2 + size
+    }
+    s
+}
+
+/// Gives a style what the ones it is based on say. A circle ends where it would start over.
+fn DocFile.settle_style(mut f: DocFile, id: u64) {
+    let way: Vec<u64> = []
+    let at = id
+    while at < f.styles.len() && !f.styles[at].done {
+        f.styles[at].done = true
+        way.push(at)
+        at = f.styles[at].base
+    }
+    let above = if at < f.styles.len() && !way.contains(at) { at } else { std.u64.MAX }
+    while way.try_pop() is .Some(k) {
+        let look: u8 = 0
+        let pap = DocPap {}
+        let heading: u8 = 0
+        let styled = Styled.None
+        if above != std.u64.MAX && f.styles[k].font == 0xffff { f.styles[k].font = f.styles[above].font }
+        if above != std.u64.MAX { look = f.styles[above].look; pap = f.styles[above].pap; heading = f.styles[above].heading; styled = f.styles[above].styled }
+        let c = f.styles[k].char
+        let p = f.styles[k].para
+        let none: [u8] = ""
+        f.styles[k].look = apply_look(f.s[c.from.to_u64()], c.a, c.b, look, look)
+        f.styles[k].pap = pap.merge(read_pap(f.s[p.from.to_u64()], p.a, p.b, none))
+        if f.styles[k].heading == 0 { f.styles[k].heading = heading }
+        if f.styles[k].styled == Styled.None { f.styles[k].styled = styled }
+        above = k
+    }
+}
+
+/// Reads a level of a list at `i`, and moves past it.
+priv fn read_doc_level(d: [u8], mut i: u64) -> Option<Level> {
+    if i + 30 > d.len() { return .None }
+    let at = i
+    let count = at + 28 + d[at + 24].to_u64() + d[at + 25].to_u64()
+    let n = u16_at(d, count)
+    if count + 2 + n * 2 > d.len() { return .None }
+    let l = Level { marker: number_kind(d[at + 4].to_i64()), start: u32_at(d, at) }
+    if l.start > 0x7fff_ffff { l.start = 0 }
+    if (d[at + 5] & 8) != 0 { l.restart = .Some(d[at + 26].to_u64()) }
+    l.pattern.legal = (d[at + 5] & 4) != 0
+    if is_counted(l.marker) {
+        for k in 0..std.num.min(n, 1000) {
+            let c = u16_at(d, count + 2 + k * 2).to_u32()
+            let level = false
+            if c <= 8 { for j in 6..15u64 { let o = d[at + j]; if o == 0 { break }; if o.to_u64() == k + 1 { level = true } } }
+            if level { l.pattern.text.push_byte((LEVEL_REF + c.to_u8()) & 127) } else if c >= 0x20 { push_scalar(mut l.pattern.text, c) }
+        }
+    }
+    i = count + 2 + n * 2
+    .Some(l)
+}
+
+fn DocFile.read_lists(mut f: DocFile) {
+    let (a, b) = f.part(0x2e2)
+    if b - a < 2 { return }
+    // The levels follow the lists, past the length that the header gives.
+    let count = std.num.min(u16_at(f.s[1], a), (b - a - 2) / 28)
+    let bases: Vec<(u64, Vec<Level>)> = []
+    let i = b
+    for k in 0..count {
+        let at = a + 2 + k * 28
+        let v: Vec<Level> = []
+        let simple = (f.s[1][at + 26] & 1) != 0
+        let whole = true
+        let many: u64 = if simple { 1 } else { 9 }
+        for _ in 0..many {
+            let .Some(l) = read_doc_level(f.s[1], mut i) else { whole = false; break }
+            v.push(l)
+        }
+        if !whole { break }
+        while v.len() < 9 { v.push(v[0].clone()) }
+        bases.push((u32_at(f.s[1], at), v))
+    }
+    let (o, e) = f.part(0x2ea)
+    if e - o < 4 { return }
+    let uses = std.num.min(std.num.min(u32_at(f.s[1], o), (e - o - 4) / 16), 4096)
+    let ids: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for k in 0..bases.len() { ids.insert(bases[k].0, k) }
+    let counts: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    i = o + 4 + uses * 16
+    for k in 0..uses {
+        let id = u32_at(f.s[1], o + 4 + k * 16)
+        let l = DocList { levels: [], count: 0, first: [.None; 9] }
+        if ids.get_cloned(id) is .Some(at) { l.levels = bases[at].1.clone() }
+        else { id = 0x1_0000_0000 + k; for _ in 0..9 { l.levels.push(Level {}) } }
+        match counts.get_cloned(id) {
+            .Some(at) => { l.count = at },
+            .None => { l.count = f.counts.len(); counts.insert(id, l.count); f.counts.push(DocCount { id }) },
+        }
+        for _ in 0..f.s[1][o + 4 + k * 16 + 12] {
+            if i + 8 > e { break }
+            let start = u32_at(f.s[1], i)
+            let bits = f.s[1][i + 4]
+            let level = (bits & 15).to_u64()
+            i += 8
+            if (bits & 0x20) != 0 {
+                let .Some(x) = read_doc_level(f.s[1], mut i) else { break }
+                if level >= 9 { continue }
+                if (bits & 0x10) != 0 { l.first[level] = .Some(x.start) }
+                l.levels[level] = x
+            } else if (bits & 0x10) != 0 && level < 9 {
+                l.levels[level].start = start
+                l.first[level] = .Some(start)
+            }
+        }
+        f.lists.push(l)
+    }
+}
+
+/// Counts a paragraph of the list with the number `n` in the file, from 1 on.
+fn DocFile.entry(mut f: DocFile, n: u64, raw: u64) -> Option<ListEntry> {
+    if n == 0 || n == 0xf801 { return .None }
+    if n > f.lists.len() { return .Some(ListEntry { level: raw, list: 0x2_0000_0000 + n, marker: .Bullet, number: 0, label: .None, blocks: [] }) }
+    let i = n - 1
+    let l = std.num.min(raw, 8)
+    let marker = f.lists[i].levels[l].marker?
+    let k = f.lists[i].count
+    let id = f.counts[k].id
+    if !marker.ordered() { return .Some(ListEntry { level: raw, list: id, marker, number: 0, label: .None, blocks: [] }) }
+    let v = Numbers { levels: std.mem.replace(mut f.lists[i].levels, []), values: f.counts[k].values, begun: f.counts[k].begun, again: f.counts[k].again }
+    let bit = 1u32 << l.to_u32()
+    let start = v.levels[l].start
+    if (f.lists[i].used & bit) == 0 && f.lists[i].first[l] is .Some(s) { v.levels[l].start = s; v.begun &= ~bit }
+    f.lists[i].used |= bit
+    let got = v.next(l, marker)
+    v.levels[l].start = start
+    f.counts[k].values = v.values
+    f.counts[k].begun = v.begun
+    f.counts[k].again = v.again
+    f.lists[i].levels = std.mem.replace(mut v.levels, [])
+    .Some(ListEntry { level: raw, list: id, marker, number: got.0, label: got.1, blocks: [] })
+}
+
+/// Where notes are referred to, and where in the text behind the document they are.
+fn DocFile.read_notes(mut f: DocFile, refs: u64, texts: u64, base: u64, prefix: str) {
+    let (a, b) = f.part(refs)
+    let (c, d) = f.part(texts)
+    if b - a < 10 { return }
+    let n = (b - a - 4) / 6
+    let m = if d - c >= 8 { (d - c) / 4 - 1 } else { 0 }
+    for i in 0..n {
+        let note = DocNote { cp: u32_at(f.s[1], a + i * 4), id: "$prefix$i", from: 0, to: 0 }
+        if i < m { note.from = base + u32_at(f.s[1], c + i * 4); note.to = base + u32_at(f.s[1], c + i * 4 + 4) }
+        f.notes.push(note)
+    }
+}
+
+/// The text boxes, and which shape's anchor each of them is shown at.
+fn DocFile.read_boxes(mut f: DocFile, base: u64) {
+    let (a, b) = f.part(0x1da)
+    let (c, e) = f.part(0x22a)
+    let shapes = art_shapes(f.s[1], c, e)
+    shapes.sort_by { x, y => x.id.cmp(y.id) }
+    if b - a >= 34 {
+        let n = (b - a - 4) / 30
+        for i in 0..n {
+            let x = DocAnchor { cp: u32_at(f.s[1], a + i * 4), shape: u32_at(f.s[1], a + (n + 1) * 4 + i * 26) }
+            let k = shapes.view_of().partition_point { s => s.id < x.shape }
+            if k < shapes.len() && shapes[k].id == x.shape { x.alt = own(shapes[k].alt) }
+            f.anchors.push(x)
+        }
+        f.anchors.sort_by { x, y => x.cp.cmp(y.cp) }
+    }
+    let last = f.part(0x25a)
+    a = last.0
+    b = last.1
+    if b - a < 30 { return }
+    // The last one is only there to end the text.
+    let n = (b - a - 4) / 26
+    for i in 0..n - 1 {
+        let at = a + (n + 1) * 4 + i * 22
+        if u16_at(f.s[1], at + 8) != 0 { continue }
+        let x = DocBox { shape: u32_at(f.s[1], at + 14), from: base + u32_at(f.s[1], a + i * 4), to: base + u32_at(f.s[1], a + i * 4 + 4) }
+        let k = shapes.view_of().partition_point { s => s.id < x.shape }
+        if k < shapes.len() && shapes[k].id == x.shape { x.shape = shapes[k].group }
+        if x.from < x.to { f.boxes.push(x) }
+    }
+    f.boxes.sort_by { x, y => x.shape.cmp(y.shape) }
+}
+
+/// Everything open while the text is read.
+struct DocFlow {
+    blocks: Vec<Block> = []
+    runs: Runs = Runs {}
+    line: Vec<Inline> = []
+    fields: Fields = Fields {}
+    cell: Vec<Block> = []
+    cell_runs: Runs = Runs {}
+    row: Vec<Vec<Block>> = []
+    rows: Vec<EdgeRow> = []
+    /// What the shapes anchored in the paragraph say.
+    aside: Vec<Block> = []
+}
+
+/// Reads the text between two positions.
+fn DocFile.read(mut f: DocFile, from: u64, to: u64, limits: fcb.doc.Limits) -> Vec<Block> fails { Error } {
+    let o = DocFlow {}
+    let note = f.notes.view_of().partition_point { n => n.cp < from }
+    let i = f.pieces.view_of().partition_point { p => p.end <= from }
+    let steps: u64 = 0
+    while i < f.pieces.len() && f.pieces[i].cp < to && f.left > 0 {
+        let size: u64 = if f.pieces[i].wide { 2 } else { 1 }
+        let start = f.pieces[i].cp
+        let at = f.pieces[i].at
+        let cp = std.num.max(start, from)
+        let stop = std.num.min(f.pieces[i].end, to)
+        // What the file does not have can't be read.
+        let have = f.s[0].len() / size
+        if at / size < have { stop = std.num.min(stop, start + (f.s[0].len() - at) / size) } else { stop = cp }
+        while cp < stop && f.left > 0 {
+            steps += 1
+            if (steps & 1023) == 0 && limits.expired() { fail .Late }
+            while note < f.notes.len() && f.notes[note].cp < cp { note += 1 }
+            let p = at + (cp - start) * size
+            if note < f.notes.len() && f.notes[note].cp == cp {
+                o.fields.put(mut o.line, .Note(own(f.notes[note].id)))
+                cp += 1
+                f.left -= std.num.min(f.left, size)
+                continue
+            }
+            let c = if size == 2 { u16_at(f.s[0], p) } else { f.s[0][p].to_u64() }
+            if c < 0x20 {
+                cp += 1
+                f.left -= std.num.min(f.left, size)
+                match c {
+                    13 => f.end_paragraph(mut o, i, p, false)?,
+                    7 => f.end_paragraph(mut o, i, p, true)?,
+                    12 => f.end_paragraph(mut o, i, p, false)?,
+                    14 => f.end_paragraph(mut o, i, p, false)?,
+                    11 => o.fields.put(mut o.line, .Break),
+                    0x13 => o.fields.begin(0),
+                    0x14 => o.fields.separate(),
+                    0x15 => o.fields.end(mut o.line),
+                    9 | 0x1e => {
+                        let look = f.look(i, p).0
+                        if (look & DELETED) == 0 { o.fields.show(mut o.line, if c == 9 { " " } else { "-" }, look) }
+                    },
+                    8 => { if from == 0 { f.shape(cp - 1, mut o, limits)? } },
+                    1 => f.object(p, mut o),
+                    _ => (),
+                }
+                continue
+            }
+            let (look, until) = f.look(i, p)
+            let most = std.num.min(stop, cp.saturating_add(std.num.max((until - std.num.min(until, p)) / size, 1)))
+            if note < f.notes.len() { most = std.num.min(most, f.notes[note].cp) }
+            let e = p
+            let end = p + (most - cp) * size
+            if size == 2 { while e < end && (f.s[0][e] >= 0x20 || f.s[0][e + 1] != 0) { e += 2 } }
+            else { while e < end && f.s[0][e] >= 0x20 { e += 1 } }
+            let text: str = ""
+            if size == 2 {
+                push_utf16(mut text, f.s[0], p, e)
+                if has_symbols(text) { text = symbols(f.symbol_font(i, p), text) }
+            }
+            else if f.old { text = f.old_text(i, p, e) } else { text = coded(f.s[0].view_of()[p..e], f.label) }
+            // A symbol chosen from a list is kept as a bracket and a change.
+            if c == 0x28 && f.symbols.len() > 0 && run_at(f.chars, mut f.char_at, p) is .Some(r) && sprm_value(f.s[r.how.from.to_u64()], r.how.a, r.how.b, 0x6a09) is .Some(v) {
+                let font = v & 0xffff
+                text = ""
+                push_scalar(mut text, symbol(if font < f.symbols.len() { f.symbols[font] } else { 0 }, (v >> 16).to_u32()))
+                e = p + size
+            }
+            if (look & DELETED) == 0 { o.fields.show(mut o.line, text, look) }
+            cp += (e - p) / size
+            f.left -= std.num.min(f.left, e - p)
+        }
+        i += 1
+    }
+    while o.fields.open.len() > 0 { o.fields.end(mut o.line) }
+    let line = std.mem.replace(mut o.line, [])
+    f.end_table(mut o)?
+    let runs = std.mem.replace(mut o.runs, Runs {})
+    runs.flush(mut o.blocks)
+    if !inlines_empty(line) { o.blocks.push(.Para(line)) }
+    for b in move std.mem.replace(mut o.aside, []) { o.blocks.push(b) }
+    o.blocks
+}
+
+/// The look of the text at `p`, and how far it holds.
+fn DocFile.look(mut f: DocFile, piece: u64, p: u64) -> (u8, u64) {
+    let until = std.u64.MAX
+    let how = Bit {}
+    if run_at(f.chars, mut f.char_at, p) is .Some(r) { how = r.how; until = r.b }
+    else { let k = f.chars.view_of().partition_point { r => r.a <= p }; if k < f.chars.len() { until = f.chars[k].a } }
+    let style: u64 = 0
+    if run_at(f.paras, mut f.para_at, p) is .Some(r) { style = r.style.to_u64(); until = std.num.min(until, r.b) }
+    if sprm_value(f.s[how.from.to_u64()], how.a, how.b, 0x4a30) is .Some(s) { style = s & 0xffff }
+    let base: u8 = if style < f.styles.len() { f.styles[style].look } else { 0 }
+    let look = apply_look(f.s[how.from.to_u64()], how.a, how.b, base, base)
+    for b in f.pieces[piece].prm { look = apply_look(f.s[b.from.to_u64()], b.a, b.b, look, base) }
+    if f.pieces[piece].small.len() > 0 { look = apply_look(f.pieces[piece].small, 0, 3, look, base) }
+    (look, until)
+}
+
+/// Shows the shape anchored at `cp`: its text after the paragraph, or its description.
+fn DocFile.shape(mut f: DocFile, cp: u64, mut o: DocFlow, limits: fcb.doc.Limits) fails { Error } {
+    let i = f.anchors.view_of().partition_point { a => a.cp < cp }
+    if i == f.anchors.len() || f.anchors[i].cp != cp { return }
+    let id = f.anchors[i].shape
+    let k = f.boxes.view_of().partition_point { b => b.shape < id }
+    let e = k
+    while e < f.boxes.len() && f.boxes[e].shape == id && f.boxes[e].from < f.boxes[e].to {
+        let (from, to) = (f.boxes[e].from, f.boxes[e].to)
+        f.boxes[e].to = from
+        for b in move f.read(from, to, limits)? { o.aside.push(b) }
+        e += 1
+    }
+    if e == k && f.anchors[i].alt.len() > 0 { o.fields.put(mut o.line, .Image { alt: own(f.anchors[i].alt), url: "" }) }
+}
+
+/// What stands for the character at `p`: a picture, or the state of a check box.
+fn DocFile.object(mut f: DocFile, p: u64, mut o: DocFlow) {
+    let .Some(r) = run_at(f.chars, mut f.char_at, p) else { return }
+    let .Some(at) = sprm_value(f.s[r.how.from.to_u64()], r.how.a, r.how.b, 0x6a03) else { return }
+    let size = u32_at(f.s[2], at)
+    let head = at + u16_at(f.s[2], at + 4)
+    if head + 8 >= at + size || at + size > f.s[2].len() { return }
+    if o.fields.hidden() {
+        // A form field: its version, kind and state, then the size, the name and what is set at first.
+        if u32_at(f.s[2], head) != 0xffff_ffff || o.fields.beyond > 0 { return }
+        let bits = u16_at(f.s[2], head + 4)
+        if (bits & 3) != 1 { return }
+        let state = (bits >> 2) & 31
+        if state == 25 { state = u16_at(f.s[2], head + 10 + u16_at(f.s[2], head + 10) * 2 + 4) }
+        o.fields.open[o.fields.open.len() - 1].check = if state == 1 { 2 } else { 1 }
+        return
+    }
+    let alt: str = ""
+    if u16_at(f.s[2], at + 6) == 0x66 { head += 1 + f.s[2][head].to_u64() }
+    if head < at + size {
+        let shapes = art_shapes(f.s[2], head, std.num.min(at + size, head + 65536))
+        if shapes.len() > 0 { alt = own(shapes[0].alt) }
+    }
+    o.fields.put(mut o.line, .Image { alt, url: "" })
+}
+
+fn DocFile.end_paragraph(mut f: DocFile, mut o: DocFlow, piece: u64, p: u64, mark: bool) fails { Error } {
+    while o.fields.open.len() > 0 { o.fields.end(mut o.line) }
+    o.fields.beyond = 0
+    let line = std.mem.replace(mut o.line, [])
+    let style: u64 = 0
+    let how = Bit {}
+    if run_at(f.paras, mut f.para_at, p) is .Some(r) { style = r.style.to_u64(); how = r.how }
+    let look: u8 = 0
+    let heading: u8 = 0
+    let styled = Styled.None
+    let pap = DocPap {}
+    if style < f.styles.len() { look = f.styles[style].look; heading = f.styles[style].heading; styled = f.styles[style].styled; pap = f.styles[style].pap }
+    pap = pap.merge(read_pap(f.s[how.from.to_u64()], how.a, how.b, f.s[2]))
+    let none: [u8] = ""
+    for b in f.pieces[piece].prm { pap = pap.merge(read_pap(f.s[b.from.to_u64()], b.a, b.b, none)) }
+    if f.pieces[piece].small.len() > 0 { pap = pap.merge(read_pap(f.pieces[piece].small, 0, 3, none)) }
+    let tabled = (pap.on & P_IN_TABLE) != 0 || mark
+    let inner = (if (pap.set & P_DEPTH) != 0 { pap.depth } else { 1 }) > 1 || (pap.on & (P_INNER_CELL | P_INNER_ROW)) != 0
+    if tabled && !inner && mark && (pap.on & P_ROW_END) != 0 {
+        let runs = std.mem.replace(mut o.cell_runs, Runs {})
+        runs.flush(mut o.cell)
+        if o.row.len() == 0 { return }
+        let props: Vec<CellProp> = []
+        let header = false
+        read_tap(f.s[how.from.to_u64()], how.a, how.b, f.s[2], mut props, mut header)
+        o.rows.push(EdgeRow { cells: doc_cells(std.mem.replace(mut o.row, []), props), header })
+        return
+    }
+    let kind: ParaKind = .Plain
+    let shows = true
+    let pieces: Vec<Piece> = []
+    let aside = std.mem.replace(mut o.aside, [])
+    if styled != Styled.None { kind = .Styled(styled) }
+    else if inlines_empty(line) { shows = false }
+    else {
+        let level = if heading != 0 { heading } else { pap.outline }
+        let entry = if f.old { f.old_entry(style, how) } else { f.entry(pap.list.to_u64(), pap.level.to_u64()) }
+        if level != 0 {
+            let label: str = ""
+            if entry is .Some(e) && e.marker.ordered() { label = shown_number(e.label.clone(), e.marker, e.number) }
+            kind = .Heading { level, label, base: look }
+        } else if entry.take() is .Some(e) { kind = .Item(e) }
+    }
+    if shows { pieces.push(.Line(line)) }
+    if aside.len() > 0 { shows = true; pieces.push(.Blocks(aside)) }
+    if !tabled {
+        f.end_table(mut o)?
+        let runs = std.mem.replace(mut o.runs, Runs {})
+        if shows { emit(move kind, pieces, mut o.blocks, mut runs) } else { runs.flush(mut o.blocks) }
+        o.runs = runs
+        return
+    }
+    let before = std.mem.replace(mut o.runs, Runs {})
+    before.flush(mut o.blocks)
+    let runs = std.mem.replace(mut o.cell_runs, Runs {})
+    if shows { emit(move kind, pieces, mut o.cell, mut runs) } else { runs.flush(mut o.cell) }
+    if mark && !inner {
+        runs.flush(mut o.cell)
+        o.row.push(std.mem.replace(mut o.cell, []))
+    }
+    o.cell_runs = runs
+}
+
+/// A row's cells with what is known of them. Without edges they stand in even columns.
+priv fn doc_cells(move row: Vec<Vec<Block>>, props: Vec<CellProp>) -> Vec<EdgeCell> {
+    let out: Vec<EdgeCell> = []
+    let k: u64 = 0
+    for blocks in move row {
+        out.push(EdgeCell { blocks, prop: if k < props.len() { props[k] } else { CellProp { right: (k.to_i64() + 1) * 1000 } } })
+        k += 1
+    }
+    out
+}
+
+fn DocFile.end_table(mut f: DocFile, mut o: DocFlow) fails { Error } {
+    let runs = std.mem.replace(mut o.cell_runs, Runs {})
+    runs.flush(mut o.cell)
+    if o.cell.len() > 0 { o.row.push(std.mem.replace(mut o.cell, [])) }
+    if o.row.len() > 0 { let none: Vec<CellProp> = []; o.rows.push(EdgeRow { cells: doc_cells(std.mem.replace(mut o.row, []), none) }) }
+    if o.rows.len() == 0 { return }
+    if edge_table(std.mem.replace(mut o.rows, []), mut f.spent)? is .Some(t) { o.blocks.push(.Table(t)) }
+}

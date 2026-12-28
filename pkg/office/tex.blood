@@ -1,0 +1,252 @@
+/// LaTeX for Office's formulas, from OMML and MathML.
+namespace fcb.office
+
+/// LaTeX for mathematical characters. An empty text is for ones that do not show.
+priv const SYMBOLS: [(u32, str); 245] = [
+    (0xac, "\\neg"), (0xb0, "^{\\circ}"), (0xb1, "\\pm"), (0xb7, "\\cdot"), (0xd7, "\\times"), (0xf7, "\\div"), (0x391, "A"), (0x392, "B"),
+    (0x393, "\\Gamma"), (0x394, "\\Delta"), (0x395, "E"), (0x396, "Z"), (0x397, "H"), (0x398, "\\Theta"), (0x399, "I"), (0x39a, "K"),
+    (0x39b, "\\Lambda"), (0x39c, "M"), (0x39d, "N"), (0x39e, "\\Xi"), (0x39f, "O"), (0x3a0, "\\Pi"), (0x3a1, "P"), (0x3a3, "\\Sigma"), (0x3a4, "T"),
+    (0x3a5, "\\Upsilon"), (0x3a6, "\\Phi"), (0x3a7, "X"), (0x3a8, "\\Psi"), (0x3a9, "\\Omega"), (0x3b1, "\\alpha"), (0x3b2, "\\beta"),
+    (0x3b3, "\\gamma"), (0x3b4, "\\delta"), (0x3b5, "\\varepsilon"), (0x3b6, "\\zeta"), (0x3b7, "\\eta"), (0x3b8, "\\theta"), (0x3b9, "\\iota"),
+    (0x3ba, "\\kappa"), (0x3bb, "\\lambda"), (0x3bc, "\\mu"), (0x3bd, "\\nu"), (0x3be, "\\xi"), (0x3bf, "o"), (0x3c0, "\\pi"), (0x3c1, "\\rho"),
+    (0x3c2, "\\varsigma"), (0x3c3, "\\sigma"), (0x3c4, "\\tau"), (0x3c5, "\\upsilon"), (0x3c6, "\\varphi"), (0x3c7, "\\chi"), (0x3c8, "\\psi"),
+    (0x3c9, "\\omega"), (0x3d1, "\\vartheta"), (0x3d5, "\\phi"), (0x3d6, "\\varpi"), (0x3f0, "\\varkappa"), (0x3f1, "\\varrho"), (0x3f4, "\\Theta"),
+    (0x3f5, "\\epsilon"), (0x2002, "\\;"), (0x2003, "\\;"), (0x2004, "\\:"), (0x2005, "\\:"), (0x2006, "\\,"), (0x2009, "\\,"), (0x200a, "\\,"),
+    (0x200b, ""), (0x2010, "-"), (0x2011, "-"), (0x2012, "-"), (0x2013, "-"), (0x2016, "\\Vert"), (0x2020, "\\dagger"), (0x2021, "\\ddagger"),
+    (0x2026, "\\ldots"), (0x2032, "'"), (0x2033, "''"), (0x2034, "'''"), (0x2057, "''''"), (0x2061, ""), (0x2062, ""), (0x2063, ""), (0x2064, ""),
+    (0x210f, "\\hbar"), (0x2113, "\\ell"), (0x2118, "\\wp"), (0x2127, "\\mho"), (0x2135, "\\aleph"), (0x2136, "\\beth"), (0x2190, "\\leftarrow"),
+    (0x2191, "\\uparrow"), (0x2192, "\\to"), (0x2193, "\\downarrow"), (0x2194, "\\leftrightarrow"), (0x2195, "\\updownarrow"), (0x2196, "\\nwarrow"),
+    (0x2197, "\\nearrow"), (0x2198, "\\searrow"), (0x2199, "\\swarrow"), (0x21a6, "\\mapsto"), (0x21a9, "\\hookleftarrow"),
+    (0x21aa, "\\hookrightarrow"), (0x21b6, "\\curvearrowleft"), (0x21b7, "\\curvearrowright"), (0x21bc, "\\leftharpoonup"),
+    (0x21c0, "\\rightharpoonup"), (0x21cc, "\\rightleftharpoons"), (0x21d0, "\\Leftarrow"), (0x21d1, "\\Uparrow"), (0x21d2, "\\Rightarrow"),
+    (0x21d3, "\\Downarrow"), (0x21d4, "\\Leftrightarrow"), (0x21d5, "\\Updownarrow"), (0x2200, "\\forall"), (0x2202, "\\partial"),
+    (0x2203, "\\exists"), (0x2204, "\\nexists"), (0x2205, "\\emptyset"), (0x2207, "\\nabla"), (0x2208, "\\in"), (0x2209, "\\notin"), (0x220b, "\\ni"),
+    (0x220c, "\\not\\ni"), (0x220f, "\\prod"), (0x2210, "\\coprod"), (0x2211, "\\sum"), (0x2212, "-"), (0x2213, "\\mp"), (0x2216, "\\setminus"),
+    (0x2217, "\\ast"), (0x2218, "\\circ"), (0x2219, "\\cdot"), (0x221a, "\\surd"), (0x221d, "\\propto"), (0x221e, "\\infty"), (0x2220, "\\angle"),
+    (0x2221, "\\measuredangle"), (0x2223, "\\mid"), (0x2224, "\\nmid"), (0x2225, "\\parallel"), (0x2226, "\\nparallel"), (0x2227, "\\wedge"),
+    (0x2228, "\\vee"), (0x2229, "\\cap"), (0x222a, "\\cup"), (0x222b, "\\int"), (0x222c, "\\iint"), (0x222d, "\\iiint"), (0x222e, "\\oint"),
+    (0x222f, "\\oiint"), (0x2230, "\\oiiint"), (0x2234, "\\therefore"), (0x2235, "\\because"), (0x223c, "\\sim"), (0x2240, "\\wr"), (0x2241, "\\nsim"),
+    (0x2243, "\\simeq"), (0x2245, "\\cong"), (0x2248, "\\approx"), (0x224d, "\\asymp"), (0x2250, "\\doteq"), (0x2254, "\\coloneqq"),
+    (0x225c, "\\triangleq"), (0x225d, "\\overset{\\mathrm{def}}{=}"), (0x2260, "\\ne"), (0x2261, "\\equiv"), (0x2262, "\\not\\equiv"),
+    (0x2264, "\\le"), (0x2265, "\\ge"), (0x226a, "\\ll"), (0x226b, "\\gg"), (0x227a, "\\prec"), (0x227b, "\\succ"), (0x227c, "\\preceq"),
+    (0x227d, "\\succeq"), (0x2282, "\\subset"), (0x2283, "\\supset"), (0x2284, "\\not\\subset"), (0x2286, "\\subseteq"), (0x2287, "\\supseteq"),
+    (0x2288, "\\nsubseteq"), (0x228a, "\\subsetneq"), (0x228b, "\\supsetneq"), (0x228e, "\\uplus"), (0x228f, "\\sqsubset"), (0x2290, "\\sqsupset"),
+    (0x2291, "\\sqsubseteq"), (0x2292, "\\sqsupseteq"), (0x2293, "\\sqcap"), (0x2294, "\\sqcup"), (0x2295, "\\oplus"), (0x2296, "\\ominus"),
+    (0x2297, "\\otimes"), (0x2298, "\\oslash"), (0x2299, "\\odot"), (0x22a2, "\\vdash"), (0x22a3, "\\dashv"), (0x22a4, "\\top"), (0x22a5, "\\perp"),
+    (0x22a8, "\\models"), (0x22c0, "\\bigwedge"), (0x22c1, "\\bigvee"), (0x22c2, "\\bigcap"), (0x22c3, "\\bigcup"), (0x22c5, "\\cdot"),
+    (0x22c6, "\\star"), (0x22c8, "\\bowtie"), (0x22ee, "\\vdots"), (0x22ef, "\\cdots"), (0x22f0, "\\iddots"), (0x22f1, "\\ddots"),
+    (0x2300, "\\emptyset"), (0x2308, "\\lceil"), (0x2309, "\\rceil"), (0x230a, "\\lfloor"), (0x230b, "\\rfloor"), (0x25a1, "\\square"),
+    (0x25b3, "\\triangle"), (0x25ca, "\\lozenge"), (0x25fb, "\\square"), (0x27e8, "\\langle"), (0x27e9, "\\rangle"), (0x27f5, "\\longleftarrow"),
+    (0x27f6, "\\longrightarrow"), (0x27f7, "\\longleftrightarrow"), (0x27f8, "\\Longleftarrow"), (0x27f9, "\\Longrightarrow"),
+    (0x27fa, "\\Longleftrightarrow"), (0x27fc, "\\longmapsto"), (0x2a00, "\\bigodot"), (0x2a01, "\\bigoplus"), (0x2a02, "\\bigotimes"),
+    (0x2a04, "\\biguplus"), (0x2a06, "\\bigsqcup"), (0x2a0c, "\\iiiint"), (0x2a7d, "\\le"), (0x2a7e, "\\ge"), (0x2aaf, "\\preceq"),
+    (0x2ab0, "\\succeq"), (0x3008, "\\langle"), (0x3009, "\\rangle"), (0xfeff, "")
+]
+
+/// What may follow `\left` and `\right`.
+priv const DELIMITERS: [(u32, str); 28] = [
+    (0x28, "("), (0x29, ")"), (0x2f, "/"), (0x5b, "["), (0x5c, "\\backslash"), (0x5d, "]"), (0x7b, "\\{"), (0x7c, "|"), (0x7d, "\\}"),
+    (0x2016, "\\Vert"), (0x2191, "\\uparrow"), (0x2193, "\\downarrow"), (0x2195, "\\updownarrow"), (0x21d1, "\\Uparrow"), (0x21d3, "\\Downarrow"),
+    (0x21d5, "\\Updownarrow"), (0x2223, "|"), (0x2225, "\\Vert"), (0x2308, "\\lceil"), (0x2309, "\\rceil"), (0x230a, "\\lfloor"), (0x230b, "\\rfloor"),
+    (0x27e8, "\\langle"), (0x27e9, "\\rangle"), (0x27ee, "("), (0x27ef, ")"), (0x3008, "\\langle"), (0x3009, "\\rangle")
+]
+
+/// Accents, as combining marks or on their own.
+priv const ACCENTS: [(u32, str); 43] = [
+    (0x5e, "\\hat"), (0x5f, "\\underline"), (0x60, "\\grave"), (0x7e, "\\tilde"), (0xa8, "\\ddot"), (0xaf, "\\bar"), (0xb4, "\\acute"),
+    (0x2c6, "\\hat"), (0x2c7, "\\check"), (0x2c9, "\\bar"), (0x2d8, "\\breve"), (0x2d9, "\\dot"), (0x2da, "\\mathring"), (0x2dc, "\\tilde"),
+    (0x300, "\\grave"), (0x301, "\\acute"), (0x302, "\\hat"), (0x303, "\\tilde"), (0x304, "\\bar"), (0x305, "\\overline"), (0x306, "\\breve"),
+    (0x307, "\\dot"), (0x308, "\\ddot"), (0x30a, "\\mathring"), (0x30c, "\\check"), (0x332, "\\underline"), (0x203e, "\\overline"),
+    (0x20d6, "\\overleftarrow"), (0x20d7, "\\vec"), (0x20db, "\\dddot"), (0x20dc, "\\ddddot"), (0x20e1, "\\overleftrightarrow"),
+    (0x20ee, "\\underleftarrow"), (0x20ef, "\\underrightarrow"), (0x2190, "\\overleftarrow"), (0x2192, "\\vec"), (0x2194, "\\overleftrightarrow"),
+    (0x23b4, "\\overline"), (0x23b5, "\\underline"), (0x23de, "\\overbrace"), (0x23df, "\\underbrace"), (0xfe37, "\\overbrace"),
+    (0xfe38, "\\underbrace")
+]
+
+/// Letters set apart from the block of mathematical alphabets: character, base letter, variant.
+priv const LETTERLIKE: [(u32, u32, u8); 24] = [
+    (0x2102, 0x43, 5), (0x210a, 0x67, 3), (0x210b, 0x48, 3), (0x210c, 0x48, 4), (0x210d, 0x48, 5), (0x210e, 0x68, 0), (0x2110, 0x49, 3), (0x2111, 0x49, 4), (0x2112, 0x4c, 3), (0x2115, 0x4e, 5), (0x2119, 0x50, 5), (0x211a, 0x51, 5), (0x211b, 0x52, 3), (0x211c, 0x52, 4), (0x211d, 0x52, 5), (0x2124, 0x5a, 5), (0x2128, 0x5a, 4), (0x212c, 0x42, 3), (0x212d, 0x43, 4), (0x212f, 0x65, 3), (0x2130, 0x45, 3), (0x2131, 0x46, 3), (0x2133, 0x4d, 3), (0x2134, 0x6f, 3)
+]
+
+/// The command of each variant, in the order [[fold]] numbers them.
+priv const VARIANTS: [str; 8] = ["\\mathit", "\\mathbf", "\\boldsymbol", "\\mathcal", "\\mathfrak", "\\mathbb", "\\mathsf", "\\mathtt"]
+priv const LATIN: [u8; 13] = [1, 0, 2, 3, 3, 4, 5, 4, 6, 6, 6, 6, 7]
+priv const GREEK: [u8; 5] = [1, 0, 2, 6, 6]
+priv const DIGITS: [u8; 5] = [1, 5, 6, 6, 7]
+priv const GREEK_CHARS: [u32; 58] = [
+    0x391, 0x392, 0x393, 0x394, 0x395, 0x396, 0x397, 0x398, 0x399, 0x39a, 0x39b, 0x39c, 0x39d, 0x39e, 0x39f, 0x3a0, 0x3a1, 0x3f4, 0x3a3, 0x3a4, 0x3a5, 0x3a6, 0x3a7, 0x3a8, 0x3a9, 0x2207,
+    0x3b1, 0x3b2, 0x3b3, 0x3b4, 0x3b5, 0x3b6, 0x3b7, 0x3b8, 0x3b9, 0x3ba, 0x3bb, 0x3bc, 0x3bd, 0x3be, 0x3bf, 0x3c0, 0x3c1, 0x3c2, 0x3c3, 0x3c4, 0x3c5, 0x3c6, 0x3c7, 0x3c8, 0x3c9, 0x2202, 0x3f5, 0x3d1, 0x3f0, 0x3d5, 0x3f1, 0x3d6
+]
+
+priv const FUNCTIONS: str = " arccos arcsin arctan arg cos cosh cot coth csc deg det dim exp gcd hom inf ker lg lim liminf limsup ln log max min Pr sec sin sinh sup tan tanh "
+
+/// A mathematical alphanumeric as its base character with its variant above it, or 0.
+priv fn fold(c: u32) -> u64 {
+    if c < 0x1d400 || c >= 0x1d800 {
+        if c < 0x2100 || c > 0x2140 { return 0 }
+        for l in LETTERLIKE { if l.0 == c { return l.1.to_u64() | (l.2.to_u64() << 32) } }
+        return 0
+    }
+    let o = (c - 0x1d400).to_u64()
+    if o < 13 * 52 {
+        let i = o % 52
+        let base: u64 = if i < 26 { 0x41 + i } else { 0x61 + i - 26 }
+        return base | (LATIN[o / 52].to_u64() << 32)
+    }
+    if c < 0x1d6a8 { return 0 }
+    let g = (c - 0x1d6a8).to_u64()
+    if g < 5 * 58 { return GREEK_CHARS[g % 58].to_u64() | (GREEK[g / 58].to_u64() << 32) }
+    if c < 0x1d7ce { return 0 }
+    let n = (c - 0x1d7ce).to_u64()
+    if n < 50 { (0x30 + n % 10) | (DIGITS[n / 10].to_u64() << 32) } else { 0 }
+}
+
+/// The place of `c` in a table sorted by character, or `.None`.
+priv fn lookup(t: [(u32, str)], c: u32) -> Option<u64> {
+    let i = t.partition_point { e => e.0 < c }
+    if i < t.len() && t[i].0 == c { .Some(i) } else { .None }
+}
+
+priv fn delimiter(c: u32) -> str { match lookup(DELIMITERS, c) { .Some(i) => DELIMITERS[i].1.clone(), .None => "." } }
+
+/// The accent command for a character, or an empty text.
+priv fn accent(c: u32) -> str { match lookup(ACCENTS, c) { .Some(i) => ACCENTS[i].1.clone(), .None => "" } }
+
+/// LaTeX source being written.
+struct Tex {
+    out: str = ""
+    /// It ends in a control word, which would swallow a letter put right after it.
+    word: bool = false
+}
+
+@inline priv fn is_letter(c: u8) -> bool { std.text.is_ascii_alpha(c) }
+
+priv fn ends_in_word(s: str) -> bool {
+    let i = s.len()
+    while i > 0 && is_letter(s.byte(i - 1)) { i -= 1 }
+    i < s.len() && i > 0 && s.byte(i - 1) == '\\'
+}
+
+fn Tex.put(mut t: Tex, s: str) {
+    if s.len() == 0 { return }
+    if t.word && is_letter(s.byte(0)) { t.out.push(" ") }
+    t.out.push(s)
+    t.word = ends_in_word(s)
+}
+
+/// A control word. Its own backslash ends the one before it.
+fn Tex.cmd(mut t: Tex, name: str) {
+    t.out.push(name)
+    t.word = ends_in_word(name)
+}
+
+fn Tex.tex(mut t: Tex, o: Tex) {
+    if o.out.len() == 0 { return }
+    t.put(o.out)
+    t.word = o.word
+}
+
+fn Tex.group(mut t: Tex, o: Tex) {
+    t.put("{")
+    t.tex(o)
+    t.put("}")
+}
+
+/// What a script stands on: one character or word as it is, anything longer in braces.
+fn Tex.base(mut t: Tex, o: Tex) {
+    let d: [u8] = o.out
+    let atom = o.out.char_count() == 1
+    if !atom && d.len() > 1 && d[0] == '\\' {
+        atom = true
+        for c in d[1..] { if !is_letter(c) { atom = false; break } }
+    }
+    if atom { t.tex(o) } else { t.group(o) }
+}
+
+fn Tex.call(mut t: Tex, name: str, o: Tex) {
+    t.cmd(name)
+    t.group(o)
+}
+
+/// Text in math mode.
+fn Tex.math(mut t: Tex, s: str) {
+    let d: [u8] = s
+    let i: u64 = 0
+    while i < d.len() {
+        let c = scalar(d, i)
+        let f = if c.to_u32() < 0x2100 { 0 } else { fold(c.to_u32()) }
+        let v = f >> 32
+        if v == 0 {
+            t.one(if f != 0 { f.to_u32() } else { c.to_u32() })
+            i += c >> 32
+            continue
+        }
+        // Neighbours of one variant share one command.
+        let inner = Tex {}
+        while i < d.len() {
+            let x = scalar(d, i)
+            let g = fold(x.to_u32())
+            if (g >> 32) != v { break }
+            inner.one(g.to_u32())
+            i += x >> 32
+        }
+        t.call(VARIANTS[v], inner)
+    }
+}
+
+/// One character in math mode.
+fn Tex.one(mut t: Tex, c: u32) {
+    if c >= 0x80 && lookup(SYMBOLS, c) is .Some(i) {
+        if SYMBOLS[i].1.starts_with("\\") { t.cmd(SYMBOLS[i].1) } else { t.put(SYMBOLS[i].1) }
+        return
+    }
+    if c == '{' || c == '}' || c == '$' || c == '%' || c == '&' || c == '#' || c == '_' { t.put("\\"); t.put(std.text.from_scalar(c)) }
+    else if c == '\\' { t.cmd("\\backslash") }
+    else if c == '^' { t.put("\\char`^") }
+    else if c == '~' { t.cmd("\\sim") }
+    else if c == 0xa0 { t.put("\\ ") }
+    else if is_space(c) { t.put(" ") }
+    else if !is_control(c) { t.put(std.text.from_scalar(c)) }
+}
+
+/// Literal text inside a formula.
+fn Tex.literal(mut t: Tex, s: str) {
+    let inner = Tex {}
+    let d: [u8] = s
+    let i: u64 = 0
+    while i < d.len() {
+        let x = scalar(d, i)
+        let c = x.to_u32()
+        i += x >> 32
+        if c == '{' || c == '}' || c == '$' || c == '%' || c == '&' || c == '#' || c == '_' { inner.put("\\"); inner.put(std.text.from_scalar(c)) }
+        else if c == '\\' { inner.put("\\textbackslash{}") }
+        else if c == '^' { inner.put("\\textasciicircum{}") }
+        else if c == '~' { inner.put("\\textasciitilde{}") }
+        else if c == 0xa0 { inner.put("~") }
+        else if is_space(c) { inner.put(" ") }
+        else if !is_control(c) { inner.put(std.text.from_scalar(c)) }
+    }
+    t.call("\\text", inner)
+}
+
+/// The source, with runs of spaces as one.
+fn Tex.finish(move t: Tex) -> str {
+    let out: str = ""
+    let s = trimmed(t.out)
+    let d: [u8] = s
+    let from: u64 = 0
+    for i in 1..d.len() {
+        if d[i] == ' ' && d[i - 1] == ' ' { out.push(s[from..i]); from = i + 1 }
+    }
+    if from < d.len() { out.push(s[from..]) }
+    out
+}
+
+/// A function's name as LaTeX knows it, or an empty text when it is not a name.
+priv fn function_name(name: str) -> str {
+    let n = trimmed(name)
+    let d: [u8] = n
+    if d.len() == 0 { return "" }
+    for c in d { if !is_letter(c) { return "" } }
+    if FUNCTIONS.contains(" $n ") { "\\$n" } else { "\\operatorname{$n}" }
+}

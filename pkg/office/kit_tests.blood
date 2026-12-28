@@ -1,0 +1,154 @@
+/// Small documents for the tests, built in memory.
+namespace fcb.office
+
+priv fn put_le(mut o: Vec<u8>, v: u64, bytes: u64) { for k in 0..bytes { o.push(if k < 8 { (v >> (8 * k).to_u32()).to_u8() } else { 0 }) } }
+
+priv fn bytes_of(s: str) -> Vec<u8> { let o: Vec<u8> = []; o.push_bytes(s); o }
+
+/// UTF-16 with the lower byte first.
+priv fn wide_of(s: str) -> Vec<u8> { let o: Vec<u8> = []; for c in s.chars() { put_le(mut o, c.to_u64(), 2) }; o }
+
+/// An archive of these parts, without compression.
+priv fn zipped(parts: Vec<(str, str)>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let dir: Vec<u8> = []
+    for p in parts {
+        let name: [u8] = p.0
+        let body: [u8] = p.1
+        let at = o.len()
+        let crc = std.hash.crc32(body).to_u64()
+        put_le(mut o, 0x04034b50, 4); put_le(mut o, 20, 2); put_le(mut o, 0, 8); put_le(mut o, crc, 4)
+        put_le(mut o, body.len(), 4); put_le(mut o, body.len(), 4); put_le(mut o, name.len(), 2); put_le(mut o, 0, 2)
+        o.push_bytes(name)
+        o.push_bytes(body)
+        put_le(mut dir, 0x02014b50, 4); put_le(mut dir, 20, 2); put_le(mut dir, 20, 2); put_le(mut dir, 0, 8); put_le(mut dir, crc, 4)
+        put_le(mut dir, body.len(), 4); put_le(mut dir, body.len(), 4); put_le(mut dir, name.len(), 2); put_le(mut dir, 0, 12); put_le(mut dir, at, 4)
+        dir.push_bytes(name)
+    }
+    let start = o.len()
+    o.push_bytes(dir)
+    put_le(mut o, 0x06054b50, 4); put_le(mut o, 0, 4); put_le(mut o, parts.len(), 2); put_le(mut o, parts.len(), 2)
+    put_le(mut o, dir.len(), 4); put_le(mut o, start, 4); put_le(mut o, 0, 2)
+    o
+}
+
+/// A compound file with these streams, each filled up with zeros to a length that needs no
+/// mini stream.
+priv fn compound(streams: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    let fat: Vec<u64> = [0xffff_fffd, 0xffff_fffe]
+    let dir: Vec<u8> = []
+    dir_entry(mut dir, "Root Entry", 5, 0xffff_ffff, 1, 0xffff_fffe, 0)
+    for i in 0..streams.len() {
+        let size = std.num.max(streams[i].1.len(), 4096)
+        let first = fat.len()
+        body.push_bytes(streams[i].1)
+        while body.len() % 512 != 0 || body.len() < (first - 2) * 512 + size { body.push(0) }
+        let n = body.len() / 512 + 2
+        while fat.len() < n { fat.push(if fat.len() + 1 == n { 0xffff_fffe } else { fat.len() + 1 }) }
+        dir_entry(mut dir, streams[i].0, 2, if i + 1 < streams.len() { i + 2 } else { 0xffff_ffff }, 0xffff_ffff, first, size)
+    }
+    while dir.len() < 512 { dir.push(0) }
+    let o: Vec<u8> = []
+    o.push_bytes(CFB_MAGIC)
+    put_le(mut o, 0, 16); put_le(mut o, 0x3e, 2); put_le(mut o, 3, 2); put_le(mut o, 0xfffe, 2); put_le(mut o, 9, 2); put_le(mut o, 6, 2)
+    put_le(mut o, 0, 10); put_le(mut o, 1, 4); put_le(mut o, 1, 4); put_le(mut o, 0, 4); put_le(mut o, 4096, 4)
+    put_le(mut o, 0xffff_fffe, 4); put_le(mut o, 0, 4); put_le(mut o, 0xffff_fffe, 4); put_le(mut o, 0, 4); put_le(mut o, 0, 4)
+    while o.len() < 512 { put_le(mut o, 0xffff_ffff, 4) }
+    for f in fat { put_le(mut o, f, 4) }
+    while o.len() < 1024 { put_le(mut o, 0xffff_ffff, 4) }
+    o.push_bytes(dir)
+    o.push_bytes(body)
+    o
+}
+
+priv fn dir_entry(mut o: Vec<u8>, name: str, kind: u64, right: u64, child: u64, start: u64, size: u64) {
+    let w = wide_of(name)
+    o.push_bytes(w)
+    put_le(mut o, 0, 64 - w.len())
+    put_le(mut o, w.len() + 2, 2); put_le(mut o, kind, 1); put_le(mut o, 1, 1)
+    put_le(mut o, 0xffff_ffff, 4); put_le(mut o, right, 4); put_le(mut o, child, 4)
+    put_le(mut o, 0, 36); put_le(mut o, start, 4); put_le(mut o, size, 8)
+}
+
+priv fn read_as(body: [u8]) -> fcb.doc.Converted { convert(body, "", "", fcb.doc.Limits {}) }
+
+/// The Markdown of a document, or why it was refused.
+priv fn md(body: [u8]) -> str {
+    match read_as(body) { .Done(d) => own(trimmed(d.markdown)), .Refused { message, .. } => "refused: $message" }
+}
+
+priv fn warned(body: [u8]) -> str {
+    match read_as(body) { .Done(d) => d.warning, .Refused { message, .. } => "refused: $message" }
+}
+
+priv const NS_ALL: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\""
+
+/// Relationships, each as an id, the last word of its type and its target.
+priv fn rels_of(v: Vec<(str, str, str)>) -> str {
+    let o = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    for r in v {
+        let mode = if r.2.contains("://") { " TargetMode=\"External\"" } else { "" }
+        o.push("<Relationship Id=\"${r.0}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/${r.1}\" Target=\"${r.2}\"$mode/>")
+    }
+    o.push("</Relationships>")
+    o
+}
+
+/// A Word document with this body and these other parts.
+priv fn docx_of(body: str, more: Vec<(str, str)>) -> Vec<u8> {
+    let v: Vec<(str, str)> = [("_rels/.rels", rels_of([("rId1", "officeDocument", "word/document.xml")]))]
+    v.push(("word/document.xml", "<w:document $NS_ALL><w:body>$body</w:body></w:document>"))
+    for m in more { v.push((m.0.clone(), m.1.clone())) }
+    zipped(v)
+}
+
+/// A paragraph of a Word document, with a style when `style` is not empty.
+priv fn wp(style: str, runs: str) -> str {
+    let pr = if style.len() > 0 { "<w:pPr><w:pStyle w:val=\"$style\"/></w:pPr>" } else { "" }
+    "<w:p>$pr$runs</w:p>"
+}
+
+priv fn wr(text: str) -> str { "<w:r><w:t xml:space=\"preserve\">$text</w:t></w:r>" }
+
+/// An OpenDocument file with this content in its body.
+priv fn odf_of(kind: str, styles: str, body: str) -> Vec<u8> {
+    let ns = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:presentation=\"urn:oasis:names:tc:opendocument:xmlns:presentation:1.0\" xmlns:xlink=\"http://www.w3.org/1999/xlink\""
+    zipped([
+        ("mimetype", "application/vnd.oasis.opendocument.$kind")
+        ("content.xml", "<office:document-content $ns><office:automatic-styles>$styles</office:automatic-styles><office:body><office:$kind>$body</office:$kind></office:body></office:document-content>")
+    ])
+}
+
+/// A workbook with these sheets, each a name and the XML inside its `<worksheet>`.
+priv fn xlsx_of(sheets: Vec<(str, str)>, more: Vec<(str, str)>) -> Vec<u8> {
+    let ns = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+    let list: str = ""
+    let rels: Vec<(str, str, str)> = [("rId90", "styles", "styles.xml"), ("rId91", "sharedStrings", "sharedStrings.xml")]
+    let v: Vec<(str, str)> = [("_rels/.rels", rels_of([("rId1", "officeDocument", "xl/workbook.xml")]))]
+    for i in 0..sheets.len() {
+        let n = i + 1
+        list.push("<sheet name=\"${sheets[i].0}\" sheetId=\"$n\" r:id=\"rId$n\"/>")
+        rels.push(("rId$n", "worksheet", "worksheets/sheet$n.xml"))
+        v.push(("xl/worksheets/sheet$n.xml", "<worksheet $ns>${sheets[i].1}</worksheet>"))
+    }
+    v.push(("xl/workbook.xml", "<workbook $ns><sheets>$list</sheets></workbook>"))
+    v.push(("xl/_rels/workbook.xml.rels", rels_of(rels)))
+    for m in more { v.push((m.0.clone(), m.1.clone())) }
+    zipped(v)
+}
+
+/// A record of a BIFF or PowerPoint stream.
+priv fn biff_rec(mut o: Vec<u8>, kind: u64, body: Vec<u8>) { put_le(mut o, kind, 2); put_le(mut o, body.len(), 2); o.push_bytes(body) }
+
+priv fn ppt_rec(head: u64, kind: u64, body: Vec<u8>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    put_le(mut o, head, 2); put_le(mut o, kind, 2); put_le(mut o, body.len(), 4)
+    o.push_bytes(body)
+    o
+}
+
+priv fn joined_bytes(v: Vec<Vec<u8>>) -> Vec<u8> { let o: Vec<u8> = []; for x in v { o.push_bytes(x) }; o }
+
+/// Numbers of four bytes each.
+priv fn longs(v: Vec<u64>) -> Vec<u8> { let o: Vec<u8> = []; for x in v { put_le(mut o, x, 4) }; o }

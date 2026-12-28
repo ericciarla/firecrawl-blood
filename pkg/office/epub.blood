@@ -1,0 +1,176 @@
+/// EPUB: the pages of a book in reading order, as one document.
+namespace fcb.office
+
+struct BookItem { id: str, href: str, kind: str, instead: str }
+
+/// The item to read for the one at `i`: itself when it is a page, or what the book gives for
+/// readers that can't show it, or `.None` when all there is are pictures and the like.
+priv fn readable_item(items: Vec<BookItem>, ids: Vec<str>, i: u64) -> Option<u64> {
+    let at = i
+    for _ in 0..16 {
+        let kind = items[at].kind
+        if kind.len() == 0 || kind.contains("xml") || kind.contains("html") || kind.contains("svg") { return .Some(at) }
+        at = find_id(ids, items[at].instead)?
+    }
+    .None
+}
+
+/// Reads a book. `facts` gets what its package says about it.
+priv fn epub(move pkg: Pkg, mut facts: Facts) -> (Doc, Pkg) fails { Error } {
+    let p = pkg
+    let main = ""
+    let c = p.main_xml("META-INF/container.xml")?
+    let key = hx("rootfile")
+    let r = c.below_any(0, 0, key)
+    while r != 0 {
+        // A book can also hold itself as a PDF. The first package counts, or whatever comes first.
+        if c.attr_any(r, hx("full-path")) is .Some(path) {
+            let kind = c.attr_any(r, hx("media-type")) ?? ""
+            let fits = kind.len() == 0 || kind.contains("oebps-package") || path.ends_with(".opf")
+            if fits { main = own(path); break }
+            if main.len() == 0 { main = own(path) }
+        }
+        r = c.below_any(0, r + 1, key)
+    }
+    if main.len() == 0 { fail malformed("META-INF/container.xml names no package") }
+    let opf = p.main_xml(main)?
+    facts.dublin(opf)
+    book_facts(opf, mut facts)
+    let doc = Doc {}
+    let title = opf.below_any(0, 0, hx("title"))
+    if title != 0 {
+        let text = own(trimmed(collapsed(cleaned(opf.text_of(title)))))
+        if text.len() > 0 { doc.blocks.push(.Heading { level: 1, anchor: "", content: [plain(text)] }) }
+    }
+    let locked = locked_files(mut p)?
+    let items: Vec<BookItem> = []
+    let i = opf.below_any(0, 0, hx("item"))
+    while i != 0 {
+        if opf.attr_any(i, hx("id")) is .Some(id) && opf.attr_any(i, hx("href")) is .Some(href) {
+            items.push(BookItem { id: own(id), href: own(href), kind: lowered(opf.attr_any(i, hx("media-type")) ?? ""), instead: own(opf.attr_any(i, hx("fallback")) ?? "") })
+        }
+        i = opf.below_any(0, i + 1, hx("item"))
+    }
+    items.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    let ids: Vec<str> = []
+    for x in items { ids.push(own(x.id)) }
+    let spine: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let missing: u64 = 0
+    let pictures: u64 = 0
+    i = opf.below_any(0, 0, hx("itemref"))
+    while i != 0 {
+        if opf.attr_any(i, hx("idref")) is .Some(id) {
+            if find_id(ids, id) is .Some(k) {
+                if readable_item(items, ids, k) is .Some(j) {
+                    if resolve(main, items[j].href) is .Some(t) {
+                        if !seen.contains(t.path) { seen.insert(own(t.path)); spine.push(own(t.path)) }
+                    } else { missing += 1 }
+                } else { pictures += 1 }
+            } else { missing += 1 }
+        }
+        i = opf.below_any(0, i + 1, hx("itemref"))
+    }
+    let pages: Vec<str> = []
+    for s in spine { pages.push(own(s)) }
+    pages.sort()
+    let files: Vec<str> = []
+    for e in p.entries { files.push(own(e.name)) }
+    files.sort()
+    let page = Page {
+        x: Xml { src: "", extra: "", nodes: [], attrs: [] }, path: "", slots: html_slots(), keys: html_keys(), all: [], pages, files
+    }
+    let sheets: Vec<(str, u64)> = []
+    let done: u64 = 0
+    let closed: u64 = 0
+    for k in 0..spine.len() {
+        let path = own(spine[k])
+        if locked.contains(own(path)) || p.sealed(path) { closed += 1; continue }
+        // A page that is too deep or too long for the reader is one page less, not the end.
+        let got = p.xml(path) catch { e => { if !(e is .Limit { limit, .. } && limit.starts_with("max_xml")) { fail e }; .None } }
+        let .Some(x) = got else { missing += 1; continue }
+        let body = body_of(x)
+        if body == 0 { missing += 1; continue }
+        page.sheets = page_sheets(mut p, x, path, mut page.all, mut sheets)?
+        page.path = own(path)
+        page.x = x
+        // Shows only when something links to the page.
+        doc.blocks.push(.Para([.Anchor(own(path))]))
+        let look = styled_with(Emphasis {}, page.props(body)).over(0)
+        for b in move page.inside(body, look)? { doc.blocks.push(b) }
+        done += 1
+    }
+    if done == 0 && closed > 0 { fail .Encrypted }
+    if done == 0 && spine.len() + missing > 0 { fail malformed("no page of the book could be read") }
+    if pictures > 0 { p.warn(if pictures == 1 { "One page of the book is a picture, whose text is missing." } else { "$pictures pages of the book are pictures, whose text is missing." }) }
+    if closed > 0 { p.warn(if closed == 1 { "One page of the book is encrypted and missing here." } else { "$closed pages of the book are encrypted and missing here." }) }
+    if missing > 0 { p.warn(if missing == 1 { "One page of the book could not be read." } else { "$missing pages of the book could not be read." }) }
+    (doc, p)
+}
+
+/// The element that holds a page's content: the body, or the whole of an SVG page.
+priv fn body_of(x: Xml) -> u32 {
+    let c = x.kid(0)
+    while c != 0 {
+        let k = x.key(c) & LOCAL
+        if !x.is_text(c) {
+            if k == hx("svg") { return c }
+            if k == hx("body") { return c }
+            if k == hx("html") {
+                let b = x.kid(c)
+                while b != 0 { if !x.is_text(b) && (x.key(b) & LOCAL) == hx("body") { return b }; b = x.sib(b, c) }
+            }
+        }
+        c = x.sib(c, 0)
+    }
+    0
+}
+
+/// The files that need a key to read. Fonts are often only obfuscated, but no page is.
+priv fn locked_files(mut p: Pkg) -> std.BTreeSet<str> fails { Error } {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    if !p.has("META-INF/encryption.xml") { return out }
+    let .Some(x) = p.xml("META-INF/encryption.xml")? else { return out }
+    let i = x.below_any(0, 0, hx("CipherReference"))
+    while i != 0 {
+        if x.attr_any(i, hx("URI")) is .Some(u) && resolve("", u) is .Some(t) { out.insert(own(t.path)) }
+        i = x.below_any(0, i + 1, hx("CipherReference"))
+    }
+    out
+}
+
+/// The stylesheets of a page, linked or in it, as places in `all`. Linked ones are read once.
+priv fn page_sheets(mut p: Pkg, x: Xml, path: str, mut all: Vec<Sheets>, mut known: Vec<(str, u64)>) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    for i in 1..x.nodes.len().to_u32() {
+        if x.is_text(i) || out.len() >= 64 { continue }
+        let k = x.key(i) & LOCAL
+        if k == hx("body") { break }
+        if k == hx("style") { all.push(read_css(x.text_of(i))); out.push(all.len() - 1) }
+        if k != hx("link") { continue }
+        let is_sheet = false
+        for r in split_at(x.attr_any(i, hx("rel")) ?? "", ' ') { if same_word(r, "stylesheet") { is_sheet = true } }
+        if !is_sheet { continue }
+        let .Some(t) = resolve(path, x.attr_any(i, hx("href")) ?? "") else { continue }
+        let at = known.view_of().partition_point { e => std.text.cmp(e.0, t.path) == .Less }
+        if at < known.len() && known[at].0 == t.path { out.push(known[at].1); continue }
+        let text: str = match p.optional(t.path)? { .Some(raw) => std.text.from_utf8_lossy(raw), .None => "" }
+        all.push(read_css(text))
+        known.insert(at, (own(t.path), all.len() - 1)) ?? ()
+        out.push(all.len() - 1)
+    }
+    out
+}
+
+/// What a book's package says beyond the common elements.
+priv fn book_facts(x: Xml, mut f: Facts) {
+    f.from(x, q(NS_DC, "publisher"), "publisher")
+    f.from(x, q(NS_DC, "identifier"), "identifier")
+    f.from(x, q(NS_DC, "rights"), "rights")
+    f.from(x, q(NS_DC, "date"), "published")
+    let i = x.below_any(0, 0, hx("meta"))
+    while i != 0 {
+        if x.attr_any(i, hx("property")) is .Some(v) && v == "dcterms:modified" { f.add("modified", x.text_of(i)); return }
+        i = x.below_any(0, i + 1, hx("meta"))
+    }
+}

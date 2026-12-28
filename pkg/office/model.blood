@@ -1,0 +1,196 @@
+/// What a document says, once styles, numbering and references are resolved.
+namespace fcb.office
+
+/// Character styles, as bits.
+priv const BOLD: u8 = 1
+priv const ITALIC: u8 = 2
+priv const STRIKE: u8 = 4
+priv const CODE: u8 = 8
+
+@derive(Copy, Eq)
+enum To { External, Relative, Anchor }
+
+enum Inline {
+    Text { text: str, style: u8 }
+    Link { content: Vec<Inline>, to: To, url: str }
+    /// `url` is empty for a picture inside the document, which only its description stands for.
+    Image { alt: str, url: str }
+    Anchor { id: str }
+    Note { id: str }
+    Break
+    Math { tex: str }
+    Check { on: bool }
+}
+
+enum Block {
+    /// `anchor` is what links to this heading name, or empty.
+    Heading { level: u8, anchor: str, content: Vec<Inline> }
+    Para { content: Vec<Inline> }
+    List { list: List }
+    Table { table: Table }
+    Quote { blocks: Vec<Block> }
+    Code { lang: str, text: str }
+    Rule
+    Math { tex: str }
+}
+
+@derive(Copy, Eq)
+enum Marker { Bullet, Decimal, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman }
+
+struct List {
+    marker: Marker
+    start: u64
+    items: Vec<Item>
+}
+
+struct Item {
+    blocks: Vec<Block>
+    /// Stands for the marker when the number's text can't be made from it and the position.
+    label: Option<str> = .None
+}
+
+struct Table {
+    /// Every grid position once. Rows may differ in length.
+    rows: Vec<Vec<Slot>>
+    header: u64 = 0
+    /// Only there to place things, so a single cell is not worth a table.
+    layout: bool = false
+}
+
+enum Slot {
+    Cell { cell: Cell }
+    /// Swallowed by the span of a cell before or above it.
+    Covered
+}
+
+struct Cell {
+    blocks: Vec<Block> = []
+    cols: u32 = 1
+    rows: u32 = 1
+}
+
+struct Note { id: str, blocks: Vec<Block> }
+
+struct Doc {
+    blocks: Vec<Block> = []
+    notes: Vec<Note> = []
+    /// What comes after the notes, such as a page's footer. No link or note in it counts.
+    tail: Vec<Block> = []
+}
+
+priv fn plain(move text: str) -> Inline { .Text { text, style: 0 } }
+
+/// Appends text, joining it to the text before it when the style is the same.
+priv fn add_text(mut out: Vec<Inline>, s: str, style: u8) {
+    if s.len() == 0 { return }
+    let n = out.len()
+    if n > 0 && out[n - 1] is .Text { style: st, .. } && st == style {
+        if out.try_pop() is .Some(last) {
+            match move last {
+                .Text { text, style: st } => { text.push(s); out.push(.Text { text, style: st }) },
+                other => out.push(other),
+            }
+        }
+        return
+    }
+    out.push(.Text { text: s.clone(), style })
+}
+
+/// Appends a link, or only its content when it points nowhere.
+priv fn add_link(mut out: Vec<Inline>, move content: Vec<Inline>, to: To, move url: str) {
+    if url.len() > 0 { out.push(.Link { content, to, url }); return }
+    if inlines_empty(content) { return }
+    for i in move content { out.push(i) }
+}
+
+priv fn check_text(on: bool) -> str { if on { "[x]" } else { "[ ]" } }
+
+/// Whether nothing here would show.
+priv fn inlines_empty(v: Vec<Inline>) -> bool {
+    for i in v {
+        let empty = match i {
+            .Text { text, .. } => blank(text),
+            .Link { content, url, .. } => url.len() == 0 && inlines_empty(content),
+            .Image { .. } => false,
+            .Note(_) => false,
+            .Check(_) => false,
+            .Math(tex) => blank(tex),
+            .Anchor(_) => true,
+            .Break => true,
+        }
+        if !empty { return false }
+    }
+    true
+}
+
+priv fn push_plain(v: Vec<Inline>, mut out: str) {
+    for i in v {
+        match i {
+            .Text { text, .. } => out.push(text),
+            .Link { content, .. } => push_plain(content, mut out),
+            .Image { alt, .. } => out.push(alt),
+            .Math(tex) => out.push(tex),
+            .Check(on) => out.push(check_text(on)),
+            .Break => out.push("\n"),
+            .Anchor(_) => (),
+            .Note(_) => (),
+        }
+    }
+}
+
+priv fn plain_text(v: Vec<Inline>) -> str {
+    let out: str = ""
+    push_plain(v, mut out)
+    out
+}
+
+/// Whether a cell holds only blank paragraphs.
+fn Cell.empty(c: Cell) -> bool {
+    for b in c.blocks {
+        match b {
+            .Para(content) => { if !inlines_empty(content) { return false } },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// 1 is `a`, 26 is `z`, 27 is `aa`.
+priv fn alpha(num: u64) -> str {
+    if num == 0 { return "0" }
+    let n = num
+    let out: Vec<u8> = []
+    while n > 0 {
+        n -= 1
+        out.push((n % 26).to_u8() + 'a')
+        n = n / 26
+    }
+    out.reverse()
+    out.into_str() ?? ""
+}
+
+priv const ROMAN: [(u64, str); 13] = [
+    (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l")
+    (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")
+]
+
+priv fn roman(num: u64) -> str {
+    if num == 0 || num > 3999 { return "$num" }
+    let n = num
+    let out: str = ""
+    for r in ROMAN { while n >= r.0 { out.push(r.1); n -= r.0 } }
+    out
+}
+
+/// The number `n` as this marker writes it, without punctuation.
+fn Marker.ordinal(m: Marker, n: u64) -> str {
+    match m {
+        .Bullet => "-",
+        .Decimal => "$n",
+        .LowerAlpha => alpha(n),
+        .UpperAlpha => std.text.ascii_upper_str(alpha(n)),
+        .LowerRoman => roman(n),
+        .UpperRoman => std.text.ascii_upper_str(roman(n)),
+    }
+}
+

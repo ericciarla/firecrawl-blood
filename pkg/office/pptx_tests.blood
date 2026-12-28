@@ -1,0 +1,87 @@
+namespace fcb.office
+
+priv fn pptx_shape(kind: str, paras: str) -> str {
+    let ph = if kind.len() > 0 { "<p:ph type=\"$kind\"/>" } else { "" }
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"x\"/><p:cNvSpPr/><p:nvPr>$ph</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/>$paras</p:txBody></p:sp>"
+}
+
+priv fn pptx_para(pr: str, t: str) -> str { "<a:p><a:pPr$pr</a:pPr><a:r><a:t>$t</a:t></a:r></a:p>" }
+
+priv fn pptx_of(slide: str, more: Vec<(str, str)>) -> Vec<u8> {
+    let v: Vec<(str, str)> = [
+        ("_rels/.rels", rels_of([("rId1", "officeDocument", "ppt/presentation.xml")]))
+        ("ppt/presentation.xml", "<p:presentation $NS_ALL><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>")
+        ("ppt/_rels/presentation.xml.rels", rels_of([("rId1", "slide", "slides/slide1.xml")]))
+        ("ppt/slides/slide1.xml", "<p:sld $NS_ALL><p:cSld><p:spTree>$slide</p:spTree></p:cSld></p:sld>")
+    ]
+    for m in more { v.push((m.0.clone(), m.1.clone())) }
+    zipped(v)
+}
+
+test "pptx: title, bullets, numbers and notes" {
+    let bullet = "<a:buChar char=\"•\"/>"
+    let auto = "<a:buAutoNum type=\"arabicPeriod\"/>"
+    let slide = "${pptx_shape("title", pptx_para(">", "Hello"))}${pptx_shape("", "${pptx_para(">$bullet", "a")}${pptx_para(" lvl=\"1\">$bullet", "b")}${pptx_para(">$auto", "c")}${pptx_para(">$auto", "d")}")}"
+    let notes = "<p:notes $NS_ALL><p:cSld><p:spTree>${pptx_shape("body", pptx_para(">", "Say it."))}${pptx_shape("sldNum", pptx_para(">", "1"))}</p:spTree></p:cSld></p:notes>"
+    let d = pptx_of(slide, [("ppt/slides/_rels/slide1.xml.rels", rels_of([("rId1", "notesSlide", "../notesSlides/notesSlide1.xml")])), ("ppt/notesSlides/notesSlide1.xml", notes)])
+    assert md(d) == "## Hello\n\n- a\n\n  - b\n\n1. c\n2. d\n\n> Say it."
+    if read_as(d) is .Done(doc) { assert doc.pages == 1 }
+}
+
+test "pptx: no slides" {
+    let main = "<p:presentation $NS_ALL/>"
+    assert warned(zipped([("_rels/.rels", rels_of([("rId1", "officeDocument", "ppt/presentation.xml")])), ("ppt/presentation.xml", main)])) == "The presentation has no slides."
+}
+
+test "pptx: a table" {
+    let cell = "<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>"
+    let end = "</a:t></a:r></a:p></a:txBody></a:tc>"
+    let slide = "<p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tblPr firstRow=\"1\"/><a:tr>${cell}h${end}${cell}i$end</a:tr><a:tr>${cell}1${end}${cell}2$end</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+    assert md(pptx_of(slide, [])) == "| h | i |\n| --- | --- |\n| 1 | 2 |"
+}
+
+test "pptx: a chart with two levels of categories, and a value without one" {
+    let points = "<c:ptCount val=\"3\"/><c:pt idx=\"0\"><c:v>1</c:v></c:pt><c:pt idx=\"1\"><c:v>2</c:v></c:pt><c:pt idx=\"2\"><c:v>3</c:v></c:pt>"
+    let inner = "<c:lvl><c:pt idx=\"0\"><c:v>LA</c:v></c:pt><c:pt idx=\"1\"><c:v>SF</c:v></c:pt></c:lvl>"
+    let cat = "<c:cat><c:multiLvlStrRef><c:multiLvlStrCache>$inner<c:lvl><c:pt idx=\"0\"><c:v>CA</c:v></c:pt></c:lvl></c:multiLvlStrCache></c:multiLvlStrRef></c:cat>"
+    let ser = "<c:ser><c:tx><c:strRef><c:strCache><c:pt idx=\"0\"><c:v>Sales</c:v></c:pt></c:strCache></c:strRef></c:tx>$cat<c:val><c:numRef><c:numCache>$points</c:numCache></c:numRef></c:val></c:ser>"
+    let slide = "<p:graphicFrame><a:graphic><a:graphicData><c:chart r:id=\"rId1\"/></a:graphicData></a:graphic></p:graphicFrame>"
+    let d = pptx_of(slide, [("ppt/slides/_rels/slide1.xml.rels", rels_of([("rId1", "chart", "../charts/chart1.xml")])), ("ppt/charts/chart1.xml", "<c:chartSpace $NS_ALL><c:chart>$ser</c:chart></c:chartSpace>")])
+    assert md(d) == "|  |  | Sales |\n| --- | --- | --- |\n| CA | LA | 1 |\n|  | SF | 2 |\n|  |  | 3 |"
+}
+
+priv fn ppt_text(kind: u64, s: str) -> Vec<u8> { joined_bytes([ppt_rec(0, 0x0f9f, longs([kind])), ppt_rec(0, 0x0fa8, bytes_of(s))]) }
+
+/// A presentation of PowerPoint 97 with one slide, whose outline has these records.
+priv fn ppt_of(move outline: Vec<u8>, move slide: Vec<u8>, move notes: Vec<u8>) -> Vec<u8> {
+    let d: Vec<u8> = []
+    let slide_at = d.len()
+    d.push_bytes(ppt_rec(15, 0x03ee, slide))
+    let notes_at = d.len()
+    d.push_bytes(ppt_rec(15, 0x03f0, joined_bytes([ppt_rec(1, 0x03f1, longs([256, 0])), notes])))
+    let doc_at = d.len()
+    let list = joined_bytes([ppt_rec(0, 0x03f3, longs([1, 0, 0, 256, 0])), outline])
+    let links = ppt_rec(15, 0x0409, ppt_rec(15, 0x0fd7, joined_bytes([ppt_rec(0, 0x0fd3, longs([7])), ppt_rec(0x10, 0x0fba, wide_of("https://e.com/"))])))
+    d.push_bytes(ppt_rec(15, 0x03e8, joined_bytes([links, ppt_rec(15, 0x0ff0, list), ppt_rec(0x2f, 0x0ff0, ppt_rec(0, 0x03f3, longs([2, 0, 0, 0, 0])))])))
+    let dir_at = d.len()
+    d.push_bytes(ppt_rec(0, 0x1772, longs([(3 << 20) | 1, slide_at, notes_at, doc_at])))
+    let edit_at = d.len()
+    d.push_bytes(ppt_rec(0, 0x0ff5, longs([0, 0, 0, dir_at, 3, 0, 0])))
+    compound([("Current User", longs([0, 0, 0, 0xe391_c05f, edit_at])), ("PowerPoint Document", d)])
+}
+
+test "ppt: outline, text boxes, links and notes" {
+    // The first paragraph has a bullet, the second doesn't, and the last word is bold.
+    let look = joined_bytes([longs([4]), [0, 0], longs([1]), [1, 0], longs([99]), [0, 0], longs([0]), longs([8]), longs([0]), longs([99]), longs([1]), [1, 0]])
+    let outline = joined_bytes([ppt_text(0, "Hello"), ppt_text(1, "one\rtwo bold"), ppt_rec(0, 0x0fa1, look)])
+    let link = joined_bytes([ppt_text(4, "see here"), ppt_rec(15, 0x0ff2, ppt_rec(0, 0x0ff3, longs([0, 7, 0, 0]))), ppt_rec(0, 0x0fdf, longs([4, 8]))])
+    let d = ppt_of(outline, link, ppt_text(2, "Say it."))
+    assert md(d) == "## Hello\n\n- one\n\ntwo **bold**\n\nsee [here](https://e.com/)\n\n> Say it."
+    if read_as(d) is .Done(doc) { assert doc.pages == 1 }
+}
+
+test "ppt: text is found without a directory" {
+    let d = compound([("PowerPoint Document", ppt_rec(15, 0x03ee, ppt_text(0, "Hello")))])
+    assert md(d) == "## Hello"
+    assert warned(d).starts_with("The list of slides is damaged")
+}

@@ -1,0 +1,156 @@
+/// What a document says about itself: its title, its author and the like.
+namespace fcb.office
+
+struct Facts { title: str = "", v: Vec<(str, str)> = [] }
+
+priv const MAX_FACT: u64 = 4096
+
+/// Adds a fact unless it is empty or known already.
+fn Facts.add(mut f: Facts, name: str, value: str) {
+    let text = own(trimmed(collapsed(cleaned(clipped(value)))))
+    if text.len() == 0 { return }
+    if name == "title" { if f.title.len() == 0 { f.title = text }; return }
+    for x in f.v { if x.0 == name { return } }
+    f.v.push((own(name), text))
+}
+
+/// Adds a count. Zero says that nobody counted.
+fn Facts.count(mut f: Facts, name: str, value: str) {
+    if number(trimmed(value)) is .Some(n) && n > 0 { f.add(name, "$n") }
+}
+
+/// Adds the names of a workbook's sheets.
+fn Facts.add_names(mut f: Facts, names: Vec<str>) {
+    let all: str = ""
+    for n in names {
+        if all.len() > MAX_FACT { break }
+        if all.len() > 0 { all.push(", ") }
+        all.push(n)
+    }
+    f.add("sheetNames", all)
+}
+
+priv const REL_CORE: u64 = uri("http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties")
+priv const REL_APP: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties")
+
+/// Reads the properties of an OOXML package.
+priv fn core_facts(mut p: Pkg, mut f: Facts) fails { Error } {
+    let rels = p.rels("")?
+    let core = rels.typed("", REL_CORE, "docProps/core.xml")
+    if p.has(core) && p.xml(core)? is .Some(x) {
+        f.dublin(x)
+        f.from(x, q(NS_CORE, "keywords"), "keywords")
+        f.from(x, q(NS_CORE, "category"), "category")
+        f.from(x, q(NS_CORE, "lastModifiedBy"), "lastModifiedBy")
+        f.from(x, q(NS_DCTERMS, "created"), "created")
+        f.from(x, q(NS_DCTERMS, "modified"), "modified")
+    }
+    let app = rels.typed("", REL_APP, "docProps/app.xml")
+    if p.has(app) && p.xml(app)? is .Some(x) {
+        f.from(x, q(NS_EXT, "Application"), "application")
+        f.from(x, q(NS_EXT, "Company"), "company")
+        for c in [("Pages", "pageCount"), ("Words", "wordCount")] {
+            let n = x.below(0, 0, q(NS_EXT, c.0))
+            if n != 0 { f.count(c.1, x.text_of(n)) }
+        }
+    }
+}
+
+/// Reads the properties of an OpenDocument package.
+priv fn meta_facts(mut p: Pkg, mut f: Facts) fails { Error } {
+    if !p.has("meta.xml") { return }
+    let .Some(x) = p.xml("meta.xml")? else { return }
+    f.from(x, q(NS_DC, "title"), "title")
+    f.from(x, q(NS_META, "initial-creator"), "author")
+    f.from(x, q(NS_DC, "creator"), "author")
+    f.from(x, q(NS_DC, "creator"), "lastModifiedBy")
+    f.from(x, q(NS_DC, "subject"), "subject")
+    f.from(x, q(NS_DC, "description"), "description")
+    f.from(x, q(NS_DC, "language"), "language")
+    let words: str = ""
+    let k = x.below(0, 0, q(NS_META, "keyword"))
+    while k != 0 && words.len() < MAX_FACT {
+        if words.len() > 0 { words.push(", ") }
+        words.push(x.text_of(k))
+        k = x.below(0, k + 1, q(NS_META, "keyword"))
+    }
+    f.add("keywords", words)
+    f.from(x, q(NS_META, "creation-date"), "created")
+    f.from(x, q(NS_DC, "date"), "modified")
+    f.from(x, q(NS_META, "generator"), "application")
+    let s = x.below(0, 0, q(NS_META, "document-statistic"))
+    if s == 0 { return }
+    f.count("pageCount", x.attr(s, q(NS_META, "page-count")) ?? "")
+    f.count("wordCount", x.attr(s, q(NS_META, "word-count")) ?? "")
+}
+
+/// Adds the text of the first element of that name.
+fn Facts.from(mut f: Facts, x: Xml, key: u64, name: str) {
+    let n = x.below(0, 0, key)
+    if n != 0 { f.add(name, x.text_of(n)) }
+}
+
+/// The Dublin Core elements that most formats share.
+fn Facts.dublin(mut f: Facts, x: Xml) {
+    f.from(x, q(NS_DC, "title"), "title")
+    f.from(x, q(NS_DC, "creator"), "author")
+    f.from(x, q(NS_DC, "subject"), "subject")
+    f.from(x, q(NS_DC, "description"), "description")
+    f.from(x, q(NS_DC, "language"), "language")
+}
+
+/// Reads the property streams of a compound file ([MS-OLEPS]).
+priv fn summary_facts(mut c: Cfb, mut f: Facts) fails { Error } {
+    if c.has("\x05SummaryInformation") && c.stream("\x05SummaryInformation")? is .Some(d) {
+        property_facts(d, [(2, "title"), (3, "subject"), (4, "author"), (5, "keywords"), (6, "description"), (8, "lastModifiedBy"), (12, "created"), (13, "modified"), (14, "pageCount"), (15, "wordCount"), (18, "application")], mut f)
+    }
+    if c.has("\x05DocumentSummaryInformation") && c.stream("\x05DocumentSummaryInformation")? is .Some(d) {
+        property_facts(d, [(2, "category"), (15, "company")], mut f)
+    }
+}
+
+priv fn property_facts(d: [u8], wanted: [(u64, str)], mut f: Facts) {
+    if d.len() < 48 || u16_at(d, 0) != 0xfffe { return }
+    let at = u32_at(d, 44)
+    if at + 8 > d.len() { return }
+    let n = std.num.min(u32_at(d, at + 4), 256)
+    let page: u64 = 1252
+    for i in 0..n {
+        let v = at + u32_at(d, at + 12 + i * 8)
+        if u32_at(d, at + 8 + i * 8) == 1 { page = u32_at(d, v + 4) & 0xffff }
+    }
+    for w in wanted {
+        for i in 0..n {
+            if u32_at(d, at + 8 + i * 8) != w.0 { continue }
+            let v = at + u32_at(d, at + 12 + i * 8)
+            let kind = u32_at(d, v) & 0xffff
+            let size = u32_at(d, v + 4)
+            let from = std.num.min(v + 8, d.len())
+            if kind == 30 {
+                let e = std.num.min(from + std.num.min(size, MAX_FACT * 2), d.len())
+                let text: str = ""
+                if page == 1200 { push_utf16(mut text, d, from, e) } else { text = coded(d[from..e], page_label(page)) }
+                f.add(w.1, text[..(text.find("\0") ?? text.len())])
+            }
+            else if kind == 31 {
+                let text: str = ""
+                push_utf16(mut text, d, from, from + std.num.min(size, MAX_FACT) * 2)
+                f.add(w.1, text[..(text.find("\0") ?? text.len())])
+            }
+            else if kind == 3 { if size < 0x8000_0000 { f.count(w.1, "$size") } }
+            else if kind == 64 { f.add(w.1, file_time(u64_at(d, v + 4))) }
+        }
+    }
+}
+
+/// A Windows time, in 100 ns since 1601, as `2024-05-28T10:00:00Z`. Empty for one before 1980.
+priv fn file_time(t: u64) -> str {
+    let secs = t / 10_000_000
+    if secs < 11_960_006_400 || secs > 20_000_000_000 { return "" }
+    let days = secs / 86_400
+    let c = civil(days.to_i64() - 134_774)
+    let r = secs % 86_400
+    "${two(c.0)}-${two(c.1)}-${two(c.2)}T${two(r / 3600)}:${two(r / 60 % 60)}:${two(r % 60)}Z"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

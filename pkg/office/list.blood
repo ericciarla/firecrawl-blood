@@ -1,0 +1,250 @@
+/// Lists as most formats have them: flat paragraphs with a level, an identity and a number.
+namespace fcb.office
+
+/// How a level writes its number. In `text`, 0x10 to 0x18 stand for the number of levels 1 to 9.
+struct Pattern {
+    /// Empty when the marker alone says it all.
+    text: str = ""
+    /// Every level it names is written in digits.
+    legal: bool = false
+}
+
+priv const LEVEL_REF: u8 = 0x10
+
+/// A pattern with its level numbers as `%1` to `%9`.
+priv fn percent_pattern(s: str) -> str {
+    let d: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' && i + 1 < d.len() && d[i + 1] >= '1' && d[i + 1] <= '9' {
+            out.push_byte(LEVEL_REF + (d[i + 1] - '1'))
+            i += 2
+            continue
+        }
+        if d[i] < LEVEL_REF || d[i] >= 0x20 { out.push_byte(d[i]) }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+fn Marker.ordered(m: Marker) -> bool { m != Marker.Bullet }
+
+/// The number as Markdown's reader would expect it from the marker alone.
+fn Marker.label(m: Marker, n: u64) -> str { if m.ordered() { "${m.ordinal(n)}." } else { "-" } }
+
+/// The number text at a level, or `.None` when the marker and the number already give it.
+priv fn number_label(p: Pattern, m: Marker, n: u64, kinds: [Marker; 9], values: [u64; 9]) -> Option<str> {
+    if p.text.len() == 0 { return .None }
+    let out: str = ""
+    let d: [u8] = p.text
+    let from: u64 = 0
+    for i in 0..d.len() {
+        if d[i] < LEVEL_REF || d[i] >= LEVEL_REF + 9 { continue }
+        out.push(p.text[from..i])
+        from = i + 1
+        let l = (d[i] - LEVEL_REF).to_u64()
+        out.push(if p.legal { "${values[l]}" } else { kinds[l].ordinal(values[l]) })
+    }
+    out.push(p.text[from..])
+    if out == m.label(n) { .None } else { .Some(out) }
+}
+
+/// The number text of a paragraph that is no list item, such as a heading's, before its own text.
+priv fn shown_number(label: Option<str>, m: Marker, n: u64) -> str {
+    match label { .Some(l) => "$l ", .None => "${m.label(n)} " }
+}
+
+struct ListEntry {
+    level: u64
+    /// Tells lists apart that follow each other.
+    list: u64
+    marker: Marker
+    number: u64
+    label: Option<str>
+    blocks: Vec<Block>
+}
+
+priv const MAX_LIST_DEPTH: u64 = 32
+
+/// Turns the paragraphs collected into lists and empties `run`.
+priv fn flush_list(mut out: Vec<Block>, mut run: Vec<ListEntry>) {
+    if run.len() == 0 { return }
+    let v = std.mem.replace(mut run, [])
+    let n = v.len()
+    build_lists(mut out, mut v, 0, n)
+}
+
+/// A list ends where another begins, the kind of marker changes or the numbers do not go on.
+priv fn build_lists(mut out: Vec<Block>, mut v: Vec<ListEntry>, a: u64, b: u64) {
+    let low = std.u64.MAX
+    for i in a..b { low = std.num.min(low, v[i].level) }
+    let cur = List { marker: .Bullet, start: 1, items: [] }
+    let open = false
+    let id: u64 = 0
+    let last: u64 = 0
+    let i = a
+    while i < b {
+        if v[i].level > low {
+            let e = i
+            while e < b && v[e].level > low { e += 1 }
+            let sub: Vec<Block> = []
+            build_lists(mut sub, mut v, i, e)
+            i = e
+            if !open { open = true; id = std.u64.MAX; last = 0 }
+            if cur.items.len() == 0 { cur.items.push(Item { blocks: [] }) }
+            let at = cur.items.len() - 1
+            for s in move sub { cur.items[at].blocks.push(s) }
+            continue
+        }
+        let m = v[i].marker
+        let n = v[i].number
+        if !open || id != v[i].list || cur.marker != m || (m.ordered() && last.saturating_add(1) != n) {
+            let next = List { marker: m, start: if m.ordered() { n } else { 1 }, items: [] }
+            let done = std.mem.replace(mut cur, next)
+            if done.items.len() > 0 { out.push(.List(done)) }
+            open = true
+            id = v[i].list
+        }
+        cur.items.push(Item { blocks: std.mem.replace(mut v[i].blocks, []), label: std.mem.replace(mut v[i].label, .None) })
+        last = n
+        i += 1
+    }
+    if cur.items.len() > 0 { out.push(.List(cur)) }
+}
+
+/// Appends an item, with its level held to what lists can nest.
+priv fn add_entry(mut run: Vec<ListEntry>, move e: ListEntry) {
+    e.level = std.num.min(e.level, MAX_LIST_DEPTH)
+    run.push(e)
+}
+
+@derive(Copy, Eq)
+enum Styled { None, Quote, Code }
+
+/// The container a paragraph style's name stands for. Word, Pandoc and LibreOffice mark
+/// quotations and code with nothing but a style of their own.
+priv fn styled_by_name(name: str) -> Styled {
+    let n = lowered(trimmed(name))
+    if n.contains("_20_") { n = std.text.replace(n, "_20_", " ") }
+    if n == "quote" || n == "intense quote" || n == "block text" || n == "quotations" { return .Quote }
+    if n == "html preformatted" || n == "source code" || n == "preformatted text" { return .Code }
+    .None
+}
+
+/// What the next paragraph may still add to: a list, a quotation or code.
+struct Runs {
+    list: Vec<ListEntry> = []
+    kind: Styled = .None
+    quote: Vec<Block> = []
+    lines: Vec<str> = []
+}
+
+fn Runs.flush(mut r: Runs, mut out: Vec<Block>) {
+    r.flush_styled(mut out)
+    flush_list(mut out, mut r.list)
+}
+
+fn Runs.flush_styled(mut r: Runs, mut out: Vec<Block>) {
+    if r.kind == Styled.None { return }
+    r.kind = .None
+    if r.quote.len() > 0 { out.push(.Quote(std.mem.replace(mut r.quote, []))) }
+    let lines = std.mem.replace(mut r.lines, [])
+    let a: u64 = 0
+    let b = lines.len()
+    while a < b && blank(lines[a]) { a += 1 }
+    while b > a && blank(lines[b - 1]) { b -= 1 }
+    if a == b { return }
+    let text: str = ""
+    for i in a..b {
+        if i > a { text.push("\n") }
+        text.push(lines[i])
+    }
+    out.push(.Code { lang: "", text })
+}
+
+/// Adds a paragraph of a quotation or of code.
+fn Runs.push_styled(mut r: Runs, kind: Styled, move v: Vec<Inline>, mut out: Vec<Block>) {
+    if r.kind != kind {
+        r.flush_styled(mut out)
+        r.kind = kind
+    }
+    if kind == Styled.Code { r.lines.push(plain_text(v)) }
+    else if !inlines_empty(v) { r.quote.push(.Para(v)) }
+}
+
+/// A paragraph's content in order: lines of text between blocks anchored in it, such as text boxes.
+enum Piece {
+    Line { content: Vec<Inline> }
+    Blocks { blocks: Vec<Block> }
+}
+
+enum ParaKind {
+    /// `label` is its number with a space after it, or empty; `base` the style's own emphasis.
+    Heading { level: u8, label: str, base: u8 }
+    /// The entry waits for its blocks.
+    Item { entry: ListEntry }
+    Styled { kind: Styled }
+    Plain
+}
+
+/// Appends a paragraph to the document.
+priv fn emit(move kind: ParaKind, move pieces: Vec<Piece>, mut out: Vec<Block>, mut runs: Runs) {
+    match move kind {
+        .Plain => { runs.flush(mut out); push_pieces(mut out, move pieces) },
+        .Item(entry) => {
+            runs.flush_styled(mut out)
+            push_pieces(mut entry.blocks, move pieces)
+            add_entry(mut runs.list, move entry)
+        },
+        .Styled(k) => {
+            flush_list(mut out, mut runs.list)
+            for p in move pieces {
+                match move p {
+                    .Line(content) => runs.push_styled(k, move content, mut out),
+                    .Blocks(blocks) => { runs.flush_styled(mut out); for b in move blocks { out.push(b) } },
+                }
+            }
+        },
+        .Heading { level, label, base } => {
+            runs.flush(mut out)
+            let done = false
+            for p in move pieces {
+                match move p {
+                    .Line(content) => {
+                        if inlines_empty(content) { continue }
+                        rebase(mut content, base)
+                        // Blocks can't be inside a heading, so text after one is a paragraph.
+                        if done { out.push(.Para(content)); continue }
+                        done = true
+                        if label.len() > 0 { content.insert(0, plain(own(label))) ?? () }
+                        out.push(.Heading { level, anchor: "", content })
+                    },
+                    .Blocks(blocks) => { for b in move blocks { out.push(b) } },
+                }
+            }
+        },
+    }
+}
+
+priv fn push_pieces(mut out: Vec<Block>, move pieces: Vec<Piece>) {
+    for p in move pieces {
+        match move p {
+            .Line(content) => out.push(.Para(content)),
+            .Blocks(blocks) => { for b in move blocks { out.push(b) } },
+        }
+    }
+}
+
+/// Takes the emphasis a heading's style has out of its text: only what an author added counts.
+priv fn rebase(mut v: Vec<Inline>, base: u8) {
+    if base == 0 { return }
+    let old = std.mem.replace(mut v, [])
+    for i in move old {
+        match move i {
+            .Text { text, style } => v.push(.Text { text, style: style & ~(base & (BOLD | ITALIC | STRIKE)) }),
+            .Link { content, to, url } => { rebase(mut content, base); v.push(.Link { content, to, url }) },
+            other => v.push(other),
+        }
+    }
+}

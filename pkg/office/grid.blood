@@ -1,0 +1,303 @@
+/// Table grids: spans laid out so that every position appears once, and the first row told apart
+/// from data when the format does not say.
+namespace fcb.office
+
+/// A cell that reaches into the rows below: its columns and how many more rows it covers.
+@derive(Copy)
+struct Reach { col: u64, end: u64, left: u64 }
+
+/// Builds a [[Table]] cell by cell. Overlapping spans are cut back rather than counted twice.
+struct Grid {
+    rows: Vec<Vec<Slot>> = []
+    /// Cells of earlier rows that cover this one, by column, and the first not yet passed.
+    above: Vec<Reach> = []
+    at: u64 = 0
+    /// The same for the next row, as far as this row has come.
+    next: Vec<Reach> = []
+    /// Up to where the last cell placed covers this row.
+    right: u64 = 0
+    /// Positions covered by spans so far, against [[MAX_EXPANSION]].
+    spent: u64 = 0
+    /// Whether rows of nothing but covered positions stay at the end.
+    keep_tail: bool = false
+}
+
+fn Grid.col(g: Grid) -> u64 { g.rows[g.rows.len() - 1].len() }
+
+/// Whether the position at the cursor belongs to another cell.
+priv fn Grid.taken(mut g: Grid) -> bool {
+    let c = g.col()
+    if c < g.right { return true }
+    while g.at < g.above.len() && g.above[g.at].end <= c { g.pass() }
+    g.at < g.above.len() && g.above[g.at].col <= c
+}
+
+/// Leaves a cell from above behind, and carries it on to the next row if it reaches that far.
+priv fn Grid.pass(mut g: Grid) {
+    let r = g.above[g.at]
+    if r.left > 1 { g.next.push(Reach { left: r.left - 1, ..r }) }
+    g.at += 1
+}
+
+priv fn Grid.put(mut g: Grid, move s: Slot) {
+    let last = g.rows.len() - 1
+    g.rows[last].push(s)
+}
+
+/// Fills the rest of the current row up to the last position covered from above.
+priv fn Grid.close_row(mut g: Grid) {
+    if g.rows.len() == 0 { return }
+    loop {
+        if g.taken() { g.put(.Covered); continue }
+        if g.at >= g.above.len() { break }
+        g.put(.Cell(Cell {}))
+    }
+}
+
+fn Grid.next_row(mut g: Grid) {
+    g.close_row()
+    g.above = std.mem.replace(mut g.next, [])
+    g.at = 0
+    g.right = 0
+    g.rows.push([])
+}
+
+/// Places a cell at the next free position.
+fn Grid.place(mut g: Grid, move blocks: Vec<Block>, cols: u64, rows: u64) fails { Error } {
+    let cs = std.num.max(cols, 1)
+    let rs = std.num.max(rows, 1)
+    g.spent = g.spent.saturating_add(cs.saturating_mul(rs) - 1)
+    if g.spent > MAX_EXPANSION { fail too_big("max_expansion", "table spans cover over $MAX_EXPANSION positions") }
+    if g.rows.len() == 0 { g.next_row() }
+    while g.taken() { g.put(.Covered) }
+    let c = g.col()
+    if g.at < g.above.len() && g.above[g.at].col < c + cs { cs = g.above[g.at].col - c }
+    g.put(.Cell(Cell { blocks, cols: cs.to_u32(), rows: rs.to_u32() }))
+    g.right = c + cs
+    if rs > 1 { g.next.push(Reach { col: c, end: c + cs, left: rs - 1 }) }
+}
+
+/// Takes one position the source itself marks as covered. Nothing covering it, it is empty.
+fn Grid.covered(mut g: Grid) {
+    if g.rows.len() == 0 { g.next_row() }
+    if g.taken() { g.put(.Covered) } else { g.put(.Cell(Cell {})) }
+}
+
+fn Grid.finish(move g: Grid) -> Table {
+    g.close_row()
+    let rows = std.mem.replace(mut g.rows, [])
+    while rows.len() > 0 {
+        let idle = true
+        for s in rows[rows.len() - 1] {
+            let empty = match s { .Cell(cell) => cell.empty(), .Covered => !g.keep_tail }
+            if !empty { idle = false; break }
+        }
+        if !idle { break }
+        rows.truncate(rows.len() - 1)
+    }
+    Table { rows }
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Number, Bool, Date, Text }
+
+/// Rows below the first that column types are read from.
+priv const SAMPLE_ROWS: u64 = 50
+/// The longest text that still reads as a label when nothing else tells the first row apart.
+priv const MAX_LABEL: u64 = 64
+
+/// How many rows at the top are headers: what the format declared, else one when the first row
+/// labels the columns below it.
+priv fn header_rows(t: Table, declared: u64) -> u64 {
+    if declared > 0 { return std.num.min(declared, t.rows.len()) }
+    if t.rows.len() < 2 { return 0 }
+    for s in t.rows[0] {
+        let single = match s { .Cell(cell) => cell.cols == 1 && cell.rows == 1, .Covered => false }
+        if !single { return 0 }
+    }
+    let n = std.num.min(t.rows.len(), SAMPLE_ROWS + 1)
+    let widths: Vec<u64> = []
+    for r in 1..n { widths.push(t.rows[r].len()) }
+    if t.rows[0].len() != modal(widths) { return 0 }
+    let c = Columns {}
+    for text in row_text(t.rows[0]) { c.label(text) }
+    for r in 1..n {
+        let row = row_text(t.rows[r])
+        for i in 0..row.len() { c.value(i, row[i]) }
+    }
+    if c.named() { 1 } else { 0 }
+}
+
+/// The width most rows have, the wider one on a tie.
+priv fn modal(move widths: Vec<u64>) -> u64 {
+    widths.sort()
+    let best: u64 = 0
+    let most: u64 = 0
+    let run: u64 = 0
+    for i in 0..widths.len() {
+        run = if i > 0 && widths[i] == widths[i - 1] { run + 1 } else { 1 }
+        if run >= most { most = run; best = widths[i] }
+    }
+    best
+}
+
+/// The text of each cell of a row. A cell that holds more than paragraphs has none.
+priv fn row_text(row: Vec<Slot>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in row {
+        let text: str = ""
+        if s is .Cell(cell) {
+            for b in cell.blocks {
+                match b {
+                    .Para(content) => {
+                        if text.len() > 0 { text.push("\n") }
+                        push_plain(content, mut text)
+                    },
+                    _ => { text = ""; break },
+                }
+            }
+        }
+        out.push(text)
+    }
+    out
+}
+
+/// The columns of a table, seen cell by cell, to tell whether the first row names them.
+struct Columns {
+    head: Vec<str> = []
+    folds: Vec<str> = []
+    /// How many numbers, booleans, dates and other texts each column holds below the first row.
+    counts: Vec<[u32; 4]> = []
+    repeated: Vec<bool> = []
+    width: u64 = 0
+}
+
+/// Longer texts are neither labels nor compared with one.
+priv const MAX_FOLD: u64 = 4096
+
+priv fn clipped(s: view str) -> view str {
+    if s.len() <= MAX_FOLD { return s }
+    let d: [u8] = s
+    s[..back(d, MAX_FOLD + 1)]
+}
+
+/// Adds the next cell of the first row.
+fn Columns.label(mut c: Columns, text: str) {
+    let t = clipped(text)
+    c.folds.push(folded(t))
+    c.head.push(own(t))
+    c.counts.push([0; 4])
+    c.repeated.push(false)
+    if !blank(t) { c.width = c.head.len() }
+}
+
+/// Adds a cell from below the first row.
+fn Columns.value(mut c: Columns, col: u64, text: str) {
+    let t = clipped(text)
+    if blank(t) { return }
+    c.width = std.num.max(c.width, col + 1)
+    if col >= c.head.len() { return }
+    let k: u64 = match kind_of(t) { .Number => 0, .Bool => 1, .Date => 2, .Text => 3 }
+    c.counts[col][k] += 1
+    if !c.repeated[col] && text.len() <= MAX_FOLD && folded(t) == c.folds[col] { c.repeated[col] = true }
+}
+
+/// Whether the first row names the columns: a label sits above numbers, dates or booleans without
+/// being one, and is not itself a value of its column.
+fn Columns.named(c: Columns) -> bool {
+    if c.width == 0 || c.width > c.head.len() { return false }
+    let seen: Vec<str> = []
+    for i in 0..c.width {
+        // An index column may go without a name, as pandas and R write it.
+        if blank(c.head[i]) { if i == 0 { continue }; return false }
+        if c.head[i].contains("\n") { return false }
+        seen.push(own(c.folds[i]))
+    }
+    seen.sort()
+    for i in 1..seen.len() { if seen[i] == seen[i - 1] { return false } }
+    let header: u64 = 0
+    let data: u64 = 0
+    let repeats: u64 = 0
+    for i in 0..c.width {
+        let n = c.counts[i]
+        let total = n[0] + n[1] + n[2] + n[3]
+        if total == 0 { continue }
+        let typed = false
+        for k in 0..3u64 { if n[k] * 10 >= total * 9 { typed = true } }
+        if typed { if !blank(c.head[i]) && kind_of(c.head[i]) == Kind.Text { header += 1 } else { data += 1 } }
+        else if c.repeated[i] { repeats += 1 }
+    }
+    if header > 0 || data > 0 { return header > data }
+    if repeats > 0 { return false }
+    for i in 0..c.width { if c.head[i].char_count() > MAX_LABEL { return false } }
+    true
+}
+
+priv fn folded(s: str) -> str { std.text.lower(trimmed(s)) }
+
+priv fn kind_of(value: str) -> Kind {
+    let s = trimmed(value)
+    if looks_number(s) { return .Number }
+    if s.len() <= 5 {
+        let l = lowered(s)
+        if l == "true" || l == "false" || l == "yes" || l == "no" { return .Bool }
+    }
+    if looks_date(s) { .Date } else { .Text }
+}
+
+/// A number as data files write them: a sign, digit grouping, an exponent, a percent sign.
+priv fn looks_number(s: str) -> bool {
+    let d: [u8] = s
+    let n = d.len()
+    if n > 0 && d[n - 1] == '%' { n -= 1 }
+    let i: u64 = 0
+    let digits: u64 = 0
+    let state: u64 = 0
+    while i < n {
+        let c = d[i]
+        i += 1
+        if c == ',' || c == ' ' || c == '_' { continue }
+        if c == 0xc2 && i < n && d[i] == 0xa0 { i += 1; continue }
+        // 0 start, 1 whole part, 2 fraction, 3 exponent sign, 4 exponent
+        if is_digit(c) {
+            digits += 1
+            if state == 0 { state = 1 } else if state == 3 { state = 4 }
+        }
+        else if (c == '+' || c == '-') && state == 0 && digits == 0 { state = 1 }
+        else if c == '.' && state < 2 { state = 2 }
+        else if (c == 'e' || c == 'E') && digits > 0 && state < 3 {
+            state = 3
+            if i < n && (d[i] == '+' || d[i] == '-') { i += 1 }
+        }
+        else { return false }
+    }
+    digits > 0 && state != 3
+}
+
+/// Three groups of digits as a date, with or without a time, or a time alone.
+priv fn looks_date(s: str) -> bool {
+    let d: [u8] = s
+    let cut = std.num.min(std.bytes.find_byte2(d, 0, d.len(), 'T', ' '), d.len())
+    let time: str = if cut < d.len() { s[(cut + 1)..] } else { "" }
+    while time.ends_with("Z") { time = time[..(time.len() - 1)] }
+    let dot = time.find(".") ?? time.len()
+    let clock = time[..dot]
+    let clocked = groups(clock, ':') == 2 || groups(clock, ':') == 3
+    let date = s[..cut]
+    let sep: u8 = if date.contains("-") { '-' } else if date.contains("/") { '/' } else { '.' }
+    if groups(date, sep) == 3 { return clock.len() == 0 || clocked }
+    clock.len() == 0 && (groups(date, ':') == 2 || groups(date, ':') == 3)
+}
+
+/// How many runs of one to four digits `sep` splits `s` into, or 0 when anything else is there.
+priv fn groups(s: str, sep: u8) -> u64 {
+    let d: [u8] = s
+    let n: u64 = 0
+    let run: u64 = 0
+    for c in d {
+        if c == sep { if run == 0 { return 0 }; n += 1; run = 0 }
+        else if is_digit(c) { run += 1; if run > 4 { return 0 } }
+        else { return 0 }
+    }
+    if run == 0 || n == 0 { 0 } else { n + 1 }
+}

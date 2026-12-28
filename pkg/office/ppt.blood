@@ -1,0 +1,610 @@
+/// PowerPoint's binary format (PPT, 97 to 2003) ([MS-PPT]): slides in their order, with the text
+/// of the outline, then that of their own text boxes, then the speaker's notes.
+namespace fcb.office
+
+/// What a run of characters, a paragraph or a level of the master sets. `bullet` is 0 when it
+/// says nothing, 1 for none and 2 for one.
+@derive(Copy)
+struct PptLook { end: u64 = 0, depth: u64 = 0, bullet: u8 = 0, set: u8 = 0, on: u8 = 0, font: u16 = 0xffff }
+
+@derive(Copy)
+struct PptLink { a: u64, b: u64, id: u64 }
+
+/// The text of a shape, in UTF-16 units, and what is known of it.
+struct PptText {
+    kind: u64
+    units: Vec<u16> = []
+    paras: Vec<PptLook> = []
+    chars: Vec<PptLook> = []
+    links: Vec<PptLink> = []
+}
+
+/// The looks of a master's levels, by kind of text.
+struct PptMaster { id: u64, kinds: Vec<Vec<PptLook>> }
+
+struct PptPage { id: u64, blocks: Vec<Block> }
+
+struct Ppt {
+    d: Vec<u8>
+    /// Where the parts are, by number.
+    places: std.BTreeMap<u64, u64>
+    /// Which table of symbols each font uses.
+    fonts: Vec<u64> = []
+    masters: Vec<PptMaster> = []
+    master: u64 = 0
+    urls: std.BTreeMap<u64, str>
+    text: Option<PptText> = .None
+    /// The link that the next range of text gets.
+    link: u64 = 0
+    alt: str = ""
+    list: Vec<ListEntry> = []
+    lists: u64 = 0
+    out: Vec<Block> = []
+    /// Bytes that may still be read. A part named again and again would cost too much.
+    left: u64 = 0
+    locked: bool = false
+    /// Whether this is a table's cell, in which no other table can be.
+    tabled: bool = false
+    /// Table positions used, against [[MAX_EXPANSION]].
+    spent: u64 = 0
+}
+
+/// A cell of a table, which is a shape like any other, by where it is.
+struct PptCell { left: i64, top: i64, right: i64, bottom: i64, blocks: Vec<Block> }
+
+priv const PPT_SLIDE: u64 = 0x03ee
+priv const PPT_NOTES: u64 = 0x03f0
+priv const PPT_MASTER: u64 = 0x03f8
+
+/// The next record before `end`, moving `i` past it. A container may be cut, an atom may not.
+priv fn Ppt.record(mut p: Ppt, mut i: u64, end: u64) -> Option<ArtRecord> {
+    if i + 8 > end || p.left < 8 { return .None }
+    let head = u16_at(p.d, i)
+    let r = ArtRecord { kind: u16_at(p.d, i + 2), version: head & 15, instance: head >> 4, a: i + 8, b: i + 8 + u32_at(p.d, i + 4) }
+    if r.b > end { if r.version == 15 { r.b = end } else { return .None } }
+    p.left -= 8
+    i = r.b
+    .Some(r)
+}
+
+/// The first record of a kind in a container.
+priv fn Ppt.first(mut p: Ppt, a: u64, b: u64, kind: u64) -> Option<ArtRecord> {
+    let i = a
+    while p.record(mut i, b) is .Some(r) { if r.kind == kind { return .Some(r) } }
+    .None
+}
+
+/// The part with this number, when it is of the kind expected.
+priv fn Ppt.place(mut p: Ppt, id: u64, kind: u64) -> Option<ArtRecord> {
+    let i = p.places.get_cloned(id)?
+    let r = p.record(mut i, p.d.len())?
+    if r.kind == kind { .Some(r) } else { .None }
+}
+
+/// Follows the edits back from the last one and fills [[Ppt.places]]. The document's part, or
+/// `.None` when the directory can't be used.
+priv fn Ppt.directory(mut p: Ppt, user: [u8]) -> Option<ArtRecord> {
+    let doc: u64 = 0
+    let at = u32_at(user, 16)
+    while at != 0 {
+        let i = at
+        let r = p.record(mut i, p.d.len())?
+        if r.kind != 0x0ff5 { return .None }
+        if doc == 0 { doc = u32_at(p.d, r.a + 16) }
+        i = u32_at(p.d, r.a + 12)
+        if p.record(mut i, p.d.len()) is .Some(v) && v.kind == 0x1772 {
+            let k = v.a
+            while k + 4 <= v.b {
+                let head = u32_at(p.d, k)
+                k += 4
+                for n in 0..head >> 20 {
+                    if k + 4 > v.b || p.left < 4 { break }
+                    p.left -= 4
+                    let id = (head & 0xf_ffff) + n
+                    // Later edits win, and they come first.
+                    if !p.places.contains(id) { p.places.insert(id, u32_at(p.d, k)) }
+                    k += 4
+                }
+            }
+        }
+        let before = u32_at(p.d, r.a + 8)
+        if before >= at { break }
+        at = before
+    }
+    p.place(doc, 0x03e8)
+}
+
+priv fn Ppt.read_masters(mut p: Ppt, list: Option<ArtRecord>) {
+    let found: Vec<(u64, ArtRecord)> = []
+    if list is .Some(l) {
+        let i = l.a
+        while p.record(mut i, l.b) is .Some(r) {
+            if r.kind != 0x03f3 { continue }
+            if p.place(u32_at(p.d, r.a), PPT_MASTER) is .Some(m) { found.push((u32_at(p.d, r.a + 12), m)) }
+        }
+    }
+    if found.len() == 0 { for id in p.places.keys_cloned() { if p.place(id, PPT_MASTER) is .Some(m) { found.push((0, m)) } } }
+    for f in found {
+        let m = PptMaster { id: f.0, kinds: [] }
+        for _ in 0..9 { m.kinds.push([]) }
+        let i = f.1.a
+        while p.record(mut i, f.1.b) is .Some(r) {
+            if r.kind == 0x0fa3 && r.instance < 9 && m.kinds[r.instance].len() == 0 { m.kinds[r.instance] = read_ppt_levels(p.d, r) }
+        }
+        p.masters.push(m)
+    }
+}
+
+/// The looks of the levels in a master's style.
+priv fn read_ppt_levels(d: [u8], r: ArtRecord) -> Vec<PptLook> {
+    let out: Vec<PptLook> = []
+    let i = r.a + 2
+    for _ in 0..std.num.min(u16_at(d, r.a), 10) {
+        if r.instance >= 5 { i += 2 }
+        let l = PptLook {}
+        if !read_ppt_para(d, mut i, r.b, mut l) || !read_ppt_char(d, mut i, r.b, mut l) { break }
+        out.push(l)
+    }
+    out
+}
+
+/// Reads what is set of a paragraph: a mask, then the fields it names.
+priv fn read_ppt_para(d: [u8], mut i: u64, end: u64, mut l: PptLook) -> bool {
+    if i + 4 > end { return false }
+    let mask = u32_at(d, i)
+    i += 4
+    if (mask & 15) != 0 {
+        if (mask & 1) != 0 { l.bullet = if (u16_at(d, i) & 1) != 0 { 2 } else { 1 } }
+        i += 2
+    }
+    // The bits with two bytes each: the bullet, spacing, indents, wrapping and direction.
+    for bit in [0x80u64, 0x10, 0x40, 0x800, 0x1000, 0x2000, 0x4000, 0x100, 0x400, 0x8000] { if (mask & bit) != 0 { i += 2 } }
+    if (mask & 0x20) != 0 { i += 4 }
+    if (mask & 0x10_0000) != 0 { i += 2 + u16_at(d, i) * 4 }
+    if (mask & 0x1_0000) != 0 { i += 2 }
+    if (mask & 0xe_0000) != 0 { i += 2 }
+    if (mask & 0x20_0000) != 0 { i += 2 }
+    i <= end
+}
+
+priv fn read_ppt_char(d: [u8], mut i: u64, end: u64, mut l: PptLook) -> bool {
+    if i + 4 > end { return false }
+    let mask = u32_at(d, i)
+    i += 4
+    if (mask & 0xffff) != 0 {
+        // Bold and italic are the first two bits, as they are ours.
+        l.set = (mask & 3).to_u8()
+        l.on = u16_at(d, i).to_u8() & l.set
+        i += 2
+    }
+    // The last of the fonts is the one for symbols.
+    for bit in [0x1_0000u64, 0x20_0000, 0x40_0000, 0x80_0000, 0x2_0000, 0x8_0000] {
+        if (mask & bit) == 0 { continue }
+        if bit == 0x1_0000 || bit == 0x80_0000 { l.font = u16_at(d, i).to_u16() }
+        i += 2
+    }
+    if (mask & 0x4_0000) != 0 { i += 4 }
+    i <= end
+}
+
+/// Reads the runs of paragraphs and characters over a shape's text.
+priv fn read_ppt_style(d: [u8], r: ArtRecord, mut t: PptText) {
+    let n = t.units.len()
+    let i = r.a
+    let done: u64 = 0
+    // The mark that ends the last paragraph counts, though it isn't there.
+    while done <= n && i + 6 <= r.b {
+        let count = u32_at(d, i)
+        let l = PptLook { depth: u16_at(d, i + 4), end: done + count }
+        i += 6
+        if !read_ppt_para(d, mut i, r.b, mut l) { return }
+        t.paras.push(l)
+        if count == 0 { break }
+        done += count
+    }
+    done = 0
+    while done <= n && i + 4 <= r.b {
+        let count = u32_at(d, i)
+        let l = PptLook { end: done + count }
+        i += 4
+        if !read_ppt_char(d, mut i, r.b, mut l) || count == 0 { return }
+        t.chars.push(l)
+        done += count
+    }
+}
+
+/// Which fonts have symbols, by number.
+priv fn Ppt.read_fonts(mut p: Ppt, doc: ArtRecord) {
+    let .Some(all) = p.first(doc.a, doc.b, 0x03f2) else { return }
+    let .Some(list) = p.first(all.a, all.b, 0x07d5) else { return }
+    let i = list.a
+    while p.record(mut i, list.b) is .Some(r) {
+        if r.kind != 0x0fb7 { continue }
+        let name: str = ""
+        let k = r.a
+        while k + 2 <= std.num.min(r.b, r.a + 64) && u16_at(p.d, k) != 0 { push_scalar(mut name, u16_at(p.d, k).to_u32()); k += 2 }
+        while p.fonts.len() <= r.instance { p.fonts.push(0) }
+        p.fonts[r.instance] = symbol_font(name)
+    }
+}
+
+/// Where the links go, by number.
+priv fn Ppt.read_links(mut p: Ppt, doc: ArtRecord) {
+    let .Some(list) = p.first(doc.a, doc.b, 0x0409) else { return }
+    let i = list.a
+    while p.record(mut i, list.b) is .Some(r) {
+        if r.kind != 0x0fd7 { continue }
+        let id: u64 = 0
+        let url: str = ""
+        let k = r.a
+        while p.record(mut k, r.b) is .Some(x) {
+            if x.kind == 0x0fd3 { id = u32_at(p.d, x.a) }
+            else if x.kind == 0x0fba && x.instance == 1 { url = ""; push_utf16(mut url, p.d, x.a, std.num.min(x.b, x.a + 16384)) }
+        }
+        if id != 0 && is_web_uri(url) { p.urls.insert(id, cleaned(url)) }
+    }
+}
+
+/// Reads everything in a container.
+priv fn Ppt.walk(mut p: Ppt, a: u64, b: u64) fails { Error } {
+    let ends: Vec<u64> = [b]
+    let i = a
+    while ends.len() > 0 {
+        let .Some(r) = p.record(mut i, ends[ends.len() - 1]) else {
+            i = ends.try_pop() ?? b
+            continue
+        }
+        if r.version != 15 { p.atom(r); continue }
+        // Notes, masters and handouts are read where their lists name them.
+        if r.kind == 0x2f14 { p.locked = true }
+        else if r.kind == PPT_NOTES || r.kind == PPT_MASTER || r.kind == 0x0fc9 || (r.kind == 0x0ff0 && r.instance != 0) { continue }
+        else if ends.len() < 64 {
+            if r.kind == 0xf004 { p.picture() }
+            if r.kind == 0xf003 && !p.tabled && p.is_table(r) {
+                p.table(r)?
+                continue
+            }
+            ends.push(r.b)
+            i = r.a
+        }
+    }
+}
+
+priv fn Ppt.atom(mut p: Ppt, r: ArtRecord) {
+    let size = r.b - r.a
+    if r.kind == 0x0f9f { p.shape(); p.text = .Some(PptText { kind: u32_at(p.d, r.a) }) }
+    else if r.kind == 0x0fa0 || r.kind == 0x0fa8 {
+        if size > p.left { p.left = 0; return }
+        p.left -= size
+        let t = p.text.take() ?? PptText { kind: 1 }
+        if r.kind == 0x0fa8 { for k in r.a..r.b { t.units.push(p.d[k].to_u16()) } }
+        else { for k in 0..size / 2 { t.units.push(u16_at(p.d, r.a + k * 2).to_u16()) } }
+        p.text = .Some(t)
+    }
+    else if r.kind == 0x0fa1 {
+        if size > p.left { p.left = 0; return }
+        p.left -= size
+        if p.text.take() is .Some(t) { if t.paras.len() == 0 { read_ppt_style(p.d, r, mut t) }; p.text = .Some(t) }
+    }
+    else if r.kind == 0x0ff3 { p.link = u32_at(p.d, r.a + 4) }
+    else if r.kind == 0x0fdf {
+        let x = PptLink { a: u32_at(p.d, r.a), b: u32_at(p.d, r.a + 4), id: p.link }
+        p.link = 0
+        if p.text.take() is .Some(t) {
+            if x.b > x.a && p.urls.contains(x.id) && (t.links.len() == 0 || t.links[t.links.len() - 1].b <= x.a) { t.links.push(x) }
+            p.text = .Some(t)
+        }
+    }
+    else if r.kind == 0x0fd8 || r.kind == 0x0ff7 || r.kind == 0x0ff8 || r.kind == 0x0ff9 || r.kind == 0x0ffa || r.kind == 0x1015 {
+        // The asterisk stands for the slide's number, the date or the footer.
+        let at = u32_at(p.d, r.a)
+        if p.text.take() is .Some(t) { if at < t.units.len() { t.units[at] = 0 }; p.text = .Some(t) }
+    }
+    else if r.kind == 0xf00b && p.alt.len() == 0 && has_picture(p.d, r) { p.alt = art_alt(p.d, r) }
+}
+
+/// Whether a shape's properties name a picture.
+priv fn has_picture(d: [u8], r: ArtRecord) -> bool {
+    for k in 0..r.instance {
+        let at = r.a + k * 6
+        if at + 6 > r.b { break }
+        if (u16_at(d, at) & 0x3fff) == 0x0104 && u32_at(d, at + 2) != 0 { return true }
+    }
+    false
+}
+
+/// Whether a group of shapes is a table, which its own shape says.
+priv fn Ppt.is_table(mut p: Ppt, group: ArtRecord) -> bool {
+    let .Some(own) = p.first(group.a, group.b, 0xf004) else { return false }
+    let i = own.a
+    while p.record(mut i, own.b) is .Some(r) {
+        if r.kind != 0xf122 { continue }
+        for k in 0..r.instance {
+            let at = r.a + k * 6
+            if at + 6 > r.b { break }
+            if (u16_at(p.d, at) & 0x3fff) == 0x039f { return (u32_at(p.d, at + 2) & 1) != 0 }
+        }
+    }
+    false
+}
+
+/// Reads a table from its cells' places.
+priv fn Ppt.table(mut p: Ppt, group: ArtRecord) fails { Error } {
+    p.shape()
+    p.flush_list()
+    let before = std.mem.replace(mut p.out, [])
+    let cells: Vec<PptCell> = []
+    let i = group.a
+    p.tabled = true
+    while p.record(mut i, group.b) is .Some(r) {
+        if r.kind != 0xf004 { continue }
+        let k = r.a
+        let at: u64 = 0
+        let line = false
+        while p.record(mut k, r.b) is .Some(x) {
+            if x.kind == 0xf00a { line = x.instance == 20 } else if x.kind == 0xf00f && x.b - x.a >= 16 { at = x.a }
+        }
+        p.walk(r.a, r.b)?
+        let c = PptCell { left: p.signed_at(at), top: p.signed_at(at + 4), right: p.signed_at(at + 8), bottom: p.signed_at(at + 12), blocks: p.close() }
+        // The group itself has no place among its shapes, and lines are the borders.
+        if at != 0 && (!line || c.blocks.len() > 0) { cells.push(c) }
+    }
+    p.tabled = false
+    p.out = before
+    let lefts: Vec<i64> = []
+    let tops: Vec<i64> = []
+    for c in cells { lefts.push(c.left); tops.push(c.top) }
+    ppt_edges(mut lefts)
+    ppt_edges(mut tops)
+    let (cols, rows) = (lefts.len(), tops.len())
+    // Shapes that stand in no grid are no table. This is what their positions may cost.
+    let loose = cols.saturating_mul(rows) > cells.len() * 4 + 64
+    let owner: Vec<u64> = Vec.filled(if loose { 0 } else { cols * rows }, 0)
+    let spans: Vec<(u64, u64)> = []
+    if !loose {
+        for k in 0..cells.len() {
+            let (c, r) = (ppt_edge(lefts, cells[k].left), ppt_edge(tops, cells[k].top))
+            let cs = std.num.max(ppt_edge(lefts, cells[k].right - 7) + 1, c + 1) - c
+            let rs = std.num.max(ppt_edge(tops, cells[k].bottom - 7) + 1, r + 1) - r
+            spans.push((cs, rs))
+            if owner[r * cols + c] != 0 { loose = true; break }
+            owner[r * cols + c] = k + 1
+        }
+    }
+    if loose {
+        for c in move cells { for b in move c.blocks { p.out.push(b) } }
+        return
+    }
+    let g = Grid { spent: p.spent }
+    // Up to which row a cell from above covers each column.
+    let covered: Vec<u64> = Vec.filled(cols, 0)
+    for r in 0..rows {
+        g.next_row()
+        let c: u64 = 0
+        while c < cols {
+            let k = owner[r * cols + c]
+            if covered[c] > r { c += 1; continue }
+            if k == 0 { g.place([], 1, 1)?; c += 1; continue }
+            let (cs, rs) = spans[k - 1]
+            let e = c + 1
+            while e < c + cs && owner[r * cols + e] == 0 && covered[e] <= r { e += 1 }
+            for x in c..e { covered[x] = r + rs }
+            g.place(std.mem.replace(mut cells[k - 1].blocks, []), e - c, rs)?
+            c = e
+        }
+    }
+    p.spent = g.spent
+    let t = g.finish()
+    t.header = header_rows(t, 0)
+    if t.rows.len() > 0 { p.out.push(.Table(t)) }
+    // Text under another cell is not lost.
+    for c in move cells { for b in move c.blocks { p.out.push(b) } }
+}
+
+priv fn Ppt.signed_at(p: Ppt, i: u64) -> i64 { u32_at(p.d, i).to_u32().to_i32().to_i64() }
+
+/// Sorts the edges and leaves one of those that are next to each other.
+priv fn ppt_edges(mut v: Vec<i64>) {
+    v.sort_by { a, b => a.cmp(b) }
+    let n: u64 = 0
+    for i in 0..v.len() { if n == 0 || v[i] - v[n - 1] > 6 { v[n] = v[i]; n += 1 } }
+    v.truncate(n)
+}
+
+/// The number of the last edge that is not after `x`.
+priv fn ppt_edge(v: Vec<i64>, x: i64) -> u64 { let n = v.view_of().partition_point { e => e <= x }; if n == 0 { 0 } else { n - 1 } }
+
+/// Ends a shape that may be a picture.
+priv fn Ppt.picture(mut p: Ppt) {
+    let alt = std.mem.replace(mut p.alt, "")
+    if blank(alt) { return }
+    p.shape()
+    p.flush_list()
+    p.out.push(.Para([.Image { alt, url: "" }]))
+}
+
+priv fn Ppt.flush_list(mut p: Ppt) { flush_list(mut p.out, mut p.list) }
+
+/// Ends a text: its paragraphs become headings, items and paragraphs.
+priv fn Ppt.shape(mut p: Ppt) {
+    let .Some(t) = p.text.take() else { return }
+    p.lists += 1
+    let n = t.units.len()
+    let line: Vec<Inline> = []
+    let linked: Vec<Inline> = []
+    let (pi, ci, li, i) = (0u64, 0u64, 0u64, 0u64)
+    while i < n {
+        while pi < t.paras.len() && t.paras[pi].end <= i { pi += 1 }
+        while ci < t.chars.len() && t.chars[ci].end <= i { ci += 1 }
+        while li < t.links.len() && t.links[li].b <= i { li += 1 }
+        let e = n
+        let para = PptLook {}
+        if pi < t.paras.len() { para = t.paras[pi]; e = std.num.min(e, para.end) }
+        let level = p.level(t.kind, para.depth)
+        let style = level.on
+        let font: u64 = 0xffff
+        if ci < t.chars.len() { let c = t.chars[ci]; style = (style & ~c.set) | c.on; font = c.font.to_u64(); e = std.num.min(e, c.end) }
+        let inside = li < t.links.len() && t.links[li].a <= i
+        if li < t.links.len() { e = std.num.min(e, if inside { t.links[li].b } else { t.links[li].a }) }
+        let j = i
+        while j < e && t.units[j] != 13 && t.units[j] != 11 { j += 1 }
+        if j > i {
+            let s: str = ""
+            push_units(mut s, t.units, i, j)
+            if font < p.fonts.len() && has_symbols(s) { s = symbols(p.fonts[font], s) }
+            if inside { add_clean(mut linked, s, style) } else { add_clean(mut line, s, style) }
+        }
+        let mark: u16 = if j < e { t.units[j] } else { 0 }
+        if mark == 11 { if inside { linked.push(.Break) } else { line.push(.Break) } }
+        if mark != 0 { j += 1 }
+        if inside && linked.len() > 0 && (mark == 13 || j >= t.links[li].b || j >= n) {
+            add_link(mut line, std.mem.replace(mut linked, []), .External, p.urls.get_cloned(t.links[li].id) ?? "")
+        }
+        if mark == 13 || j >= n { p.paragraph(std.mem.replace(mut line, []), t.kind, para, level) }
+        i = j
+    }
+}
+
+/// How the active master shows a level of this kind of text.
+priv fn Ppt.level(p: Ppt, kind: u64, depth: u64) -> PptLook {
+    if p.master < p.masters.len() && kind < 9 && depth < p.masters[p.master].kinds[kind].len() { p.masters[p.master].kinds[kind][depth] } else { PptLook {} }
+}
+
+priv fn Ppt.paragraph(mut p: Ppt, move line: Vec<Inline>, kind: u64, para: PptLook, level: PptLook) {
+    if inlines_empty(line) { p.flush_list(); return }
+    if kind == 0 || kind == 6 {
+        p.flush_list()
+        rebase(mut line, level.on)
+        p.out.push(.Heading { level: 2, anchor: "", content: line })
+        return
+    }
+    let bullet = if para.bullet != 0 { para.bullet } else { level.bullet }
+    if bullet == 2 {
+        add_entry(mut p.list, ListEntry { level: para.depth, list: p.lists, marker: .Bullet, number: 0, label: .None, blocks: [.Para(line)] })
+        return
+    }
+    p.flush_list()
+    p.out.push(.Para(line))
+}
+
+/// Appends UTF-16 units as text.
+priv fn push_units(mut out: str, v: Vec<u16>, a: u64, b: u64) {
+    let i = a
+    while i < b {
+        let c = v[i].to_u32()
+        i += 1
+        if c >= 0xd800 && c < 0xdc00 && i < b && v[i] >= 0xdc00 && v[i] < 0xe000 {
+            c = 0x10000 + ((c - 0xd800) << 10) + (v[i].to_u32() - 0xdc00)
+            i += 1
+        }
+        push_scalar(mut out, c)
+    }
+}
+
+/// Ends a page and returns what is on it.
+priv fn Ppt.close(mut p: Ppt) -> Vec<Block> {
+    p.shape()
+    p.picture()
+    p.flush_list()
+    std.mem.replace(mut p.out, [])
+}
+
+/// Reads the pages that a list names, each with the outline's text for it.
+priv fn Ppt.pages(mut p: Ppt, list: ArtRecord, notes: bool, limits: fcb.doc.Limits) -> Vec<PptPage> fails { Error } {
+    let out: Vec<PptPage> = []
+    let i = list.a
+    let open: Option<(u64, u64)> = .None
+    loop {
+        let r = p.record(mut i, list.b)
+        if r is .Some(x) && x.kind != 0x03f3 {
+            if x.version == 15 { p.walk(x.a, x.b)? } else { p.atom(x) }
+            continue
+        }
+        if open.take() is .Some(o) {
+            if limits.expired() { fail .Late }
+            let id = o.1
+            if p.place(o.0, if notes { PPT_NOTES } else { PPT_SLIDE }) is .Some(part) {
+                if notes { id = if p.first(part.a, part.b, 0x03f1) is .Some(a) { u32_at(p.d, a.a) } else { 0 } }
+                p.walk(part.a, part.b)?
+            }
+            out.push(PptPage { id, blocks: p.close() })
+        }
+        let .Some(x) = r else { break }
+        open = .Some((u32_at(p.d, x.a), u32_at(p.d, x.a + 12)))
+        if notes { continue }
+        p.master = 0
+        if p.place(u32_at(p.d, x.a), PPT_SLIDE) is .Some(part) && p.first(part.a, part.b, 0x03ef) is .Some(a) {
+            let id = u32_at(p.d, a.a + 12)
+            for k in 0..p.masters.len() { if p.masters[k].id == id { p.master = k; break } }
+        }
+    }
+    out
+}
+
+priv fn ppt(mut c: Cfb, limits: fcb.doc.Limits, mut warnings: Vec<str>) -> (Doc, u64) fails { Error } {
+    if c.has("PersistentStorage Directory") || c.has("PP40") { fail .Unsupported("PowerPoint presentations from before PowerPoint 97 can't be read") }
+    let user = c.stream("Current User")? ?? []
+    if u32_at(user, 12) == 0xf3d1_c4df { fail .Encrypted }
+    let d = c.stream("PowerPoint Document")? ?? []
+    let left = d.len().saturating_mul(4)
+    let p = Ppt { d, places: std.BTreeMap.new(), urls: std.BTreeMap.new(), left }
+    let slides: Vec<PptPage> = []
+    let notes: Vec<PptPage> = []
+    let lists: [Option<ArtRecord>; 3] = [.None; 3]
+    let known = false
+    if p.directory(user) is .Some(doc) {
+        let i = doc.a
+        while p.record(mut i, doc.b) is .Some(r) { if r.kind == 0x0ff0 && r.instance < 3 && lists[r.instance] is .None { lists[r.instance] = .Some(r) } }
+        known = i + 8 > doc.b
+        p.read_links(doc)
+        p.read_fonts(doc)
+    }
+    if lists[0] is .Some(list) {
+        p.read_masters(lists[1])
+        slides = p.pages(list, false, limits)?
+        if lists[2] is .Some(l) { notes = p.pages(l, true, limits)? }
+    } else if known {
+        warnings.push("The presentation has no slides.")
+    } else {
+        p.recover(mut slides, mut notes)?
+        if slides.len() + notes.len() == 0 && !p.locked { fail malformed("no slide could be found") }
+        warnings.push("The list of slides is damaged, so text may be missing, out of order or from before the last change.")
+    }
+    if p.locked { fail .Encrypted }
+    if p.left < 8 { warnings.push("The presentation repeats itself, so its end is missing.") }
+    let out = Doc {}
+    let count = slides.len()
+    // Notes name their slide. Those that don't are at the end.
+    let of: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for k in 0..notes.len() { if notes[k].id != 0 && !of.contains(notes[k].id) { of.insert(notes[k].id, k) } }
+    for s in move slides {
+        for b in move s.blocks { out.blocks.push(b) }
+        if s.id == 0 { continue }
+        if of.get_cloned(s.id) is .Some(k) {
+            let said = std.mem.replace(mut notes[k].blocks, [])
+            if said.len() > 0 { out.blocks.push(.Quote(said)) }
+        }
+    }
+    for x in move notes { if x.blocks.len() > 0 { out.blocks.push(.Quote(x.blocks)) } }
+    (out, count)
+}
+
+/// Takes what text there is, in the order of the file.
+priv fn Ppt.recover(mut p: Ppt, mut slides: Vec<PptPage>, mut notes: Vec<PptPage>) fails { Error } {
+    let end = p.d.len()
+    let i: u64 = 0
+    while p.record(mut i, end) is .Some(r) {
+        if r.kind == PPT_NOTES {
+            // Those of the master belong to no slide.
+            if p.first(r.a, r.b, 0x03f1) is .Some(a) && u32_at(p.d, a.a) >= 0x8000_0000 { continue }
+            p.walk(r.a, r.b)?
+            notes.push(PptPage { id: 0, blocks: p.close() })
+        }
+        else if r.kind == 0x2f14 { p.locked = true }
+        else if r.version == 15 && r.kind != PPT_MASTER && r.kind != 0x0fc9 {
+            p.walk(r.a, r.b)?
+            let blocks = p.close()
+            if blocks.len() > 0 { slides.push(PptPage { id: 0, blocks }) }
+        }
+    }
+}

@@ -1,0 +1,193 @@
+/// Word's fields, as DOCX, DOC and RTF write them: an instruction, then the result it last had.
+namespace fcb.office
+
+struct Field {
+    instr: str = ""
+    /// Past the separator, where the result is.
+    result: bool = false
+    content: Vec<Inline> = []
+    /// A check box's state: 0 none, 1 off, 2 on.
+    check: u8 = 0
+}
+
+priv const MAX_FIELDS: u64 = 64
+
+/// The fields open around the current position. Past [[MAX_FIELDS]] they are only counted.
+struct Fields {
+    open: Vec<Field> = []
+    beyond: u64 = 0
+}
+
+fn Fields.begin(mut f: Fields, check: u8) {
+    if f.open.len() >= MAX_FIELDS { f.beyond += 1; return }
+    f.open.push(Field { check })
+}
+
+fn Fields.separate(mut f: Fields) {
+    let n = f.open.len()
+    if f.beyond == 0 && n > 0 { f.open[n - 1].result = true }
+}
+
+/// Whether the text here is an instruction, which does not show.
+@inline fn Fields.hidden(f: Fields) -> bool { f.open.len() > 0 && !f.open[f.open.len() - 1].result }
+
+fn Fields.instruct(mut f: Fields, s: str) {
+    let n = f.open.len()
+    if f.beyond == 0 && n > 0 && f.open[n - 1].instr.len() < 65536 { f.open[n - 1].instr.push(s) }
+}
+
+/// Where content goes now: the innermost result, or `line` outside all fields.
+fn Fields.put(mut f: Fields, mut line: Vec<Inline>, move i: Inline) {
+    let n = f.open.len()
+    if n == 0 { line.push(i) } else if f.open[n - 1].result { f.open[n - 1].content.push(i) }
+}
+
+fn Fields.text(mut f: Fields, mut line: Vec<Inline>, s: str, style: u8) {
+    let n = f.open.len()
+    if n == 0 { add_clean(mut line, s, style) } else if f.open[n - 1].result { add_clean(mut f.open[n - 1].content, s, style) }
+}
+
+/// Text of the document, which is the field's instruction or something that shows.
+fn Fields.show(mut f: Fields, mut line: Vec<Inline>, s: str, style: u8) {
+    if f.hidden() { f.instruct(s) } else { f.text(mut line, s, style) }
+}
+
+fn Fields.end(mut f: Fields, mut line: Vec<Inline>) {
+    if f.beyond > 0 { f.beyond -= 1; return }
+    let .Some(x) = f.open.try_pop() else { return }
+    if x.check != 0 && inlines_empty(x.content) && starts_word(x.instr, "FORMCHECKBOX") {
+        f.put(mut line, .Check { on: x.check == 2 })
+        return
+    }
+    for i in move field_result(x.instr, move x.content) { f.put(mut line, move i) }
+}
+
+/// Ends the paragraph: what open fields already show goes to the line.
+fn Fields.close(mut f: Fields, mut line: Vec<Inline>) {
+    f.beyond = 0
+    let shown = true
+    let open = std.mem.replace(mut f.open, [])
+    for x in move open {
+        if shown { for i in move x.content { line.push(i) } }
+        shown = shown && x.result
+    }
+}
+
+/// Appends source text, cleaned, to the text before it when the style is the same.
+priv fn add_clean(mut out: Vec<Inline>, s: str, style: u8) {
+    let n = out.len()
+    if n > 0 && out[n - 1] is .Text { style: st, .. } && st == style {
+        if out.try_pop() is .Some(last) {
+            match move last {
+                .Text { text, style: st } => { push_clean(mut text, s); out.push(.Text { text, style: st }) },
+                other => out.push(other),
+            }
+        }
+        return
+    }
+    let text = cleaned(s)
+    if text.len() > 0 { out.push(.Text { text, style }) }
+}
+
+/// Whether `s` starts with this word, in any case, after white space and a quote.
+priv fn starts_word(s: str, word: str) -> bool {
+    let d: [u8] = s
+    let i = skip_ws(d, 0, d.len())
+    if i < d.len() && d[i] == '"' { i += 1 }
+    i + word.len() <= d.len() && same_word(d[i..(i + word.len())], word)
+}
+
+priv fn field_result(instr: str, move content: Vec<Inline>) -> Vec<Inline> {
+    if inlines_empty(content) { return content }
+    if starts_word(instr, "EMBED") {
+        // Its picture says nothing, but what kind of object it is does.
+        let v = field_tokens(instr)
+        if v.len() > 1 && v[1].switch == 0 && content.len() == 1 && content[0] is .Image { alt, url } && alt.len() == 0 && url.len() == 0 {
+            return [.Image { alt: "Embedded object: ${v[1].text}", url: "" }]
+        }
+        return content
+    }
+    let .Some(t) = link_target(instr) else { return content }
+    let out: Vec<Inline> = []
+    out.push(.Link { content, to: t.0, url: t.1 })
+    out
+}
+
+struct Token {
+    text: str
+    /// The switch's letter in lower case, or 0 for a word.
+    switch: u32
+}
+
+/// The words, quoted texts and switches of an instruction.
+priv fn field_tokens(s: str) -> Vec<Token> {
+    let d: [u8] = s
+    let out: Vec<Token> = []
+    let i = skip_ws(d, 0, d.len())
+    while i < d.len() {
+        if d[i] == '"' {
+            let word: str = ""
+            i += 1
+            let from = i
+            while i < d.len() && d[i] != '"' {
+                if d[i] == '\\' {
+                    if i + 1 >= d.len() { word.push(s[from..i]); from = d.len(); i = d.len(); break }
+                    if d[i + 1] == '"' || d[i + 1] == '\\' {
+                        word.push(s[from..i])
+                        word.push(if d[i + 1] == '"' { "\"" } else { "\\" })
+                        i += 2
+                        from = i
+                        continue
+                    }
+                }
+                i += 1
+            }
+            word.push(s[from..i])
+            i = std.num.min(i + 1, d.len())
+            out.push(Token { text: word, switch: 0 })
+        } else if d[i] == '\\' {
+            i += 1
+            if i < d.len() {
+                let c = scalar(d, i)
+                out.push(Token { text: "", switch: if c.to_u32() < 0x80 { std.text.ascii_lower(c.to_u8()).to_u32() } else { c.to_u32() } })
+                i += c >> 32
+            }
+        } else {
+            let e = i
+            while e < d.len() && !is_space(scalar(d, e).to_u32()) { e += scalar(d, e) >> 32 }
+            e = std.num.min(e, d.len())
+            out.push(Token { text: own(s[i..e]), switch: 0 })
+            i = e
+        }
+        i = skip_ws(d, i, d.len())
+    }
+    out
+}
+
+/// Where a HYPERLINK field goes.
+priv fn link_target(instr: str) -> Option<(To, str)> {
+    if !starts_word(instr, "HYPERLINK") { return .None }
+    let v = field_tokens(instr)
+    if v.len() == 0 || !same_word(v[0].text, "HYPERLINK") { return .None }
+    let url: str = ""
+    let frag: str = ""
+    let i: u64 = 1
+    while i < v.len() {
+        let s = v[i].switch
+        if s == 0 {
+            if url.len() == 0 { url = own(trimmed(v[i].text)) }
+        } else if (s == 'l' || s == 'o' || s == 't') && i + 1 < v.len() && v[i + 1].switch == 0 {
+            i += 1
+            if s == 'l' && !blank(v[i].text) { frag = own(trimmed(v[i].text)) }
+        }
+        i += 1
+    }
+    if url.len() == 0 { return if frag.len() == 0 { .None } else { .Some((To.Anchor, frag)) } }
+    .Some(classified(if frag.len() > 0 { "$url#$frag" } else { url }))
+}
+
+/// Tells an address on the web, a file next to the document and a place inside it apart.
+priv fn classified(move url: str) -> (To, str) {
+    if url.starts_with("#") { return (To.Anchor, own(url[1..])) }
+    (if is_absolute_uri(url) { To.External } else { To.Relative }, url)
+}

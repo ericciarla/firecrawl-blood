@@ -1,0 +1,109 @@
+/// Tables whose rows only say where each cell ends, as RTF and DOC write them.
+namespace fcb.office
+
+/// How a cell merges with its neighbours, and where it ends, in twentieths of a point.
+@derive(Copy)
+struct CellProp {
+    first: bool = false
+    follows: bool = false
+    top: bool = false
+    below: bool = false
+    right: i64 = 0
+}
+
+struct EdgeCell { blocks: Vec<Block>, prop: CellProp }
+
+struct EdgeRow { cells: Vec<EdgeCell>, header: bool = false }
+
+/// Edges closer than this are the same one.
+priv const EDGE_SLACK: i64 = 10
+
+/// A cell that later rows may continue: its columns and where it is.
+@derive(Copy)
+struct Chain { l: u64, r: u64, row: u64, cell: u64 }
+
+struct Placed { blocks: Vec<Block>, l: u64, r: u64, rows: u64 = 1, covered: bool }
+
+/// Lays the rows out on the columns that all their edges make together. `spent` counts the
+/// positions of all tables so far.
+priv fn edge_table(move rows: Vec<EdgeRow>, mut spent: u64) -> Option<Table> fails { Error } {
+    let header: u64 = 0
+    while header < rows.len() && rows[header].header { header += 1 }
+    let edges: Vec<i64> = []
+    for i in 0..rows.len() {
+        let last = std.i64.MIN
+        for j in 0..rows[i].cells.len() {
+            let at = rows[i].cells[j].prop.right
+            if at <= last { at = last + 1; rows[i].cells[j].prop.right = at }
+            last = at
+            edges.push(at)
+        }
+    }
+    edges.sort()
+    let ends: Vec<i64> = []
+    for e in edges { if ends.len() == 0 || e - ends[ends.len() - 1] > EDGE_SLACK { ends.push(e) } }
+    let placed: Vec<Vec<Placed>> = []
+    let above: Vec<Chain> = []
+    for row in move rows {
+        let line: Vec<Placed> = []
+        let chains: Vec<Chain> = []
+        let col: u64 = 0
+        let merging = false
+        // Both lists are in the order of their columns.
+        let k: u64 = 0
+        for c in move row.cells {
+            let end = ends.view_of().partition_point { e => e < c.prop.right - EDGE_SLACK } + 1
+            if merging && c.prop.follows {
+                let i = line.len() - 1
+                for b in move c.blocks { line[i].blocks.push(b) }
+                line[i].r = std.num.max(end, line[i].l + 1)
+                col = line[i].r
+                continue
+            }
+            close_chain(mut line, above, mut k, mut chains, mut placed)
+            merging = c.prop.first
+            let r = std.num.max(end, col + 1)
+            line.push(Placed { blocks: c.blocks, l: col, r, rows: if c.prop.top { 2 } else { 1 }, covered: c.prop.below })
+            col = r
+        }
+        close_chain(mut line, above, mut k, mut chains, mut placed)
+        placed.push(line)
+        above = chains
+    }
+    let g = Grid { spent }
+    for row in move placed {
+        g.next_row()
+        for p in move row {
+            if p.covered { for _ in p.l..p.r { g.covered() } }
+            else { g.place(p.blocks, p.r - p.l, p.rows)? }
+        }
+    }
+    spent = g.spent
+    let t = g.finish()
+    if t.rows.len() == 0 { return .None }
+    t.header = header_rows(t, header)
+    .Some(t)
+}
+
+/// Settles the last cell of the row being read, now that its width is known: it may start a
+/// chain of cells merged downwards, or go on with one from the row above.
+priv fn close_chain(mut line: Vec<Placed>, above: Vec<Chain>, mut k: u64, mut chains: Vec<Chain>, mut placed: Vec<Vec<Placed>>) {
+    if line.len() == 0 { return }
+    let i = line.len() - 1
+    let l = line[i].l
+    let r = line[i].r
+    let top = line[i].rows == 2
+    line[i].rows = 1
+    if line[i].covered {
+        while k < above.len() && above[k].l < l { k += 1 }
+        if k < above.len() && above[k].l == l && above[k].r == r {
+            let c = above[k]
+            placed[c.row][c.cell].rows += 1
+            chains.push(c)
+            return
+        }
+        // Nothing to go on with, so what it holds shows.
+        line[i].covered = false
+    }
+    if top { chains.push(Chain { l, r, row: placed.len(), cell: i }) }
+}

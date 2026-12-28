@@ -1,0 +1,644 @@
+/// XML as an arena of nodes in document order, with names resolved to integers. DTDs are skipped
+/// and no entity they define is expanded, so nothing here can fetch a file or grow the text.
+namespace fcb.office
+
+/// One element or text. An element's subtree is the nodes after it up to `end`.
+@derive(Copy)
+struct Node {
+    /// Zero for text, else the namespace in the top 8 bits and a hash of the local name below.
+    key: u64
+    end: u32
+    /// Text: where it starts and ends. Element: its first attribute and how many it has.
+    a: u32
+    b: u32
+}
+
+@derive(Copy)
+struct Attr {
+    key: u64
+    a: u32
+    b: u32
+}
+
+struct Xml {
+    src: str
+    /// Text that had to be decoded. Offsets from `src.len()` on point here.
+    extra: str
+    nodes: Vec<Node>
+    attrs: Vec<Attr>
+}
+
+@derive(Copy)
+struct Bind { prefix: u64, ns: u64, depth: u64 }
+
+priv const LOCAL: u64 = 0x00ff_ffff_ffff_ffff
+priv const FNV: u64 = 0xcbf2_9ce4_8422_2325
+priv const PRIME: u64 = 0x0000_0100_0000_01b3
+
+@inline priv fn step(h: u64, c: u8) -> u64 { (h ^ c.to_u64()).wrapping_mul(PRIME) }
+
+priv fn hash_from(h: u64, s: [u8]) -> u64 {
+    let k = h
+    for c in s { k = step(k, c) }
+    k
+}
+
+/// The key of a name in a namespace.
+priv fn q(ns: u64, name: str) -> u64 { (ns << 56) | (hash_from(FNV, name) & LOCAL) }
+
+/// The hash of a namespace or relationship type, with the ISO strict spelling folded into the
+/// transitional one: `purl.oclc.org/ooxml/F/T` is `schemas.openxmlformats.org/F/2006/T`.
+priv fn uri(s: [u8]) -> u64 {
+    let strict: [u8] = "http://purl.oclc.org/ooxml/"
+    if s.len() <= strict.len() || !std.bytes.starts_with(s, strict) { return hash_from(FNV, s) }
+    let h = hash_from(FNV, "http://schemas.openxmlformats.org/")
+    let i = strict.len()
+    while i < s.len() && s[i] != '/' { h = step(h, s[i]); i += 1 }
+    hash_from(hash_from(h, "/2006"), s[i..])
+}
+
+priv const NS_W: u64 = 1
+priv const NS_R: u64 = 2
+priv const NS_A: u64 = 3
+priv const NS_PIC: u64 = 4
+priv const NS_WP: u64 = 5
+priv const NS_MC: u64 = 6
+priv const NS_CHART: u64 = 7
+priv const NS_DGM: u64 = 8
+priv const NS_P: u64 = 9
+priv const NS_S: u64 = 10
+priv const NS_RELS: u64 = 11
+priv const NS_OFFICE: u64 = 12
+priv const NS_TEXT: u64 = 13
+priv const NS_TABLE: u64 = 14
+priv const NS_DRAW: u64 = 15
+priv const NS_STYLE: u64 = 16
+priv const NS_FO: u64 = 17
+priv const NS_PRES: u64 = 18
+priv const NS_MANIFEST: u64 = 19
+priv const NS_XLINK: u64 = 20
+priv const NS_XML: u64 = 21
+priv const NS_SVG: u64 = 22
+priv const NS_FORM: u64 = 23
+priv const NS_VML: u64 = 24
+priv const NS_O: u64 = 25
+priv const NS_X: u64 = 26
+priv const NS_WPS: u64 = 27
+priv const NS_WPG: u64 = 28
+priv const NS_A14: u64 = 29
+priv const NS_M: u64 = 30
+priv const NS_MATHML: u64 = 31
+priv const NS_XHTML: u64 = 32
+priv const NS_DC: u64 = 33
+priv const NS_DCTERMS: u64 = 34
+priv const NS_CORE: u64 = 35
+priv const NS_META: u64 = 36
+priv const NS_OPF: u64 = 37
+priv const NS_OPS: u64 = 38
+priv const NS_CONTAINER: u64 = 39
+priv const NS_NCX: u64 = 40
+priv const NS_EXT: u64 = 41
+priv const NS_W14: u64 = 42
+priv const NS_NUMBER: u64 = 43
+priv const NS_CHARTML: u64 = 44
+/// Any namespace not listed.
+priv const NS_OTHER: u64 = 63
+
+/// The hash of each namespace, at its number.
+priv const NS_URIS: [u64; 45] = [
+    0
+    uri("http://schemas.openxmlformats.org/wordprocessingml/2006/main")
+    uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships")
+    uri("http://schemas.openxmlformats.org/drawingml/2006/main")
+    uri("http://schemas.openxmlformats.org/drawingml/2006/picture")
+    uri("http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing")
+    uri("http://schemas.openxmlformats.org/markup-compatibility/2006")
+    uri("http://schemas.openxmlformats.org/drawingml/2006/chart")
+    uri("http://schemas.openxmlformats.org/drawingml/2006/diagram")
+    uri("http://schemas.openxmlformats.org/presentationml/2006/main")
+    uri("http://schemas.openxmlformats.org/spreadsheetml/2006/main")
+    uri("http://schemas.openxmlformats.org/package/2006/relationships")
+    uri("urn:oasis:names:tc:opendocument:xmlns:office:1.0")
+    uri("urn:oasis:names:tc:opendocument:xmlns:text:1.0")
+    uri("urn:oasis:names:tc:opendocument:xmlns:table:1.0")
+    uri("urn:oasis:names:tc:opendocument:xmlns:drawing:1.0")
+    uri("urn:oasis:names:tc:opendocument:xmlns:style:1.0")
+    uri("urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0")
+    uri("urn:oasis:names:tc:opendocument:xmlns:presentation:1.0")
+    uri("urn:oasis:names:tc:opendocument:xmlns:manifest:1.0")
+    uri("http://www.w3.org/1999/xlink")
+    uri("http://www.w3.org/XML/1998/namespace")
+    uri("urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0")
+    uri("urn:oasis:names:tc:opendocument:xmlns:form:1.0")
+    uri("urn:schemas-microsoft-com:vml")
+    uri("urn:schemas-microsoft-com:office:office")
+    uri("urn:schemas-microsoft-com:office:excel")
+    uri("http://schemas.microsoft.com/office/word/2010/wordprocessingShape")
+    uri("http://schemas.microsoft.com/office/word/2010/wordprocessingGroup")
+    uri("http://schemas.microsoft.com/office/drawing/2010/main")
+    uri("http://schemas.openxmlformats.org/officeDocument/2006/math")
+    uri("http://www.w3.org/1998/Math/MathML")
+    uri("http://www.w3.org/1999/xhtml")
+    uri("http://purl.org/dc/elements/1.1/")
+    uri("http://purl.org/dc/terms/")
+    uri("http://schemas.openxmlformats.org/package/2006/metadata/core-properties")
+    uri("urn:oasis:names:tc:opendocument:xmlns:meta:1.0")
+    uri("http://www.idpf.org/2007/opf")
+    uri("http://www.idpf.org/2007/ops")
+    uri("urn:oasis:names:tc:opendocument:xmlns:container")
+    uri("http://www.daisy.org/z3986/2005/ncx/")
+    uri("http://schemas.openxmlformats.org/officeDocument/2006/extended-properties")
+    uri("http://schemas.microsoft.com/office/word/2010/wordml")
+    uri("urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0")
+    uri("urn:oasis:names:tc:opendocument:xmlns:chart:1.0")
+]
+
+priv fn ns_of(u: [u8]) -> u64 {
+    if u.len() == 0 { return 0 }
+    let h = uri(u)
+    for i in 1..NS_URIS.len() { if NS_URIS[i] == h { return i } }
+    NS_OTHER
+}
+
+priv const K_CHOICE: u64 = q(NS_MC, "Choice")
+priv const K_REQUIRES: u64 = q(0, "Requires")
+priv const P_XMLNS: u64 = hash_from(FNV, "xmlns")
+priv const P_XML: u64 = hash_from(FNV, "xml")
+
+/// The length of `d` that a tag's name, an attribute's name or a space may not contain.
+@inline priv fn ends_name(c: u8) -> bool { c <= ' ' || c == '>' || c == '/' || c == '=' }
+
+@inline priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// XML text as UTF-8, from its byte order mark or its declaration.
+priv fn xml_text(move b: Vec<u8>) -> str {
+    let n = b.len()
+    if n >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { return std.text.from_utf8_lossy(b.view_of()[3..]) }
+    if n >= 2 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff)) { return fcb.charset.text(move b, "") }
+    if n >= 4 && b[0] == '<' && b[1] == 0 { return fcb.charset.text(move b, "text/xml; charset=utf-16le") }
+    if n >= 4 && b[0] == 0 && b[1] == '<' { return fcb.charset.text(move b, "text/xml; charset=utf-16be") }
+    if n >= 5 && std.bytes.starts_with(b, "<?xml") {
+        let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(b.view_of()[..std.num.min(n, 200)]))
+        let at = head.find("encoding") ?? head.len()
+        let stop = head.find("?>") ?? head.len()
+        if at < stop && !head.contains("utf-8") { return fcb.charset.text(move b, "text/xml") }
+    }
+    std.bytes.Bytes.from_vec(move b).into_str_lossy()
+}
+
+struct Scan {
+    nodes: Vec<Node>
+    attrs: Vec<Attr>
+    extra: std.bytes.Bytes
+    binds: Vec<Bind>
+    /// The prefix of each attribute of the open tag, as a hash; zero for none.
+    prefixes: Vec<u64>
+    memo_key: [u64; 16] = [0; 16]
+    memo_ns: [u64; 16] = [0; 16]
+}
+
+fn Scan.ns(mut s: Scan, prefix: u64) -> u64 {
+    let slot = prefix & 15
+    if s.memo_key[slot] == prefix && prefix != 0 { return s.memo_ns[slot] }
+    let ns: u64 = if prefix == P_XML { NS_XML } else { 0 }
+    let i = s.binds.len()
+    while i > 0 {
+        i -= 1
+        if s.binds[i].prefix == prefix { ns = s.binds[i].ns; break }
+    }
+    s.memo_key[slot] = prefix
+    s.memo_ns[slot] = ns
+    ns
+}
+
+/// Bindings changed, so nothing remembered holds.
+fn Scan.forget(mut s: Scan) { s.memo_key = [0; 16] }
+
+/// What a character or entity reference stands for: the text between `&` and `;`.
+priv fn entity(name: [u8]) -> u32 {
+    let n = name.len()
+    if n >= 2 && name[0] == '#' {
+        let c: u64 = 0
+        let hex = name[1] == 'x' || name[1] == 'X'
+        let i: u64 = if hex { 2 } else { 1 }
+        if i == n { return 0 }
+        while i < n {
+            let b = name[i]
+            let v: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+                else if hex && b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+                else if hex && b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+                else { return 0 }
+            c = c * (if hex { 16 } else { 10 }) + v
+            if c > 0x10ffff { return 0 }
+            i += 1
+        }
+        return if c >= 0xd800 && c < 0xe000 { 0 } else { c.to_u32() }
+    }
+    for e in ENTITIES { if std.bytes.eq(e.0, name) { return e.1 } }
+    for i in 0..LATIN_NAMES.len() { if std.bytes.eq(LATIN_NAMES[i], name) { return 0xa0 + i.to_u32() } }
+    0
+}
+
+/// The names HTML 4 gives U+00A0 to U+00FF, in order, and its others.
+priv const LATIN_NAMES: [str; 96] = [
+    "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf", "laquo", "not", "shy", "reg", "macr", "deg"
+    "plusmn", "sup2", "sup3", "acute", "micro", "para", "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest"
+    "Agrave", "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute", "Ecirc", "Euml", "Igrave", "Iacute"
+    "Icirc", "Iuml", "ETH", "Ntilde", "Ograve", "Oacute", "Ocirc", "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml"
+    "Yacute", "THORN", "szlig", "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil", "egrave", "eacute", "ecirc"
+    "euml", "igrave", "iacute", "icirc", "iuml", "eth", "ntilde", "ograve", "oacute", "ocirc", "otilde", "ouml", "divide", "oslash"
+    "ugrave", "uacute", "ucirc", "uuml", "yacute", "thorn", "yuml"
+]
+
+priv const ENTITIES: [(str, u32); 157] = [
+    ("OElig", 0x152), ("oelig", 0x153), ("Scaron", 0x160), ("scaron", 0x161), ("Yuml", 0x178), ("fnof", 0x192), ("circ", 0x2c6)
+    ("tilde", 0x2dc), ("Alpha", 0x391), ("Beta", 0x392), ("Gamma", 0x393), ("Delta", 0x394), ("Epsilon", 0x395), ("Zeta", 0x396)
+    ("Eta", 0x397), ("Theta", 0x398), ("Iota", 0x399), ("Kappa", 0x39a), ("Lambda", 0x39b), ("Mu", 0x39c), ("Nu", 0x39d), ("Xi", 0x39e)
+    ("Omicron", 0x39f), ("Pi", 0x3a0), ("Rho", 0x3a1), ("Sigma", 0x3a3), ("Tau", 0x3a4), ("Upsilon", 0x3a5), ("Phi", 0x3a6), ("Chi", 0x3a7)
+    ("Psi", 0x3a8), ("Omega", 0x3a9), ("alpha", 0x3b1), ("beta", 0x3b2), ("gamma", 0x3b3), ("delta", 0x3b4), ("epsilon", 0x3b5)
+    ("zeta", 0x3b6), ("eta", 0x3b7), ("theta", 0x3b8), ("iota", 0x3b9), ("kappa", 0x3ba), ("lambda", 0x3bb), ("mu", 0x3bc), ("nu", 0x3bd)
+    ("xi", 0x3be), ("omicron", 0x3bf), ("pi", 0x3c0), ("rho", 0x3c1), ("sigmaf", 0x3c2), ("sigma", 0x3c3), ("tau", 0x3c4)
+    ("upsilon", 0x3c5), ("phi", 0x3c6), ("chi", 0x3c7), ("psi", 0x3c8), ("omega", 0x3c9), ("thetasym", 0x3d1), ("upsih", 0x3d2)
+    ("piv", 0x3d6), ("ensp", 0x2002), ("emsp", 0x2003), ("thinsp", 0x2009), ("zwnj", 0x200c), ("zwj", 0x200d), ("lrm", 0x200e)
+    ("rlm", 0x200f), ("ndash", 0x2013), ("mdash", 0x2014), ("lsquo", 0x2018), ("rsquo", 0x2019), ("sbquo", 0x201a), ("ldquo", 0x201c)
+    ("rdquo", 0x201d), ("bdquo", 0x201e), ("dagger", 0x2020), ("Dagger", 0x2021), ("bull", 0x2022), ("hellip", 0x2026), ("permil", 0x2030)
+    ("prime", 0x2032), ("Prime", 0x2033), ("lsaquo", 0x2039), ("rsaquo", 0x203a), ("oline", 0x203e), ("frasl", 0x2044), ("euro", 0x20ac)
+    ("image", 0x2111), ("weierp", 0x2118), ("real", 0x211c), ("trade", 0x2122), ("alefsym", 0x2135), ("larr", 0x2190), ("uarr", 0x2191)
+    ("rarr", 0x2192), ("darr", 0x2193), ("harr", 0x2194), ("crarr", 0x21b5), ("lArr", 0x21d0), ("uArr", 0x21d1), ("rArr", 0x21d2)
+    ("dArr", 0x21d3), ("hArr", 0x21d4), ("forall", 0x2200), ("part", 0x2202), ("exist", 0x2203), ("empty", 0x2205), ("nabla", 0x2207)
+    ("isin", 0x2208), ("notin", 0x2209), ("ni", 0x220b), ("prod", 0x220f), ("sum", 0x2211), ("minus", 0x2212), ("lowast", 0x2217)
+    ("radic", 0x221a), ("prop", 0x221d), ("infin", 0x221e), ("ang", 0x2220), ("and", 0x2227), ("or", 0x2228), ("cap", 0x2229)
+    ("cup", 0x222a), ("int", 0x222b), ("there4", 0x2234), ("sim", 0x223c), ("cong", 0x2245), ("asymp", 0x2248), ("ne", 0x2260)
+    ("equiv", 0x2261), ("le", 0x2264), ("ge", 0x2265), ("sub", 0x2282), ("sup", 0x2283), ("nsub", 0x2284), ("sube", 0x2286)
+    ("supe", 0x2287), ("oplus", 0x2295), ("otimes", 0x2297), ("perp", 0x22a5), ("sdot", 0x22c5), ("lceil", 0x2308), ("rceil", 0x2309)
+    ("lfloor", 0x230a), ("rfloor", 0x230b), ("lang", 0x2329), ("rang", 0x232a), ("loz", 0x25ca), ("spades", 0x2660), ("clubs", 0x2663)
+    ("hearts", 0x2665), ("diams", 0x2666), ("amp", 0x26), ("lt", 0x3c), ("gt", 0x3e), ("apos", 0x27), ("quot", 0x22)
+]
+
+/// Appends `d[a..b]` with its references replaced; in an attribute, line breaks become spaces.
+priv fn decode_into(d: [u8], a: u64, b: u64, attr: bool, mut out: std.bytes.Bytes) {
+    let i = a
+    while i < b {
+        let e = std.bytes.find_byte(d, i, b, '&')
+        if attr { for j in i..e { let c = d[j]; out.push_byte(if c == '\n' || c == '\t' || c == '\r' { ' ' } else { c }) } }
+        else { out.push_bytes(d[i..e]) }
+        if e == b { return }
+        let stop = std.num.min(b, e + 34)
+        let end = std.bytes.find_byte(d, e, stop, ';')
+        let c: u32 = if end < stop { entity(d[(e + 1)..end]) } else { 0 }
+        if c == 0 { out.push_byte('&'); i = e + 1; continue }
+        out.push_scalar(c)
+        i = end + 1
+    }
+}
+
+/// Where `needle` next starts in `d` from `from`, or the length.
+priv fn find_seq(d: [u8], from: u64, needle: [u8]) -> u64 {
+    let i = from
+    loop {
+        i = if i < d.len() { std.bytes.find_byte(d, i, d.len(), needle[0]) } else { d.len() }
+        if i + needle.len() > d.len() { return d.len() }
+        if std.bytes.eq(d[i..(i + needle.len())], needle) { return i }
+        i += 1
+    }
+}
+
+/// Past a markup declaration that starts at `i`: a DTD, with its internal subset.
+priv fn past_declaration(d: [u8], i: u64) -> u64 {
+    let at = i
+    let depth: u64 = 0
+    let quote: u8 = 0
+    while at < d.len() {
+        let c = d[at]
+        at += 1
+        if quote != 0 { if c == quote { quote = 0 }; continue }
+        if c == '"' || c == '\'' { if depth > 0 || c == '"' { quote = c } }
+        else if c == '[' { depth += 1 }
+        else if c == ']' { if depth > 0 { depth -= 1 } }
+        else if c == '>' && depth == 0 { return at }
+    }
+    at
+}
+
+/// The document as a tree under a nameless root, node 0. Bad markup is repaired; only a
+/// document that is no XML at all, or that crosses a limit, fails.
+fn Xml.parse(move b: Vec<u8>) -> Xml fails { Error } {
+    Xml.parse_text(xml_text(move b))?
+}
+
+fn Xml.parse_text(move src: str) -> Xml fails { Error } {
+    if src.len() > 0x7000_0000 { fail too_big("max_xml_bytes", "an XML part is over 1.8 GB") }
+    let d: [u8] = src
+    let n = d.len()
+    let s = Scan {
+        nodes: Vec.with_capacity(n / 40 + 16), attrs: Vec.with_capacity(n / 60 + 16)
+        extra: std.bytes.Bytes.new(), binds: [], prefixes: []
+    }
+    s.nodes.push(Node { key: NS_OTHER << 56, end: 0, a: 0, b: 0 })
+    // The open elements, and the raw hash of each one's name.
+    let open: Vec<u32> = []
+    let names: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        if d[i] != '<' {
+            i = read_text(d, i, mut s)
+            if s.nodes.len() > MAX_XML_NODES { fail too_big("max_xml_nodes", "a part exceeds $MAX_XML_NODES XML nodes") }
+            continue
+        }
+        if i + 1 >= n { break }
+        let c = d[i + 1]
+        if c == '?' {
+            i = std.num.min(n, find_seq(d, i + 2, "?>") + 2)
+            continue
+        }
+        if c == '!' {
+            if i + 9 <= n && std.bytes.eq(d[i..(i + 9)], "<![CDATA[") {
+                i = read_text(d, i, mut s)
+                if s.nodes.len() > MAX_XML_NODES { fail too_big("max_xml_nodes", "a part exceeds $MAX_XML_NODES XML nodes") }
+            }
+            else if i + 4 <= n && d[i + 2] == '-' && d[i + 3] == '-' { i = std.num.min(n, find_seq(d, i + 4, "-->") + 3) }
+            else { i = past_declaration(d, i + 2) }
+            continue
+        }
+        if c == '/' {
+            let h = FNV
+            i += 2
+            while i < n && !ends_name(d[i]) { h = step(h, d[i]); i += 1 }
+            i = std.num.min(n, std.bytes.find_byte(d, i, n, '>') + 1)
+            // A stray end tag closes nothing; a late one closes what was left open inside it.
+            let k = names.len()
+            while k > 0 && names[k - 1] != h { k -= 1 }
+            if k > 0 { close(mut s, mut open, mut names, k - 1) }
+            continue
+        }
+        let start = i + 1
+        let h = FNV
+        let whole = FNV
+        let prefix: u64 = 0
+        i = start
+        while i < n {
+            let x = d[i]
+            if ends_name(x) { break }
+            whole = step(whole, x)
+            if x == ':' && prefix == 0 { prefix = h; h = FNV } else { h = step(h, x) }
+            i += 1
+        }
+        if i == start { i = read_text(d, start, mut s); continue }
+        let first = s.attrs.len()
+        s.prefixes.clear()
+        let empty = false
+        let bound = false
+        let needs_ns: view str = ""
+        loop {
+            while i < n && is_ws(d[i]) { i += 1 }
+            if i >= n { break }
+            if d[i] == '>' { i += 1; break }
+            if d[i] == '/' { empty = i + 1 < n && d[i + 1] == '>'; i += 1; if empty { i += 1; break }; continue }
+            let p: u64 = 0
+            let k = FNV
+            let at = i
+            while i < n {
+                let x = d[i]
+                if ends_name(x) { break }
+                if x == ':' && p == 0 { p = k; k = FNV } else { k = step(k, x) }
+                i += 1
+            }
+            if i == at { i += 1; continue }
+            while i < n && is_ws(d[i]) { i += 1 }
+            let va = i
+            let vb = i
+            if i < n && d[i] == '=' {
+                i += 1
+                while i < n && is_ws(d[i]) { i += 1 }
+                if i < n && (d[i] == '"' || d[i] == '\'') {
+                    va = i + 1
+                    vb = std.bytes.find_byte(d, va, n, d[i])
+                    i = std.num.min(n, vb + 1)
+                } else {
+                    va = i
+                    while i < n && !is_ws(d[i]) && d[i] != '>' { i += 1 }
+                    vb = i
+                }
+            }
+            if p == P_XMLNS || (p == 0 && k == P_XMLNS) {
+                s.binds.push(Bind { prefix: if p == 0 { 0 } else { k }, ns: ns_of(d[va..vb]), depth: open.len() + 1 })
+                if s.binds.len() > 100_000 { fail too_big("max_xml_nodes", "a part binds too many namespaces") }
+                bound = true
+                continue
+            }
+            if p == 0 && k == hash_from(FNV, "Requires") { needs_ns = src[va..vb] }
+            let (a, z) = attr_value(d, va, vb, mut s)
+            s.attrs.push(Attr { key: k & LOCAL, a, b: z })
+            s.prefixes.push(p)
+        }
+        if bound { s.forget() }
+        for j in 0..s.prefixes.len() {
+            let p = s.prefixes[j]
+            if p != 0 { let ns = s.ns(p); s.attrs[first + j].key = (ns << 56) | s.attrs[first + j].key }
+        }
+        let key = (s.ns(prefix) << 56) | (h & LOCAL)
+        if key == K_CHOICE {
+            // What a branch requires is a list of prefixes, which only have a meaning here.
+            let mask: u64 = 0
+            for w in needs_ns.words_views() { mask = mask | (1u64 << s.ns(hash_from(FNV, w))) }
+            for j in first..s.attrs.len() {
+                if s.attrs[j].key == K_REQUIRES { s.attrs[j].a = mask.to_u32(); s.attrs[j].b = (mask >> 32).to_u32() }
+            }
+        }
+        let id = s.nodes.len()
+        if id > MAX_XML_NODES { fail too_big("max_xml_nodes", "a part exceeds $MAX_XML_NODES XML nodes") }
+        s.nodes.push(Node { key, end: (id + 1).to_u32(), a: first.to_u32(), b: (s.attrs.len() - first).to_u32() })
+        if empty {
+            if bound { unbind(mut s, open.len()) }
+            continue
+        }
+        if open.len() >= MAX_XML_DEPTH { fail too_big("max_xml_depth", "elements nest deeper than $MAX_XML_DEPTH") }
+        open.push(id.to_u32())
+        names.push(whole)
+    }
+    close(mut s, mut open, mut names, 0)
+    s.nodes[0].end = s.nodes.len().to_u32()
+    if s.nodes.len() < 2 { fail malformed("an XML part has no content") }
+    let extra = s.extra.into_str_lossy()
+    Xml { src, extra, nodes: s.nodes, attrs: s.attrs }
+}
+
+/// Closes open elements until `keep` are left.
+priv fn close(mut s: Scan, mut open: Vec<u32>, mut names: Vec<u64>, keep: u64) {
+    let end = s.nodes.len().to_u32()
+    while open.len() > keep {
+        let .Some(e) = open.try_pop() else { return }
+        s.nodes[e.to_u64()].end = end
+    }
+    names.truncate(keep)
+    unbind(mut s, keep)
+}
+
+/// Drops the bindings of elements deeper than `depth`.
+priv fn unbind(mut s: Scan, depth: u64) {
+    let had = s.binds.len()
+    while s.binds.len() > 0 && s.binds[s.binds.len() - 1].depth > depth { s.binds.truncate(s.binds.len() - 1) }
+    if s.binds.len() != had { s.forget() }
+}
+
+priv fn attr_value(d: [u8], a: u64, b: u64, mut s: Scan) -> (u32, u32) {
+    let plain = true
+    for i in a..b { let c = d[i]; if c == '&' || c < ' ' { plain = false; break } }
+    if plain { return (a.to_u32(), b.to_u32()) }
+    let from = d.len() + s.extra.len()
+    decode_into(d, a, b, true, mut s.extra)
+    (from.to_u32(), (d.len() + s.extra.len()).to_u32())
+}
+
+/// Reads one run of text from `i`: characters, references and CDATA, across comments. Returns
+/// where the next tag starts.
+priv fn read_text(d: [u8], i: u64, mut s: Scan) -> u64 {
+    let n = d.len()
+    let end = std.bytes.find_byte2(d, i, n, '<', '&')
+    // Nearly all text ends at a tag and has nothing to decode.
+    if (end == n || (d[end] == '<' && end + 1 < n && d[end + 1] != '!')) && end > i {
+        s.nodes.push(Node { key: 0, end: (s.nodes.len() + 1).to_u32(), a: i.to_u32(), b: end.to_u32() })
+        return end
+    }
+    let from = n + s.extra.len()
+    let at = i
+    let first = true
+    while at < n {
+        if d[at] == '<' && !first {
+            if at + 9 <= n && std.bytes.eq(d[at..(at + 9)], "<![CDATA[") { }
+            else if at + 4 <= n && std.bytes.eq(d[at..(at + 4)], "<!--") {
+                at = std.num.min(n, find_seq(d, at + 4, "-->") + 3)
+                continue
+            }
+            else { break }
+        }
+        first = false
+        if at + 9 <= n && std.bytes.eq(d[at..(at + 9)], "<![CDATA[") {
+            let stop = find_seq(d, at + 9, "]]>")
+            s.extra.push_bytes(d[(at + 9)..stop])
+            at = std.num.min(n, stop + 3)
+            continue
+        }
+        let from_here = if d[at] == '<' { at + 1 } else { at }
+        let stop = std.bytes.find_byte(d, from_here, n, '<')
+        decode_into(d, at, stop, false, mut s.extra)
+        at = stop
+    }
+    let to = n + s.extra.len()
+    if to > from { s.nodes.push(Node { key: 0, end: (s.nodes.len() + 1).to_u32(), a: from.to_u32(), b: to.to_u32() }) }
+    at
+}
+
+@inline fn Xml.span(x: Xml, a: u32, b: u32) -> view str {
+    let n = x.src.len()
+    let i = a.to_u64()
+    let j = b.to_u64()
+    if i < n || j <= n { x.src[i..j] } else { x.extra[(i - n)..(j - n)] }
+}
+
+@inline fn Xml.key(x: Xml, n: u32) -> u64 { x.nodes[n.to_u64()].key }
+
+@inline fn Xml.is_text(x: Xml, n: u32) -> bool { x.nodes[n.to_u64()].key == 0 }
+
+@inline fn Xml.end(x: Xml, n: u32) -> u32 { x.nodes[n.to_u64()].end }
+
+/// The text of a text node.
+@inline fn Xml.str_of(x: Xml, n: u32) -> view str { x.span(x.nodes[n.to_u64()].a, x.nodes[n.to_u64()].b) }
+
+/// The first child, or zero. Node 0 is the root, so no child is ever zero.
+@inline fn Xml.kid(x: Xml, n: u32) -> u32 { if n + 1 < x.nodes[n.to_u64()].end { n + 1 } else { 0 } }
+
+/// The child of `parent` after `c`, or zero.
+@inline fn Xml.sib(x: Xml, c: u32, parent: u32) -> u32 {
+    let e = x.nodes[c.to_u64()].end
+    if e < x.nodes[parent.to_u64()].end { e } else { 0 }
+}
+
+/// The first child with this name, or zero.
+fn Xml.find(x: Xml, n: u32, key: u64) -> u32 {
+    let c = x.kid(n)
+    while c != 0 && x.key(c) != key { c = x.sib(c, n) }
+    c
+}
+
+/// The next child with this name after `c`, or zero.
+fn Xml.find_after(x: Xml, c: u32, n: u32, key: u64) -> u32 {
+    let k = x.sib(c, n)
+    while k != 0 && x.key(k) != key { k = x.sib(k, n) }
+    k
+}
+
+/// The first element below `n` with this name, from node `from` on, or zero.
+fn Xml.below(x: Xml, n: u32, from: u32, key: u64) -> u32 {
+    let e = x.end(n)
+    let i = std.num.max(from, n + 1)
+    while i < e { if x.key(i) == key { return i }; i += 1 }
+    0
+}
+
+/// [[Xml.below]] by local name, whatever the namespace.
+fn Xml.below_any(x: Xml, n: u32, from: u32, key: u64) -> u32 {
+    let e = x.end(n)
+    let i = std.num.max(from, n + 1)
+    while i < e { if (x.key(i) & LOCAL) == (key & LOCAL) && x.key(i) != 0 { return i }; i += 1 }
+    0
+}
+
+/// An attribute by exactly this name.
+fn Xml.attr_q(x: Xml, n: u32, key: u64) -> Option<view str> {
+    if x.is_text(n) { return .None }
+    let at = x.nodes[n.to_u64()].a.to_u64()
+    for i in at..(at + x.nodes[n.to_u64()].b.to_u64()) {
+        if x.attrs[i].key == key { return .Some(x.span(x.attrs[i].a, x.attrs[i].b)) }
+    }
+    .None
+}
+
+/// An attribute by this name, or by the same name without a namespace, as many producers write.
+fn Xml.attr(x: Xml, n: u32, key: u64) -> Option<view str> {
+    if x.is_text(n) { return .None }
+    let at = x.nodes[n.to_u64()].a.to_u64()
+    let end = at + x.nodes[n.to_u64()].b.to_u64()
+    for i in at..end { if x.attrs[i].key == key { return .Some(x.span(x.attrs[i].a, x.attrs[i].b)) } }
+    for i in at..end { if x.attrs[i].key == (key & LOCAL) { return .Some(x.span(x.attrs[i].a, x.attrs[i].b)) } }
+    .None
+}
+
+/// An attribute by its local name alone.
+fn Xml.attr_any(x: Xml, n: u32, key: u64) -> Option<view str> {
+    if x.is_text(n) { return .None }
+    let at = x.nodes[n.to_u64()].a.to_u64()
+    for i in at..(at + x.nodes[n.to_u64()].b.to_u64()) {
+        if (x.attrs[i].key & LOCAL) == (key & LOCAL) { return .Some(x.span(x.attrs[i].a, x.attrs[i].b)) }
+    }
+    .None
+}
+
+/// Appends all text below `n`.
+fn Xml.push_text(x: Xml, n: u32, mut out: str) {
+    for i in (n + 1)..x.end(n) { if x.is_text(i) { out.push(x.str_of(i)) } }
+}
+
+fn Xml.text_of(x: Xml, n: u32) -> str {
+    let out: str = ""
+    if n != 0 || x.nodes.len() > 0 { x.push_text(n, mut out) }
+    out
+}
+
+/// The branch of an `mc:AlternateContent` to read, or zero: the first choice whose namespaces
+/// are all in `known`, a bit for each, else the fallback.
+fn Xml.branch(x: Xml, n: u32, known: u64) -> u32 {
+    let c = x.kid(n)
+    while c != 0 {
+        if x.key(c) == K_CHOICE {
+            let at = x.nodes[c.to_u64()].a.to_u64()
+            let need: u64 = 0
+            for i in at..(at + x.nodes[c.to_u64()].b.to_u64()) {
+                if x.attrs[i].key == K_REQUIRES { need = x.attrs[i].a.to_u64() | (x.attrs[i].b.to_u64() << 32) }
+            }
+            if (need & ~known) == 0 { return c }
+        }
+        c = x.sib(c, n)
+    }
+    x.find(n, q(NS_MC, "Fallback"))
+}

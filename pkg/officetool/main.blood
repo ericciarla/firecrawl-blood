@@ -1,0 +1,46 @@
+/// `officetool FILE [N]`: converts a file N times and prints its Markdown, with the median time
+/// and the peak memory on stderr. Written for development; fcb does not ship it.
+namespace fcb.officetool
+
+priv fn peak_kb() -> u64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    let i = (s.find("VmHWM:") ?? s.len()) + 6
+    let n: u64 = 0
+    while i < s.len() && s.byte(i) != '\n' {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() }
+        i += 1
+    }
+    n
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 1 { return 2 }
+    let data = std.sys.Fs.read(args[0]) ?? return 3
+    let n: u64 = if args.len() > 1 { std.text.parse_u64(args[1]) ?? 1 } else { 1 }
+    let facts = args.len() > 2
+    let times: Vec<u64> = []
+    let out: str = ""
+    let bad: str = ""
+    for _ in 0..n {
+        let t = std.perf.now_ns()
+        match fcb.office.convert(data, "", fcb.doc.extension(args[0]), fcb.doc.Limits {}) {
+            .Done(d) => {
+                out = d.markdown
+                if facts {
+                    out = "title: ${d.title}\npages: ${d.pages}\nwarning: ${d.warning}\n"
+                    for f in d.metadata { out.push("${f.0}: ${f.1}\n") }
+                }
+                if d.warning.len() > 0 { std.sys.Stdio.eprintln("warning: ${d.warning}") }
+            },
+            .Refused { message, .. } => bad = message,
+        }
+        times.push(std.perf.now_ns() - t)
+    }
+    times.sort()
+    std.sys.Stdio.eprintln("ns=${times[times.len() / 2]} maxrss_kb=${peak_kb()}")
+    if bad.len() > 0 { std.sys.Stdio.eprintln("error: $bad"); return 1 }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}
