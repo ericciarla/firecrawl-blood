@@ -140,6 +140,16 @@ test "forms that only ask for something go" {
     assert main_md("<form><p>One.</p><p>Two.</p><p>Three.</p><input name=q></form>") == "One.\n\nTwo.\n\nThree."
 }
 
+test "a page without main content comes with its furniture" {
+    let bare = "<body><header><h1>Shop</h1><a href=/in>Sign in</a></header><main></main><footer>Open all day</footer></body>"
+    let page = to_markdown(bare, "https://e.com/", true)
+    assert page.markdown == "# Shop\n\n[Sign in](https://e.com/in)\n\nOpen all day"
+    assert page.whole
+    let full = to_markdown(bare.replace("</main>", "<p>Bread</p></main>"), "https://e.com/", true)
+    assert full.markdown == "Bread"
+    assert !full.whole
+}
+
 test "a page whose text is all in its noscript elements is read there" {
     assert main_md("<body><div id='root'></div><noscript><h1>Title</h1><p>This page has a whole text in its noscript element, long enough to be of use to a reader.</p></noscript></body>") == "# Title\n\nThis page has a whole text in its noscript element, long enough to be of use to a reader."
     assert main_md("<body><div id='root'></div><noscript>You need to enable JavaScript to run this app.</noscript></body>") == ""

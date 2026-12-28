@@ -15,6 +15,8 @@ pub struct Page {
     pub cut: bool = false
     /// Whether this is what the page has for visitors without JavaScript, and more than a line.
     pub plain: bool = false
+    /// Whether no main content was found, so that this is the page with its furniture.
+    pub whole: bool = false
 }
 
 @derive(Copy, Eq)
@@ -274,6 +276,8 @@ priv const THIN: u64 = 400
 /// What such elements hold beyond a line that asks for JavaScript.
 priv const CONTENT: u64 = 80
 
+priv fn has_text(md: [u8]) -> bool { std.bytes.trim_ascii(md).len > 0 }
+
 /// Whether a short text is only there to ask for JavaScript.
 priv fn asks_for_scripts(md: [u8]) -> bool {
     md.len < 1000 && std.text.lower(std.text.from_utf8_lossy(md)).contains("javascript")
@@ -302,15 +306,20 @@ pub fn convert(html: str, base: str, how: Conversion) -> Page {
             picks = from_plain
         }
     }
-    let page = Page { title, description, metadata, links: links_of(h, t, site, how.links), cut: t.cut || w.cut, plain: from_noscript }
+    let main_only = how.main_only
+    if main_only && how.include.len() == 0 && !has_text(w.out.view_of()) {
+        w = write_main(html, t, site, false, picks)
+        main_only = false
+    }
+    let page = Page { title, description, metadata, links: links_of(h, t, site, how.links), cut: t.cut || w.cut, plain: from_noscript, whole: how.main_only && !main_only }
     if how.html {
-        let place = Place { main_only: how.main_only, class_rules: w.place.class_rules, peek: h.len + 100_000 }
+        let place = Place { main_only, class_rules: w.place.class_rules, peek: h.len + 100_000 }
         let (clean, cut) = write_html(html, t, site, place, picks)
         page.html = clean
         page.cut = page.cut || cut
     }
     let md = w.out
-    if how.main_only && picks.include.len() == 0 { md = strip_edges(move md) }
+    if main_only && picks.include.len() == 0 { md = strip_edges(move md) }
     page.markdown = text_of(move md)
     page
 }
