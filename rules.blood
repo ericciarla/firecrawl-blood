@@ -129,7 +129,7 @@ priv fn name_lengths() -> [u64; 32] {
 /// The marks of all names in `v`, which has blanks between them.
 priv fn name_marks(names: Tags, h: [u8], v: Span) -> u32 {
     let all: u32 = 0
-    let consent = v.e - v.s >= 13 && (std.bytes.find(h, v.s, v.e, "ookie-") < v.e || std.bytes.find(h, v.s, v.e, "consent-banner") < v.e)
+    let consent = v.e - v.s >= 12 && (std.bytes.find(h, v.s, v.e, "ookie") < v.e || std.bytes.find(h, v.s, v.e, "onsent") < v.e)
     // Where the open name starts.
     let s = v.s
     let at = v.s
@@ -144,7 +144,7 @@ priv fn name_marks(names: Tags, h: [u8], v: Span) -> u32 {
             gaps = gaps & (gaps - 1)
             let n = e - s
             if n > 1 && n <= NAME_MAX && (LENGTHS[(h[s] & 31).to_u64()] >> n) & 1 != 0 { all = all | flags_of(names, key(h, s, e)) }
-            if consent && n >= 13 && asks_consent(h, s, e) { all = all | N_FURNITURE }
+            if consent && n >= 12 && asks_consent(h, s, e) { all = all | N_FURNITURE }
             s = e + 1
         }
         at += 32
@@ -152,12 +152,34 @@ priv fn name_marks(names: Tags, h: [u8], v: Span) -> u32 {
     all
 }
 
-/// Whether a name belongs to a cookie banner: "site-cookie-notice".
+/// Whether a name belongs to a cookie banner: "site-cookie-notice", "consentBanner", "popup-cookies".
+/// A blog names a post by its tags, "tag-cookie-banner", which says what it is about.
 priv fn asks_consent(h: [u8], s: u64, e: u64) -> bool {
-    let i = std.bytes.find(h, s, e, "ookie-")
-    if i >= e { return std.bytes.find(h, s, e, "consent-banner") < e }
-    for end in ["consent", "banner", "notice", "modal"] { if std.bytes.starts_with(h[(i + 6)..e], end) { return true } }
+    if std.bytes.starts_with(h[s..e], "tag-") || std.bytes.starts_with(h[s..e], "category-") { return false }
+    let i = std.bytes.find(h, s, e, "ookie")
+    let after = i + 5
+    if i >= e {
+        let j = std.bytes.find(h, s, e, "onsent")
+        return j < e && begins(h, past_dash(h, j + 6, e), e, "banner")
+    }
+    if after < e && h[after] == 's' { after += 1 }
+    let rest = past_dash(h, after, e)
+    for word in ["consent", "banner", "notice", "modal", "popup"] { if begins(h, rest, e, word) { return true } }
+    if after < e || i < s + 7 { return false }
+    // The letter before "ookie" is its first one.
+    let before = i - 1
+    while before > s && (h[before - 1] == '-' || h[before - 1] == '_') { before -= 1 }
+    for word in ["notice", "popup", "banner"] { if before >= s + word.len() && begins(h, before - word.len(), before, word) { return true } }
     false
+}
+
+priv fn past_dash(h: [u8], i: u64, e: u64) -> u64 { if i < e && (h[i] == '-' || h[i] == '_') { i + 1 } else { i } }
+
+/// Whether `h[s..e]` begins with `word`, in letters of any case.
+priv fn begins(h: [u8], s: u64, e: u64, word: str) -> bool {
+    if e < s + word.len() { return false }
+    for i in 0..word.len() { if lower_byte(h[s + i]) != word.byte(i) { return false } }
+    true
 }
 
 /// What decides how the rules apply to an element.
@@ -233,13 +255,47 @@ priv fn only_asks(h: [u8], t: Tree, i: u64) -> bool {
     fields && paragraphs < 3
 }
 
+/// Whether an id is there to link to and says what the text is about: `<h2 id="modal">Modal</h2>`, or
+/// a section of the main content that begins with that heading.
+priv fn is_anchor(c: Place, h: [u8], t: Tree, i: u64, id: Span) -> bool {
+    let x = t.nodes[i]
+    if x.what & W_HEADING != 0 || x.tag == K_DT || t.nodes[x.parent.to_u64()].what & W_HEADING != 0 { return true }
+    if c.in_main == 0 { return false }
+    let end = std.num.min(x.end.to_u64(), i + 8)
+    let j = i + 1
+    while j < end && t.nodes[j].what & W_HEADING == 0 {
+        let y = t.nodes[j]
+        if y.tag == 0 && std.bytes.trim_ascii(h[y.at.to_u64()..y.after.to_u64()]).len > 0 { return false }
+        j += 1
+    }
+    j < end && names(h, t, j, id)
+}
+
+/// Whether the text of heading `i` is what `id` says: "Cookie notice" for "cookie-notice".
+priv fn names(h: [u8], t: Tree, i: u64, id: Span) -> bool {
+    let at = id.s
+    for j in (i + 1)..std.num.min(t.nodes[i].end.to_u64(), i + 16) {
+        let y = t.nodes[j]
+        if y.tag != 0 { continue }
+        for b in h[y.at.to_u64()..std.num.min(y.after.to_u64(), y.at.to_u64() + 200)] {
+            if !is_alnum(b) { continue }
+            while at < id.e && !is_alnum(h[at]) { at += 1 }
+            if at == id.e || lower_byte(h[at]) != lower_byte(b) { return false }
+            at += 1
+        }
+    }
+    at == id.e
+}
+
 /// Page furniture by id or class, and forms that only ask for something.
 priv fn is_furniture(c: Place, h: [u8], t: Tree, i: u64, at: Attrs) -> bool {
     let tag = t.nodes[i].tag
     if tag == K_FORM && c.main_only && only_asks(h, t, i) { return true }
     if !c.main_only || !c.class_rules || is_root(tag) || !(at.id.on || at.class.on) { return false }
     if at.id.on && key(h, at.id.s, at.id.e) == K_MAIN { return false }
-    let marks = (if at.id.on { name_marks(IDS, h, at.id) } else { 0u32 }) | (if at.class.on { name_marks(CLASSES, h, at.class) } else { 0u32 })
+    let marks = if at.id.on { name_marks(IDS, h, at.id) } else { 0u32 }
+    if marks != 0 && is_anchor(c, h, t, i, at.id) { marks = 0 }
+    if at.class.on { marks = marks | name_marks(CLASSES, h, at.class) }
     if marks & N_FURNITURE == 0 && (marks & N_TOP == 0 || c.in_main > 0) { return false }
     // What holds the main content is not furniture, whatever it is called.
     !holds(t, t.mains, i)

@@ -167,3 +167,21 @@ test "a page says whether its text is the one for visitors without JavaScript" {
     assert to_markdown(shell, "https://e.com/", true).plain
     assert !to_markdown("<body><p>$long</p><noscript><p>$long</p></noscript></body>", "https://e.com/", true).plain
 }
+
+test "an id that names a heading for links does not make it furniture" {
+    assert main_md("<h2 id='cookie-consent'>Cookie consent</h2><p>One.</p><h3 id='modal'>Modal</h3><h3><span id='share'>Share</span></h3>") == "## Cookie consent\n\nOne.\n\n### Modal\n\n### Share"
+    assert main_md("<section id='footer'><h2>Footer<a href='#footer'>¶</a></h2><p>How to add one.</p></section>") == "## Footer\n\nHow to add one."
+    assert main_md("<dl><dt id='cookie'>Cookie</dt><dd>A small file.</dd></dl>").contains("Cookie")
+    assert main_md("<p>Text.</p><div id='share'><h3>Tell your friends</h3><a href='/s'>Post</a></div>") == "Text."
+    assert main_md("<body><p>Text.</p><div id='footer'><h2>Footer</h2><p>About us</p></div></body>") == "Text."
+}
+
+test "a cookie banner is known by its name" {
+    for name in ["cookiebanner", "site-cookie-notice", "MetaCookieBanner", "cookies_popup", "popup-cookies", "notice--cookie", "consentBanner", "consent-banner"] {
+        assert main_md("<p>Text.</p><div class='x $name'>We use cookies.</div>") == "Text."
+        assert main_md("<p>Text.</p><div id='$name'>We use cookies.</div>") == "Text."
+    }
+    for name in ["tag-cookie-banner", "cookie-bars", "cookies-recipe", "consent-form", "fortune-cookie", "ookie", "notice"] {
+        assert main_md("<div class='x $name'>Text.</div>") == "Text."
+    }
+}
