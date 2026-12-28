@@ -6,12 +6,15 @@ priv const HOSTED_MCP: str = "https://mcp.firecrawl.dev/v2/mcp"
 /// The most of a local file that is read.
 priv const FILE_MAX: u64 = 50 << 20
 
-/// What the Cloud is to `fcb mcp`, and what to say about it on stderr.
+priv const ELSEWHERE: str = "and FIRECRAWL_API_URL is set to something else. Unset it to use this tool"
+priv const TURNED_OFF: str = "and FIRECRAWL_CLOUD is set so that nothing is sent there. Unset it, or set it to auto, to use this tool"
+
+/// What the Cloud is to `fcb mcp`, and why when it is `Off`.
 priv fn cloud_for_tools(cfg: CloudCfg) -> (fcb.mcp.Cloud, str) needs { std.sys.Env } {
-    let home = (std.url.parse(cfg.base) catch { std.Malformed { .. } => return (.Off, "FIRECRAWL_API_URL is not an address, so only the tools that run on this machine are listed") }).host
-    if home != "api.firecrawl.dev" { return (.Off, "FIRECRAWL_API_URL is not Firecrawl Cloud, so only the tools that run on this machine are listed") }
+    let home = (std.url.parse(cfg.base) catch { std.Malformed { .. } => return (.Off, ELSEWHERE.clone()) }).host
+    if home != "api.firecrawl.dev" { return (.Off, ELSEWHERE.clone()) }
     if std.text.lower(env_or("FIRECRAWL_CLOUD", "")) == "search" { return (.Open, "") }
-    if !cfg.on { return (.Off, "") }
+    if !cfg.on { return (.Off, TURNED_OFF.clone()) }
     (if cfg.key.len() > 0 { fcb.mcp.Cloud.Account } else { fcb.mcp.Cloud.Open }, "")
 }
 
@@ -101,18 +104,18 @@ priv fn parse_file(d: Desk, path: str, content_type: str, options: str) -> api.R
 /// `fcb mcp`. `max_bytes` 0 means answers of any size.
 priv fn cmd_mcp(max_bytes: u64) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
     let cfg = cloud_cfg()
-    let (cloud, note) = cloud_for_tools(cfg)
-    if note.len() > 0 { std.sys.Stdio.eprintln("fcb mcp: $note") }
+    let (cloud, no_cloud) = cloud_for_tools(cfg)
+    if no_cloud == ELSEWHERE { std.sys.Stdio.eprintln("fcb mcp: FIRECRAWL_API_URL is not Firecrawl Cloud, so only the tools that run on this machine are listed") }
     let d = Desk.open(cfg, api.Gate {})
-    let code = serve_tools(d, cloud, max_bytes)
+    let code = serve_tools(d, cloud, fcb.mcp.ServeOptions { version: VERSION, max_bytes, no_cloud })
     d.shut()
     code
 }
 
-priv fn serve_tools(d: Desk, cloud: fcb.mcp.Cloud, max_bytes: u64) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+priv fn serve_tools(d: Desk, cloud: fcb.mcp.Cloud, options: fcb.mcp.ServeOptions) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
     scope {
         let clock = fork { d.keep_time() }
-        let code = provide { ForTools(d, cloud) } { fcb.mcp.serve(fcb.mcp.ServeOptions { version: VERSION, max_bytes }) }
+        let code = provide { ForTools(d, cloud) } { fcb.mcp.serve(options) }
         // Nobody is left to ask for a crawl that still runs.
         std.sys.Process.exit(code)
         d.later.close()

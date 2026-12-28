@@ -95,7 +95,7 @@ priv fn file_answer(url: str, move doc: std.json.Value, code: str) -> Answer {
     let sent = text_at(meta, "contentType")
     let kind = std.text.lower(std.text.trim(before(sent, ";")))
     if blob.len() == 0 {
-        return refused(code, "fcb could not return the original file. Download it directly from $url. To read its content, use formats [\"markdown\"].")
+        return refused(code, "The original file could not be returned. Download it directly from $url. To read its content, use formats [\"markdown\"].")
     }
     let page = text_at(meta, "url")
     let ext = extension(if page.len() > 0 { page } else { url.clone() })

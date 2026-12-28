@@ -14,7 +14,7 @@ priv fn ask(name: str, args: str) -> str needs { Host, Caller, Book, std.sys.Clo
     let tool = after_last(name, "_")
     let schema = parsed(if tool_index("$BATCH_TOOLS$tool") is .Some(i) { TOOLS[i].input } else { "{}" }) ?? .Null
     let checked = match checked_args(schema, raw.clone()) { .Ok(v) => v, .Err(e) => return "bad arguments: $e" }
-    match batch(BatchCall { room: 8000, name: name.clone(), old, cloud: Host.cloud(), temp: "/tmp", raw }, tool, Obj.of(checked)) {
+    match batch(BatchCall { room: 8000, name: name.clone(), old, cloud: Host.cloud(), no_cloud: "and that is why", temp: "/tmp", raw }, tool, Obj.of(checked)) {
         .Fault { message, .. } => "fault $message",
         .Result { json } => {
             let v = parsed(json) ?? .Null
@@ -104,7 +104,7 @@ test "what a batch cannot do is refused" {
     provide { Log(), FakeApi, StillClock, Dice(), std.sys.MemFs, Patient, std.tasks.PoolTasks, HeldBatches(bell) } {
         scope {
             let worker = fork { serve_batches(bell) }
-            assert ask("firecrawl_batch_create", "{\"ops\":[{\"op\":\"search\",\"query\":\"q\"}]}").contains("ops.0.op: \"search\" runs on Firecrawl Cloud, and FIRECRAWL_CLOUD is set")
+            assert ask("firecrawl_batch_create", "{\"ops\":[{\"op\":\"search\",\"query\":\"q\"}]}").contains("ops.0.op: \"search\" runs on Firecrawl Cloud, and that is why. This machine runs \"scrape\".")
             assert ask("firecrawl_batch_create", "{\"ops\":[{\"op\":\"scrape\"}]}").contains("ops.0.url: a \"scrape\" needs a url")
             assert ask("firecrawl_batch_create", "{\"ops\":[{\"op\":\"scrape\",\"url\":\"ftp://a.com\"}]}").contains("ops.0.url: URL must use http or https")
             assert ask("firecrawl_batch_create", "{\"export\":{}}") == "failed export requires initial ops on firecrawl_batch_create."
