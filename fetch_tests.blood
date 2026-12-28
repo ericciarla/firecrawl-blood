@@ -70,6 +70,9 @@ test "a connection that fails is tried once more, and other failures are not" {
         (2, refused.clone(), get.clone(), 0),
         (1, broken.clone(), get.clone(), 202),
         (1, .Dns { host: "e.com", detail: "" }, get.clone(), 202),
+        (1, .Timeout { phase: .Connect }, get.clone(), 202),
+        (1, .Timeout { phase: .Connect }, post.clone(), 202),
+        (1, .Timeout { phase: .Header }, get.clone(), 0),
         (1, .Timeout { phase: .Total }, get.clone(), 0),
         (1, .Tls { kind: .Expired, detail: "" }, get.clone(), 0),
         (1, .PrivateAddress { host: "e.com", addr: "" }, get.clone(), 0),
@@ -83,6 +86,23 @@ test "a connection that fails is tried once more, and other failures are not" {
         if got != want { wrong.push("case $i: $got") }
     }
     assert wrong == []
+}
+
+test "a slow site has all of the time it was given" {
+    let t = request("https://e.com/", 90_000).timeout
+    assert t.total_ms == 90_000
+    assert t.headers_ms == 90_000
+    assert t.idle_ms == 90_000
+}
+
+/// What is said of a TLS connection that did not come about.
+priv fn tls_fault(kind: http.TlsErrorKind, detail: str) -> str {
+    fault_of(http.ClientError.Request { method: .Get, url: "https://e.com/", kind: .Tls { kind, detail: detail.clone() } }).error
+}
+
+test "a site without TLS 1.3 is named as one" {
+    assert tls_fault(.Handshake, "Error.Alert { code: 70, at: Phase.ServerHello }").starts_with("The site did not take a TLS 1.3 connection")
+    assert !tls_fault(.Expired, "at: Phase.Certificate").contains("1.3")
 }
 
 /// The markdown of a page of `body` bytes that came with the Content-Type `ctype`.

@@ -65,7 +65,7 @@ priv fn Session.poll(s: Session, web: str) -> Poll needs { Uplink } {
     let o = api.Fields {}
     o.text("session_id", s.session)
     o.text("code_verifier", s.verifier)
-    let req = http.ClientRequest.post("$web/api/auth/cli/status").with_json_body(o.object()).with_timeout(http.ClientTimeout { total_ms: 10_000 }).with_max_response_bytes(1_048_576)
+    let req = http.ClientRequest.post("$web/api/auth/cli/status").with_json_body(o.object()).with_timeout(within(10_000)).with_max_response_bytes(1_048_576)
     let r = Uplink.send(req) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Waiting }
     let status = r.status
     if status == 429 || status >= 500 { return .Waiting }

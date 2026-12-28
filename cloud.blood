@@ -91,7 +91,7 @@ priv fn send_to_cloud(base: str, move c: CloudCall) -> http.ClientResponse needs
     let why_not = kept_here(c.target, c.content_type, c.body.view_of())
     if why_not.len() > 0 { fail api.Fault { code: "BLOCKED_TARGET", error: why_not } }
     let req = http.ClientRequest.new(c.method, "$base${c.target}")
-        .with_timeout(http.ClientTimeout { total_ms: c.timeout_ms })
+        .with_timeout(within(c.timeout_ms))
         .with_max_response_bytes(CLOUD_ANSWER_MAX)
     let has_body = c.body.len() > 0 || c.method is .Post
     if has_body { req = req.with_bytes_body(move c.body) }

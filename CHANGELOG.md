@@ -21,6 +21,8 @@ fcb now does most of what Firecrawl Local does: the whole local part of the Fire
 - Crawls fetch an address as the page wrote it. The last `/` was cut off, which some sites answer with a 404.
 - Named references without a semicolon (`&copy 2026`) and the old numbers for quotes and dashes (`&#146;`) are read as browsers read them.
 - A connection that breaks before an answer is tried once more.
+- `--timeout` can be longer than 30 seconds. A site that took longer than that to answer was given up, whatever you had set.
+- A site that can't do TLS 1.3 gets an error that says so.
 - `crawl --out` names the pages that failed.
 
 **Changed**
