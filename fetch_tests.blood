@@ -76,11 +76,13 @@ test "a connection that fails is tried once more, and other failures are not" {
         (1, refused.clone(), post.clone(), 202),
         (1, broken.clone(), post.clone(), 0),
     ]
+    let wrong: Vec<str> = []
     for i in 0..cases.len() {
         let (times, kind, req, want) = cases[i].clone()
         let got = provide { Flaky(times, kind), Still } { provide { Patient } { answer(req) } }
-        if got != want { std.test.fail_msg("case $i: $got") }
+        if got != want { wrong.push("case $i: $got") }
     }
+    assert wrong == []
 }
 
 /// The markdown of a page of `body` bytes that came with the Content-Type `ctype`.
