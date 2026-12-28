@@ -581,6 +581,10 @@ priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64, chosen: bool, mut at
         return next
     }
     if tag == K_SPAN || x.what & W_FOREIGN != 0 { return i + 1 }
+    if at.role.on && tag != K_MAIN && tag != K_ARTICLE && eq(h[at.role.s..at.role.e], "main") {
+        c.place.in_main += 1
+        ends(mut c, x.end, .Main, 0)
+    }
     if tag == K_DIV || tag == K_P { return open_block(mut c, i, x.end, .Block) }
     if tag == K_A { return open_link(mut c, h, t, i, at) }
     if x.what & W_HEADING != 0 {
@@ -613,6 +617,7 @@ priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64, chosen: bool, mut at
         return i + 1
     }
     if tag == K_IMG { on_image(mut c, h, x, i); return i + 1 }
+    if tag == K_FRAME { on_frame(mut c, h, x, i); return i + 1 }
     if tag == K_CODE || tag == K_KBD || tag == K_SAMP || tag == K_TT || (tag == K_PRE && c.flat > 0) {
         if !c.in_code {
             if tag == K_PRE { raise(mut c, SPACE) }
@@ -861,6 +866,21 @@ priv fn on_image(mut c: Writer, h: [u8], x: Node, i: u64) {
     c.out.push_byte(')')
     c.ours = c.out.len()
 }
+
+/// Writes a frame, which shows a page of its own, as a link to that.
+priv fn on_frame(mut c: Writer, h: [u8], x: Node, i: u64) {
+    let href = std.bytes.Bytes.new()
+    if c.marks.len() > 0 || !push_abs_attr(mut href, c.site, h, node_attr(h, x, K_SRC), false) { return }
+    let name = node_attr(h, x, K_TITLE)
+    if name.e == name.s { name = node_attr(h, x, K_NAME) }
+    raise(mut c, BLANK_LINE)
+    c.href = move href
+    open_mark(mut c, .Link, i, x.end, 0)
+    if name.e > name.s { put_decoded(mut c, h, name.s, name.e, i.to_u32()) } else { put_text(mut c, "frame", i.to_u32()) }
+    raise(mut c, BLANK_LINE)
+}
+
+priv const K_NAME: u64 = k("name");
 
 /// An image's alt text, its line breaks and brackets made spaces as in Local.
 priv fn push_alt(mut out: std.bytes.Bytes, alt: str, in_table: bool) {

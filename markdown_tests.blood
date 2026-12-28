@@ -145,3 +145,25 @@ test "a page whose text is all in its noscript elements is read there" {
     assert main_md("<body><div id='root'></div><noscript>You need to enable JavaScript to run this app.</noscript></body>") == ""
     assert main_md("<body><p>This page has a text of its own, which is long enough to be all that a reader came to it for.</p><noscript><p>And this is for those who do not run scripts, so it stays out.</p></noscript></body>") == "This page has a text of its own, which is long enough to be all that a reader came to it for."
 }
+
+test "a page of frames links to them" {
+    let page = "<html><head><title>T</title></head><frameset cols='18,82'><frame src='menu.htm' name='left'><frame src='top.htm' title='Main'><frame><noframes><body>No frames</body></noframes></frameset></html>"
+    let p = to_markdown(page, "https://e.com/d/", true)
+    assert p.markdown == "[left](https://e.com/d/menu.htm)\n\n[Main](https://e.com/d/top.htm)"
+    assert p.links.len() == 2
+}
+
+test "an element with the role of the main content is that" {
+    assert main_md("<body><div class='header'>Site</div><div role='main'><div class='header'><h2>Part</h2></div>Text.</div></body>") == "## Part\n\nText."
+}
+
+test "a table that holds nothing but a form is no table" {
+    assert main_md("<table><tr><td><form><input name=q><button>Go</button></form></td><td></td></tr></table><p>Text.</p>") == "Text."
+}
+
+test "a page says whether its text is the one for visitors without JavaScript" {
+    let long = "This is a topic with all of its posts, for readers whose browser runs no scripts. ".repeat(8)
+    let shell = "<body><div id='root'></div><noscript><p>$long</p></noscript></body>"
+    assert to_markdown(shell, "https://e.com/", true).plain
+    assert !to_markdown("<body><p>$long</p><noscript><p>$long</p></noscript></body>", "https://e.com/", true).plain
+}

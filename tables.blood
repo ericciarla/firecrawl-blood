@@ -42,6 +42,8 @@ priv fn table_shape(mut c: Place, h: [u8], t: Tree, i: u64, at: Attrs) -> TableS
     let weight: u64 = 0
     let heavy: u64 = 0
     let heaviest: u64 = 0
+    // Whether there is anything in it.
+    let full = false
     // Where the open code block ends, and whether some of its text has come.
     let code_end: u64 = 0
     let code = false
@@ -61,6 +63,8 @@ priv fn table_shape(mut c: Place, h: [u8], t: Tree, i: u64, at: Attrs) -> TableS
             if j < code_end && (std.bytes.find_byte(words, 0, words.len, '\n') < words.len || (code && j + 1 < code_end && std.bytes.find_byte(all, 0, all.len, '\n') < all.len)) { lines = true }
             code = code || words.len > 0
         } else if x.tag == K_TABLE { return TableShape {} }
+        else if x.tag == K_FORM && c.main_only && only_asks(h, t, j) { j = x.end.to_u64(); continue }
+        else if x.tag == K_IMG { full = true }
         else if x.tag == K_TR { c.peek -= std.num.min(c.peek, uncover(mut covered, row, covered.len())); row = 0; rows += 1 }
         else if x.what & W_CELL != 0 {
             if weight > HEAVY { heavy += 1 }
@@ -86,7 +90,7 @@ priv fn table_shape(mut c: Place, h: [u8], t: Tree, i: u64, at: Attrs) -> TableS
     if weight > HEAVY { heavy += 1 }
     heaviest = std.num.max(heaviest, weight)
     let page = lines || heavy * 4 >= cells && heavy > 0 || (rows < 6 && heaviest > 5 * HEAVY) || (rows == 1 && heaviest > 100)
-    if most < 2 || (page && !headed) { TableShape {} } else { TableShape { columns: most, headed } }
+    if most < 2 || (page && !headed) || (heaviest == 0 && !full) { TableShape {} } else { TableShape { columns: most, headed } }
 }
 
 /// Goes past the columns from `row` that a cell further up covers, and past all before `to`.

@@ -13,6 +13,8 @@ pub struct Page {
     pub metadata: api.Fields = api.Fields {}
     /// Whether the page was too large to be converted whole.
     pub cut: bool = false
+    /// Whether this is what the page has for visitors without JavaScript, and more than a line.
+    pub plain: bool = false
 }
 
 @derive(Copy, Eq)
@@ -287,18 +289,20 @@ pub fn convert(html: str, base: str, how: Conversion) -> Page {
     let w = write_main(html, t, site, how.main_only, picks)
     let title = title_of(h, t)
     let (metadata, description) = read_head(h, t, title, if t.base == 0 { site } else { site_of(base) })
+    let from_noscript = false
     // Forums and the like put the whole page there for visitors without JavaScript.
     if w.out.len() < THIN && t.noscript > CONTENT {
         let plain = read_page(html, true)
         let from_plain = picks_of(h, plain, how)
         let again = write_main(html, plain, site, how.main_only, from_plain)
         if again.out.len() > w.out.len() * 2 + CONTENT && !asks_for_scripts(again.out.view_of()) {
+            from_noscript = again.out.len() >= THIN
             w = again
             t = plain
             picks = from_plain
         }
     }
-    let page = Page { title, description, metadata, links: links_of(h, t, site, how.links), cut: t.cut || w.cut }
+    let page = Page { title, description, metadata, links: links_of(h, t, site, how.links), cut: t.cut || w.cut, plain: from_noscript }
     if how.html {
         let place = Place { main_only: how.main_only, class_rules: w.place.class_rules, peek: h.len + 100_000 }
         let (clean, cut) = write_html(html, t, site, place, picks)

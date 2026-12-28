@@ -82,7 +82,7 @@ priv fn all_tags() -> Tags {
     let t = Tags { keys: [0; 512], what: [0; 512] }
     set_tags(mut t, "br img hr meta link input source track area base col embed param wbr basefont bgsound frame keygen", W_VOID)
     set_tags(mut t, "script style title textarea noscript iframe xmp noembed noframes", W_RAW | W_SKIP)
-    set_tags(mut t, "head svg canvas object embed select audio video map math button dialog template frameset", W_SKIP)
+    set_tags(mut t, "head svg canvas object embed select audio video map math button dialog template", W_SKIP)
     set_tags(mut t, "html head body title script style noscript template meta link base basefont bgsound noframes", W_IN_HEAD)
     set_tags(mut t, "html body p div section article main header footer aside nav figure figcaption address details summary dl dt dd form fieldset center hgroup caption search menu dir listing legend", W_BLOCK)
     set_tags(mut t, "h1 h2 h3 h4 h5 h6", W_BLOCK | W_HEADING | W_NOTE)
