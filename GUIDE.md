@@ -118,6 +118,7 @@ A retry sends the full address (with its query), the formats and tags you asked 
 - **Markdown from a page is still untrusted.** The links fcb writes lead only to `http`, `https`, `mailto` and `tel` addresses, its images only to `http` and `https`, and neither an address nor brackets in a link's text can end the link early. Text that would read as a heading, a link or an HTML tag is escaped, but emphasis such as `*this*` is not, and pages served as plain text or Markdown come through as written. Sanitize it before you render it.
 - A sitemap on another site, such as a CDN, is read only over https and never from a private address, whoever names it: robots.txt, a redirect or a sitemap index. The pages it lists are crawled only if they are on the site you asked for.
 - **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
+- **`SSL_CERT_FILE`** names a PEM file of certificates to trust instead, on every system. Set it if a proxy on your network signs with a certificate of its own.
 
 ## Limits
 

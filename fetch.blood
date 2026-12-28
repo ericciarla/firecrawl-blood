@@ -256,6 +256,14 @@ pub layer OrOuter: Web needs { http.Client, Web } {
     }
 }
 
+/// The certificates in the PEM file at `path`, which `SSL_CERT_FILE` names, in place of the system's.
+pub layer RootsIn(path: str): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if path.len() == 0 { return std.sys.TlsRoots.system_roots()? }
+        std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?) }
+    }
+}
+
 /// Mozilla's roots, compiled in. Asking the macOS Keychain costs more than the rest of a scrape.
 pub layer BuiltInRoots: std.sys.TlsRoots {
     fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {

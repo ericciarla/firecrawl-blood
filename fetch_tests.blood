@@ -212,3 +212,20 @@ test "a site's address is looked up once, not for every request, and is still ch
         }
     }
 }
+
+priv fn pem_now() -> str needs { std.sys.TlsRoots } {
+    match std.sys.TlsRoots.system_roots() catch { std.sys.IoError { .. } => return "failed" } {
+        .Pem { bytes } => std.text.from_utf8_lossy(bytes.view_of()),
+        .Der { .. } => "der",
+    }
+}
+
+test "the file SSL_CERT_FILE names takes the place of the system's certificates" {
+    provide { std.sys.MemFs, std.sys.TlsRoots.Test } {
+        std.sys.Fs.write("/ours.pem", b"ours")?
+        std.sys.TlsRoots.Test.set_pem(b"the system's")
+        assert provide { RootsIn("") } { pem_now() } == "the system's"
+        assert provide { RootsIn("/ours.pem") } { pem_now() } == "ours"
+        assert provide { RootsIn("/gone.pem") } { pem_now() } == "failed"
+    }
+}
