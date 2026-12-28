@@ -91,6 +91,7 @@ priv const K_DIV: u64 = k("div");
 priv const K_EM: u64 = k("em");
 priv const K_FOOTER: u64 = k("footer");
 priv const K_H1: u64 = k("h1");
+priv const K_H2: u64 = k("h2");
 priv const K_H6: u64 = k("h6");
 priv const K_HEAD: u64 = k("head");
 priv const K_HEADER: u64 = k("header");
@@ -228,6 +229,13 @@ pub struct Conversion {
 
 /// Text shorter than this may be all there is of a page whose content is in noscript elements.
 priv const THIN: u64 = 400
+/// What such elements hold beyond a line that asks for JavaScript.
+priv const CONTENT: u64 = 80
+
+/// Whether a short text is only there to ask for JavaScript.
+priv fn asks_for_scripts(md: [u8]) -> bool {
+    md.len < 1000 && std.text.lower(std.text.from_utf8_lossy(md)).contains("javascript")
+}
 
 /// Converts an HTML document to Markdown, resolving links against `base`, and reads its metadata.
 /// `links` also collects every link on the page, furniture included.
@@ -240,11 +248,11 @@ pub fn convert(html: str, base: str, how: Conversion) -> Page {
     let title = title_of(h, t)
     let (metadata, description) = read_head(h, t, title, base)
     // Forums and the like put the whole page there for visitors without JavaScript.
-    if w.out.len() < THIN && t.noscript > THIN {
+    if w.out.len() < THIN && t.noscript > CONTENT {
         let plain = read_page(html, true)
         let from_plain = picks_of(h, plain, how)
         let again = write_main(html, plain, site, how.main_only, from_plain)
-        if again.out.len() > w.out.len() * 2 + THIN {
+        if again.out.len() > w.out.len() * 2 + CONTENT && !asks_for_scripts(again.out.view_of()) {
             w = again
             t = plain
             picks = from_plain

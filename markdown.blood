@@ -22,8 +22,14 @@ priv enum MarkKind { Strong, Emphasis, Struck, Code, Link }
     spent: bool = false
 }
 
+/// A mark that has closed, and where the text in it starts.
+@derive(Copy) priv struct ClosedMark {
+    kind: MarkKind
+    from: u64
+}
+
 @derive(Copy, Eq)
-priv enum Ending { Block, Main, Heading, Mark, List, Item, Quote, Pre, Table, Row, Cell }
+priv enum Ending { Block, Main, Heading, Mark, List, Item, Quote, Pre, Table, Row, Cell, Sign }
 
 /// An element whose end changes something. `mark` is what its kind needs to know then.
 @derive(Copy) priv struct Live {
@@ -46,11 +52,17 @@ priv enum Ending { Block, Main, Heading, Mark, List, Item, Quote, Pre, Table, Ro
     number: u64 = 0
     at: u64 = 0
     to: u64 = 0
+    /// What stands in the checkbox of a task, or 0 when there is none.
+    task: u8 = 0
 }
 
 /// The table being written.
 priv struct Grid {
     columns: u64 = 0
+    headed: bool = false
+    /// Whether the open cell is a header, and where its text starts.
+    th: bool = false
+    from: u64 = 0
     rows: u64 = 0
     column: u64 = 0
     /// For each column, how many rows a cell from above still covers.
@@ -76,18 +88,40 @@ priv struct Writer {
     flat: u64 = 0
     heading: u64 = 0
     in_code: bool = false
+    /// Whether the open inline code is a code block in a cell.
+    pre_cell: bool = false
     marks: Vec<InlineMark> = []
     /// The address of the open link.
     href: std.bytes.Bytes
-    /// The last closing mark and where it ended, for one that opens right behind it.
-    closed: MarkKind = .Link
+    /// Bold and italics that closed one right behind the other, innermost first, and where that was.
+    closed: Vec<ClosedMark> = []
     closed_at: u64 = 0
+    /// Where the text of the last inline code starts, how many backticks more than one it took, and
+    /// where it ended.
+    span_from: u64 = 0
+    span_ticks: u64 = 0
+    span_end: u64 = 0
+    /// Where the last piece of our own Markdown ended, and the last one before those marks.
+    ours: u64 = 0
+    ours_before: u64 = 0
+    /// Where a "<" stands that the next text may make a tag of, and where the text behind it ended.
+    angle_at: u64 = 0
+    angle_end: u64 = 0
+    /// Where the last link starts, and where the signs of quotes and items end that text starts with.
+    link_at: u64 = 0
+    lead_end: u64 = 0
+    /// Whether bold and italics stay closed for the text being written.
+    hold: bool = false
     live: Vec<Live> = []
     lists: Vec<ListState> = []
     /// The text of the open code block, and whether its next text starts a new line.
     pre: bool = false
     code: std.bytes.Bytes
     code_line: bool = false
+    /// The code element that is all there is to the open code block, and an element that names its
+    /// language.
+    only: u32 = 0
+    label: u32 = 0
     grid: Grid = Grid {}
     in_grid: bool = false
     /// How much text the class and id rules dropped.
@@ -119,12 +153,11 @@ priv fn shorten_prefix(mut c: Writer, to: u64) {
 priv fn close_mark(mut c: Writer, j: u64) {
     let m = c.marks[j]
     match m.kind {
-        .Strong => c.out.push_str("**"),
-        .Emphasis => c.out.push_byte('*'),
-        .Struck => c.out.push_str("~~"),
+        .Strong | .Emphasis | .Struck => { c.marks[j].on = false; close_emphasis(mut c, m); return }
         .Code => close_code_span(mut c, m.from),
         .Link => {
             settle(mut c.out)
+            keep_link(mut c)
             c.out.push_str("](")
             push_dest(mut c.out, c.href.view_of())
             c.out.push_byte(')')
@@ -132,8 +165,23 @@ priv fn close_mark(mut c: Writer, j: u64) {
         }
     }
     c.marks[j].on = false
-    c.closed = m.kind
-    c.closed_at = c.out.len()
+    c.ours = c.out.len()
+}
+
+/// Mends a link whose code makes the address of a reference of it.
+priv fn keep_link(mut c: Writer) {
+    let s = c.link_at
+    let l = if s == 0 { 0 } else { c.out.byte(s - 1) }
+    if s >= c.out.len() || (l != 0 && !is_ws(l)) { return }
+    let text = c.out.view_range(s, c.out.len()).to_vec()
+    if block_at(text, false).0 > 0 { return }
+    c.out.truncate(s)
+    c.out.push_str(NO_REFERENCE)
+    c.out.push_bytes(text)
+}
+
+priv fn sign_of(kind: MarkKind) -> str {
+    match kind { .Strong => "**", .Emphasis => "*", .Struck => "~~", .Code => "`", .Link => "[" }
 }
 
 /// Closes the marks from the innermost to `j`. They open again with the next text.
@@ -151,7 +199,9 @@ priv fn close_code_span(mut c: Writer, from: u64) {
     let run: u64 = 0
     let most: u64 = 0
     for b in inside { if b == '`' { run += 1; most = std.num.max(most, run) } else { run = 0 } }
-    if most == 0 { c.out.push_byte('`'); return }
+    c.span_from = from
+    c.span_ticks = most
+    if most == 0 { c.out.push_byte('`'); c.span_end = c.out.len(); return }
     let text = inside.to_vec()
     c.out.truncate(from - 1)
     for _ in 0..=most { c.out.push_byte('`') }
@@ -159,6 +209,17 @@ priv fn close_code_span(mut c: Writer, from: u64) {
     c.out.push_bytes(text)
     c.out.push_byte(' ')
     for _ in 0..=most { c.out.push_byte('`') }
+    c.span_end = c.out.len()
+}
+
+/// Goes on with the inline code that has just ended, as two of them side by side read as neither.
+priv fn reopen_code_span(mut c: Writer) {
+    let n = c.span_ticks
+    c.out.truncate(c.out.len() - if n == 0 { 1 } else { n + 2 })
+    if n == 0 { return }
+    let text = c.out.view_range(c.span_from + n + 1, c.out.len()).to_vec()
+    c.out.truncate(c.span_from)
+    c.out.push_bytes(text)
 }
 
 priv fn open_marks(mut c: Writer, at: u32) {
@@ -166,24 +227,64 @@ priv fn open_marks(mut c: Writer, at: u32) {
         let m = c.marks[j]
         if m.on || m.spent || at < m.waits { continue }
         if m.kind == MarkKind.Link {
+            if around_open(c, j) { close_marks(mut c, j + 1) }
             let l = last(c.out)
             // Right before the bracket, "Wow!" would make this an image and a backslash no link.
             if l == '!' { c.out.truncate(c.out.len() - 1) }
             if l == '!' || l == '\\' { settle(mut c.out) }
-            c.out.push_str(if l == '!' { "\\![" } else { "[" })
+            if l == '!' { c.out.push_str("\\!") }
+            c.link_at = c.out.len()
+            c.out.push_byte('[')
         } else {
-            let sign = match m.kind { .Strong => "**", .Emphasis => "*", .Struck => "~~", _ => "`" }
+            if m.kind != MarkKind.Code && (c.hold || around_open(c, j)) { continue }
+            let sign = sign_of(m.kind)
+            if m.kind == MarkKind.Code && last(c.out) == '`' {
+                // Each time the code is read again, so a long one is left alone.
+                if c.span_end == c.out.len() && c.span_end - c.span_from < 4096 {
+                    reopen_code_span(mut c)
+                    c.marks[j].from = c.span_from
+                    c.marks[j].on = true
+                    continue
+                }
+                c.out.push_byte(' ')
+            }
+            c.marks[j].from = c.out.len() + sign.len()
             // Goes on from the one that has just been closed.
-            if c.closed == m.kind && c.closed_at == c.out.len() && m.kind != MarkKind.Code { c.out.truncate(c.closed_at - sign.len()) } else { c.out.push_str(sign) }
+            let shut = c.closed.len()
+            if c.closed_at == c.out.len() && shut > 0 && c.closed[shut - 1].kind == m.kind {
+                c.out.truncate(c.closed_at - sign.len())
+                c.marks[j].from = c.closed[shut - 1].from
+                c.marks[j].on = true
+                c.closed.truncate(shut - 1)
+                c.closed_at = if shut > 1 { c.out.len() } else { 0 }
+                c.ours = if shut > 1 { c.out.len() } else { c.ours_before }
+                continue
+            }
+            if last(c.out) == '\\' { settle(mut c.out) }
+            c.out.push_str(sign)
         }
         c.marks[j].on = true
         c.marks[j].from = c.out.len()
     }
 }
 
+/// Whether a link or code starts with the text of the node `at`.
+priv fn opens_other(c: Writer, at: u32) -> bool {
+    for m in c.marks { if (m.kind == MarkKind.Link || m.kind == MarkKind.Code) && !m.on && !m.spent && at >= m.waits { return true } }
+    false
+}
+
 /// Writes everything that waits for the next text, which comes from the node `at`. For what is not
 /// part of a paragraph, `at` is 0 and marks stay closed.
 priv fn ready(mut c: Writer, at: u32) {
+    if c.angle_end > 0 {
+        let shut = closed_len(c)
+        if c.gap < BLANK_LINE && !c.marker.on && c.out.len() == c.angle_end + shut && !opens_other(c, at) {
+            put_before(mut c.out, c.angle_at, "\\")
+            if shut > 0 { c.closed_at = c.out.len(); c.ours = c.out.len() }
+        }
+        c.angle_end = 0
+    }
     if c.gap >= LINE {
         close_marks(mut c, 0)
         let to = c.prefix.len()
@@ -199,6 +300,7 @@ priv fn ready(mut c: Writer, at: u32) {
             c.out.push_bytes(c.prefix.view_range(0, m.at))
             if m.ordered { c.out.push_u64(m.number); c.out.push_str(". ") } else { c.out.push_str("- ") }
             c.out.push_bytes(c.prefix.view_range(m.to, to))
+            if m.task > 0 { c.out.push_byte('['); c.out.push_byte(m.task); c.out.push_str("] ") }
             c.marker.on = false
             let l = c.lists.len()
             if l > 0 { c.lists[l - 1].begun = true }
@@ -234,15 +336,40 @@ priv fn words(mut c: Writer, h: [u8], at: u32) {
             while i < e && !is_ws(h[i]) { i += 1 }
             if i + 1 < e && h[i] == ' ' && !is_ws(h[i + 1]) && h[i - 1] != '[' { i += 1 } else { break }
         }
-        if c.gap > 0 || c.marks.len() > 0 || c.hashes > 0 || c.out.len() == 0 { ready(mut c, at) }
+        if c.gap > 0 || c.marks.len() > 0 || c.hashes > 0 || c.out.len() == 0 || c.closed_at == c.out.len() || c.angle_end > 0 || c.lead_end > 0 {
+            let block = i
+            let lead = false
+            if c.gap >= LINE || c.out.len() == 0 || (c.lead_end == c.out.len() && (c.gap == SPACE || last(c.out) == '>')) {
+                if c.heading == 0 && !c.in_code { let (k, signs) = block_at(h[w..i], c.gap == LINE); block = w + k; lead = signs }
+            }
+            c.lead_end = 0
+            if c.marks.len() > 0 || c.closed_at == c.out.len() { w = before_marks(mut c, h, w, i, at, block) }
+            if w < i {
+                ready(mut c, at)
+                push_word(mut c, h, w, i, block)
+            }
+            if lead && starts_line(c) { c.lead_end = c.out.len() }
+            continue
+        }
         c.out.push_bytes(h[w..i])
     }
 }
 
-/// Whether every square bracket in `h` has its partner there too.
-priv fn balanced(h: [u8]) -> bool {
+/// Whether nothing but the prefix and a marker stands on the line so far.
+priv fn starts_line(c: Writer) -> bool {
+    for m in c.marks { if m.on { return false } }
+    true
+}
+
+/// Whether every square bracket in `h` has its partner there too. With `code`, what stands between
+/// backticks does not count.
+priv fn balanced(h: [u8], code: bool) -> bool {
     let open: u64 = 0
-    for b in h {
+    let inside = false
+    for i in 0..h.len {
+        let b = h[i]
+        if code && b == '`' && (i == 0 || h[i - 1] != '`') { inside = !inside }
+        if inside { continue }
         if b == '[' { open += 1 }
         if b == ']' {
             if open == 0 { return false }
@@ -258,50 +385,62 @@ priv fn in_link(c: Writer, at: u32) -> bool {
     false
 }
 
-/// Text on its way to [[words]]. Inside a link it gets a backslash wherever a bracket would end
-/// the link early or start another; balanced ones stay, as `[Talk [video]](url)` is a link.
-priv fn put_text(mut c: Writer, h: [u8], at: u32) {
-    if c.in_grid && std.bytes.find_byte(h, 0, h.len, '|') < h.len {
-        let t = std.bytes.Bytes.with_capacity(h.len + 8)
-        for b in h { if b == '|' { t.push_byte('\\') }; t.push_byte(b) }
-        put_in_cell(mut c, t.view_of(), at)
-        return
+/// Appends the text `h[s..e]` with character references decoded, no-break spaces made plain and soft
+/// hyphens left out, however the page writes them.
+priv fn push_text(mut out: std.bytes.Bytes, h: [u8], s: u64, e: u64) {
+    let run = s
+    let i = std.bytes.find_byte(h, s, e, 0xc2)
+    while i + 1 < e {
+        if h[i + 1] == 0xa0 || h[i + 1] == 0xad {
+            push_decoded(mut out, h, run, i)
+            if h[i + 1] == 0xa0 { out.push_byte(' ') }
+            run = i + 2
+        }
+        i = std.bytes.find_byte(h, i + 2, e, 0xc2)
     }
-    put_in_cell(mut c, h, at)
+    push_decoded(mut out, h, run, e)
 }
 
-priv fn put_in_cell(mut c: Writer, h: [u8], at: u32) {
-    if c.marks.len() == 0 || c.in_code || !in_link(c, at) { words(mut c, h, at); return }
-    let split = h.len > 0 && h[0] == '(' && last(c.out) == ']' && c.gap == 0
-    if !split && std.bytes.find_byte2(h, 0, h.len, '[', ']') >= h.len { words(mut c, h, at); return }
-    let keep = balanced(h)
-    if c.gap == 0 { settle(mut c.out) }
-    let t = std.bytes.Bytes.with_capacity(h.len + 8)
-    if split { t.push_byte('\\') }
-    let run: u64 = 0
-    for i in 0..h.len {
-        if h[i] != '[' && h[i] != ']' { continue }
-        t.push_bytes(h[run..i])
-        settle(mut t)
-        if !keep { t.push_byte('\\') }
-        t.push_byte(h[i])
-        run = i + 1
-        if h[i] == ']' && run < h.len && h[run] == '(' { t.push_byte('\\') }
-    }
-    t.push_bytes(h[run..])
-    words(mut c, t.view_of(), at)
+/// How much of a text counts as prose: all of it when it is longer than a menu entry would be.
+priv fn prose_in(h: [u8], t: Tree, x: Node) -> u64 {
+    let n = std.bytes.trim_ascii(h[x.at.to_u64()..x.after.to_u64()]).len
+    if n < 40 || t.nodes[x.parent.to_u64()].tag == K_A { 0 } else { n }
 }
 
 priv fn on_text(mut c: Writer, h: [u8], s: u64, e: u64, at: u32) {
     if c.pre {
-        if c.code_line { if last(c.code) != '\n' && c.code.len() > 0 { c.code.push_byte('\n') }; c.code_line = false }
-        push_decoded(mut c.code, h, s, e)
+        // The line break behind a block may be in the text already.
+        if c.code_line { if last(c.code) != '\n' && c.code.len() > 0 && h[s] != '\n' && h[s] != '\r' { c.code.push_byte('\n') }; c.code_line = false }
+        push_text(mut c.code, h, s, e)
         return
     }
-    if std.bytes.find_byte(h, s, e, '&') >= e { put_text(mut c, h[s..e], at); return }
+    if c.in_code && c.in_grid {
+        // Each line of a code block in a cell is inline code of its own.
+        let i = s
+        while c.pre_cell && i < e {
+            let nl = std.bytes.find_byte(h, i, e, '\n')
+            if nl == e { break }
+            put_decoded(mut c, h, i, nl, at)
+            end_code_line(mut c)
+            i = nl + 1
+        }
+        put_decoded(mut c, h, i, e, at)
+        return
+    }
+    put_decoded(mut c, h, s, e, at)
+}
+
+/// Ends inline code at the end of its line. The next text opens it again.
+priv fn end_code_line(mut c: Writer) {
+    for j in 0..c.marks.len() { if c.marks[j].kind == MarkKind.Code { close_marks(mut c, j); break } }
+    raise(mut c, SPACE)
+}
+
+priv fn put_decoded(mut c: Writer, h: [u8], s: u64, e: u64, at: u32) {
+    if std.bytes.find_byte2(h, s, e, '&', 0xc2) >= e { put_text(mut c, h[s..e], at); return }
     let t = std.mem.replace<std.bytes.Bytes>(mut c.text, std.bytes.Bytes.new())
     t.clear()
-    push_decoded(mut t, h, s, e)
+    push_text(mut t, h, s, e)
     put_text(mut c, t.view_of(), at)
     c.text = move t
 }
@@ -350,7 +489,15 @@ priv fn deepen(mut c: Writer, more: str) -> u64 {
 }
 
 priv fn open_item(mut c: Writer, end: u32) {
-    if c.flat > 0 { raise(mut c, SPACE); return }
+    if c.flat > 0 {
+        raise(mut c, SPACE)
+        // Items on one line need something between them.
+        if c.in_grid && !c.in_code && c.out.len() > c.grid.from {
+            let l = last(c.out)
+            if l != ';' && l != ',' && l != '.' && l != ':' && l != '!' && l != '?' { c.out.push_byte(';') }
+        }
+        return
+    }
     let l = c.lists.len()
     let list = if l > 0 { c.lists[l - 1] } else { ListState { ordered: false, next: 0 } }
     // An item that holds nothing but another list gives its place to it.
@@ -377,7 +524,12 @@ priv fn end_code(mut c: Writer, h: [u8], t: Tree, i: u64) {
         let fence = std.num.max(longest_ticks(body) + 1, 3)
         ready(mut c, 0)
         for _ in 0..fence { c.out.push_byte('`') }
-        c.out.push_str(code_language(h, t, i))
+        let language = code_language(h, t, i)
+        if language.len() == 0 && c.label > 0 {
+            let x = t.nodes[c.label.to_u64()]
+            if x.end == c.label + 2 { language = clean_language(h[x.after.to_u64()..t.nodes[c.label.to_u64() + 1].after.to_u64()]) }
+        }
+        c.out.push_str(language)
         let at: u64 = 0
         while at < body.len && c.out.len() < c.room {
             let nl = std.bytes.find_byte(body, at, body.len, '\n')
@@ -417,19 +569,25 @@ priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64, chosen: bool) -> u64
     let next = x.end.to_u64()
     let after = x.after.to_u64()
     if c.pre { return in_code_block(mut c, h, t, i) }
+    if tag == K_MATH { on_math(mut c, h, t, i); return next }
     if x.what & W_SKIP != 0 && tag != K_BUTTON && !(chosen && x.what & W_RAW == 0) { return next }
     let at = if after > x.attrs.to_u64() + 1 { parse_attrs(h, x.attrs.to_u64(), after - 1) } else { Attrs {} }
-    if !chosen && (is_hidden(h, t, i, at) || is_chrome(c.place, h, tag, at)) { return next }
-    if tag == K_BUTTON && !chosen && !button_reads(mut c.place, h, t, i, c.heading) { return next }
-    if !chosen && is_furniture(c.place, h, t, i, at) {
-        for j in i..next { let y = t.nodes[j]; if y.tag == 0 { c.dropped += std.bytes.trim_ascii_start(h[y.at.to_u64()..y.after.to_u64()]).len } }
+    if !chosen && (is_hidden(h, t, i, at) || is_chrome(c.place, h, t, i, at)) { return next }
+    // The button in the header of a table names its column or row.
+    if tag == K_BUTTON && !chosen && !(c.grid.th && c.out.len() == c.grid.from) && !button_reads(mut c.place, h, t, i, c.heading) { return next }
+    // The cells of a table with a header are data, whatever they are called.
+    if !chosen && !(c.in_grid && c.grid.headed && c.flat == 0) && is_furniture(c.place, h, t, i, at) {
+        for j in i..next { let y = t.nodes[j]; if y.tag == 0 { c.dropped += prose_in(h, t, y) } }
         return next
     }
     if tag == K_SPAN || x.what & W_FOREIGN != 0 { return i + 1 }
     if tag == K_DIV || tag == K_P { return open_block(mut c, i, x.end, .Block) }
     if tag == K_A { return open_link(mut c, h, t, i, at) }
     if x.what & W_HEADING != 0 {
-        if c.flat > 0 { return open_block(mut c, i, x.end, .Block) }
+        if c.flat > 0 {
+            if c.in_grid && !c.grid.th { raise(mut c, SPACE); open_mark(mut c, .Strong, i, x.end, 0) }
+            return open_block(mut c, i, x.end, .Block)
+        }
         raise(mut c, BLANK_LINE)
         c.hashes = (tag >> 8) - 48
         c.flat += 1
@@ -445,10 +603,12 @@ priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64, chosen: bool) -> u64
         ends(mut c, x.end, .List, 0)
         return i + 1
     }
-    if tag == K_STRONG || tag == K_B { if !c.in_code { open_mark(mut c, .Strong, i, x.end, 0) }; return i + 1 }
+    // Headings are bold as they are.
+    if tag == K_STRONG || tag == K_B { if !c.in_code && c.heading == 0 && !c.grid.th { open_mark(mut c, .Strong, i, x.end, 0) }; return i + 1 }
     if tag == K_EM || tag == K_I { if !c.in_code { open_mark(mut c, .Emphasis, i, x.end, 0) }; return i + 1 }
     if tag == K_DEL || tag == K_S || tag == K_STRIKE { if !c.in_code { open_mark(mut c, .Struck, i, x.end, 0) }; return i + 1 }
     if tag == K_BR {
+        if c.in_code { end_code_line(mut c); return i + 1 }
         raise(mut c, if in_link(c, i.to_u32()) { SPACE } else if c.gap >= LINE { BLANK_LINE } else { LINE })
         return i + 1
     }
@@ -457,6 +617,7 @@ priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64, chosen: bool) -> u64
         if !c.in_code {
             if tag == K_PRE { raise(mut c, SPACE) }
             open_mark(mut c, .Code, i, x.end, 0)
+            c.pre_cell = tag == K_PRE
             c.in_code = true
             c.flat += 1
         }
@@ -466,6 +627,8 @@ priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64, chosen: bool) -> u64
         raise(mut c, BLANK_LINE)
         c.pre = true
         c.code.clear()
+        c.label = 0
+        c.only = only_code(h, t, i)
         ends(mut c, x.end, .Pre, i)
         return i + 1
     }
@@ -494,7 +657,25 @@ priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64, chosen: bool) -> u64
         return open_block(mut c, i, x.end, .Main)
     }
     if x.what & W_BLOCK != 0 { return open_block(mut c, i, x.end, .Block) }
+    if tag == K_SUP || tag == K_SUB { return on_raised(mut c, h, t, i) }
+    if tag == K_INPUT { if c.marker.on && at.href.on == false { c.marker.task = task_state(h, x) }; return i + 1 }
+    // A browser puts quotes around one, and shows the reading of a word above it.
+    if tag == K_Q { put_text(mut c, "\"", i.to_u32()); ends(mut c, x.end, .Sign, 34) }
+    if tag == K_RT && !(t.nodes[i - 1].tag == 0 && t.nodes[t.nodes[i - 1].parent.to_u64()].tag == K_RP) { put_text(mut c, "(", i.to_u32()); ends(mut c, x.end, .Sign, 41) }
     i + 1
+}
+
+priv const K_SUP: u64 = k("sup");
+priv const K_SUB: u64 = k("sub");
+priv const K_Q: u64 = k("q");
+priv const K_RT: u64 = k("rt");
+priv const K_RP: u64 = k("rp");
+
+/// What to put in the checkbox of a task list, which nobody can tick on the page: 0 for others.
+priv fn task_state(h: [u8], x: Node) -> u8 {
+    let kind = node_attr(h, x, k("type"))
+    if !eq(h[kind.s..kind.e], "checkbox") || !node_attr(h, x, k("disabled")).on { return 0 }
+    if node_attr(h, x, k("checked")).on { 'x' } else { ' ' }
 }
 
 priv const K_TT: u64 = k("tt");
@@ -515,6 +696,11 @@ priv fn in_code_block(mut c: Writer, h: [u8], t: Tree, i: u64) -> u64 {
     if x.what & W_SKIP != 0 || x.tag == K_SVG { return x.end.to_u64() }
     let class = node_attr(h, x, K_CLASS)
     if class.on && name_marks(CLASSES, h, class) & N_GUTTER != 0 { return x.end.to_u64() }
+    let only = c.only.to_u64()
+    if only > 0 && (x.end.to_u64() <= only || i >= t.nodes[only].end.to_u64()) {
+        if class.on && std.bytes.find(h, class.s, class.e, "lang") < class.e { c.label = i.to_u32() }
+        return x.end.to_u64()
+    }
     if x.what & W_BLOCK != 0 {
         c.code_line = true
         ends(mut c, x.end, .Block, 0)
@@ -523,6 +709,30 @@ priv fn in_code_block(mut c: Writer, h: [u8], t: Tree, i: u64) -> u64 {
 }
 
 priv const K_CLASS: u64 = k("class");
+
+/// The code element of a code block when there is one and everything else in the block is in short
+/// elements of their own, such as the name of the language and a "Try it" link; 0 otherwise.
+priv fn only_code(h: [u8], t: Tree, i: u64) -> u32 {
+    let end = t.nodes[i].end
+    let (at, n) = first_inside(t, t.codes, i)
+    if n != 1 { return 0 }
+    let code = t.codes[at].to_u64()
+    if t.nodes[code].tag != K_CODE { return 0 }
+    let text: u64 = 0
+    let j = i + 1
+    while j < end.to_u64() {
+        if j == code { j = t.nodes[code].end.to_u64(); continue }
+        if j > i + 100 && j < code || j > t.nodes[code].end.to_u64() + 100 { return 0 }
+        let x = t.nodes[j]
+        if x.tag == 0 {
+            let words = std.bytes.trim_ascii(h[x.at.to_u64()..x.after.to_u64()]).len
+            text += words
+            if words > 0 && (x.parent.to_u64() == i || text > 40) { return 0 }
+        }
+        j += 1
+    }
+    if text == 0 { 0 } else { code.to_u32() }
+}
 
 priv fn first_number(h: [u8], x: Node) -> u64 {
     let v = node_attr(h, x, K_START)
@@ -615,7 +825,23 @@ priv fn open_link(mut c: Writer, h: [u8], t: Tree, i: u64, at: Attrs) -> u64 {
     }
     c.href = move href
     open_mark(mut c, .Link, i, x.end, text.title)
+    // Bold around nothing but the link goes inside it: "[**text**](url)" also counts when letters
+    // stand right before and behind it.
+    let p = c.marks.len() - 1
+    while p > 0 && !c.marks[p - 1].on && ends_with(h, t, x.end, t.nodes[c.marks[p - 1].node.to_u64()].end) {
+        let m = c.marks[p - 1]
+        c.marks[p - 1] = c.marks[p]
+        c.marks[p] = m
+        p -= 1
+    }
     i + 1
+}
+
+/// Whether nothing but blanks comes between node `end` and `outer`.
+priv fn ends_with(h: [u8], t: Tree, end: u32, outer: u32) -> bool {
+    if end >= outer { return end == outer }
+    let x = t.nodes[end.to_u64()]
+    end + 1 == outer && x.tag == 0 && std.bytes.trim_ascii(h[x.at.to_u64()..x.after.to_u64()]).len == 0
 }
 
 priv fn on_image(mut c: Writer, h: [u8], x: Node, i: u64) {
@@ -624,21 +850,25 @@ priv fn on_image(mut c: Writer, h: [u8], x: Node, i: u64) {
     let (src, alt) = image_source(h, x)
     let found = push_abs(mut u, c.site, src.view_of(), false)
     if !found { return }
+    c.hold = true
     ready(mut c, i.to_u32())
+    c.hold = false
     settle(mut c.out)
     c.out.push_str("![")
     if alt.on { push_alt(mut c.out, value(h, alt), c.in_grid) }
     c.out.push_str("](")
     push_dest(mut c.out, u.view_of())
     c.out.push_byte(')')
+    c.ours = c.out.len()
 }
 
 /// An image's alt text, its line breaks and brackets made spaces as in Local.
 priv fn push_alt(mut out: std.bytes.Bytes, alt: str, in_table: bool) {
     let a: [u8] = alt
     let t = std.bytes.Bytes.with_capacity(a.len)
-    for b in a {
-        if in_table && b == '|' { t.push_byte('\\') }
+    for i in 0..a.len {
+        let b = a[i]
+        if b == '`' || (in_table && b == '|') || (b == '<' && opens_tag(a, i) != TagStart.No) { push_escape(mut t) }
         t.push_byte(if b == '\n' || b == '\r' || b == '[' || b == ']' { ' ' } else { b })
     }
     out.push_bytes(std.bytes.trim_ascii(t.view_of()))
@@ -663,6 +893,7 @@ priv fn end_element(mut c: Writer, h: [u8], t: Tree, x: Live) {
         .Pre => end_code(mut c, h, t, x.mark),
         .Table => { c.in_grid = false; raise(mut c, BLANK_LINE) }
         .Row => end_row(mut c),
+        .Sign => { let b: [u8; 1] = [x.mark.to_u8()]; put_text(mut c, b, 0) }
         .Cell => end_cell(mut c, x.mark),
     }
 }

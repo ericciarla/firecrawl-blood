@@ -2,7 +2,7 @@
 namespace fcb
 
 /// Class prefixes that name a language (Local's list).
-priv const LANGUAGE_CLASS: [str; 7] = ["language-", "lang-", "highlight-source-", "highlight-", "brush:", "sourceCode-", "hljs-language-"]
+priv const LANGUAGE_CLASS: [str; 8] = ["language-", "lang-", "highlight-source-", "highlight-", "brush:", "sourceCode-", "hljs-language-", "source-"]
 priv const NO_LANGUAGE: [str; 10] = ["none", "text", "plain", "plaintext", "default", "notranslate", "highlight", "code", "wrap", "nohighlight"]
 
 priv fn language_byte(b: u8) -> bool { is_alpha(b) || (b >= '0' && b <= '9') || b == '+' || b == '#' }
@@ -63,9 +63,19 @@ priv fn code_language(h: [u8], t: Tree, i: u64) -> str {
         if up == 0 { break }
         let name = tag_language(h, t.nodes[up])
         if name.len() > 0 { return name }
+        if is_sphinx_python(h, t, up, i) { return "python" }
         up = t.nodes[up].parent.to_u64()
     }
     ""
+}
+
+/// Sphinx marks code that nobody gave a language as "default": Python, unless its text does not
+/// read as that, and then it has no colours.
+priv fn is_sphinx_python(h: [u8], t: Tree, up: u64, i: u64) -> bool {
+    let class = node_attr(h, t.nodes[up], K_CLASS)
+    if !class.on || std.bytes.find(h, class.s, class.e, "highlight-default") == class.e { return false }
+    for j in (i + 1)..std.num.min(t.nodes[i].end.to_u64(), i + 20) { if t.nodes[j].tag == K_SPAN && node_attr(h, t.nodes[j], K_CLASS).on { return true } }
+    false
 }
 
 priv fn tag_language(h: [u8], x: Node) -> str {

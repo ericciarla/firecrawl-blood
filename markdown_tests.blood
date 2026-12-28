@@ -1,0 +1,147 @@
+namespace fcb
+
+/// The Markdown of a page whose main content is `html`.
+priv fn main_md(html: str) -> str { to_markdown(if html.starts_with("<body") { html.clone() } else { "<main>$html</main>" }, "https://e.com/d/", true).markdown }
+
+test "a link around a card names it by its title" {
+    assert main_md("<a href='/p'><div><img src='/i.png' alt='Pic'><h3>Title</h3><p>What it is about.</p></div></a>") == "![Pic](https://e.com/i.png)\n\n### [Title](https://e.com/p)\n\nWhat it is about."
+    assert main_md("<a href='/p'><div><span>New</span><p>A longer title here</p></div></a>") == "New\n\n[A longer title here](https://e.com/p)"
+    assert main_md("<h2><a href='/p'>Title</a> <a href='#t'>#</a></h2>") == "## [Title](https://e.com/p)"
+    assert main_md("<a href='/p'><p>One</p></a><a href='/q'><p>Two</p></a>") == "[One](https://e.com/p)\n\n[Two](https://e.com/q)"
+}
+
+test "headings hold one line of plain text" {
+    assert main_md("<h2><strong>Bold</strong> title</h2>") == "## Bold title"
+    assert main_md("<h3>a<br>b <code>c</code></h3>") == "### a b `c`"
+    assert main_md("<h2></h2><p>x</p>") == "x"
+    assert main_md("<h2>Usage<button>Copy</button></h2>") == "## Usage"
+    assert main_md("<h2><button>What is it?</button></h2><p>This.</p>") == "## What is it?\n\nThis."
+    assert main_md("<section><header><h2>Part</h2><p>Lead.</p></header><p>Text.</p></section>") == "## Part\n\nLead.\n\nText."
+}
+
+test "tables of data stay tables, and those that only place things do not" {
+    assert main_md("<table><tr><td>Name</td><td>Max</td></tr><tr><td>Age</td><td>30</td></tr></table>") == "| Name | Max |\n| --- | --- |\n| Age | 30 |"
+    assert main_md("<table><tr><td><p>One.</p><p>Two.</p><ul><li>a</li><li>b</li></ul></td></tr></table>") == "One.\n\nTwo.\n\n- a\n- b"
+    assert main_md("<table role='presentation'><tr><td>a</td><td>b</td></tr></table>") == "a\n\nb"
+    assert main_md("<table><tr><td><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table></td></tr></table>") == "| A | B |\n| --- | --- |\n| 1 | 2 |"
+}
+
+test "every row of a table has a cell for every column" {
+    assert main_md("<table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td colspan='2'>x</td><td>y</td></tr><tr><td rowspan='2'>1</td><td>2</td><td>3</td></tr><tr><td>4</td></tr></table>") == "| A | B | C |\n| --- | --- | --- |\n| x | | y |\n| 1 | 2 | 3 |\n| | 4 | |"
+    assert main_md("<table><tr><th>A</th><th>B</th></tr><tr><td>1</td></tr></table>") == "| A | B |\n| --- | --- |\n| 1 | |"
+    assert main_md("<table><tr><th>A</th><th>B</th></tr><tr><td colspan='4000000000'>1</td></tr></table>") == "| A | B |\n| --- | --- |\n| 1 | |"
+    assert main_md("<table><tr><td rowspan='2'>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr></table>") == "| 1 | 2 | |\n| --- | --- | --- |\n| | 3 | 4 |"
+    assert main_md("<table><tr><th>A</th><th colspan='3'>B</th></tr><tr><td>1</td><td colspan='3'>2</td></tr></table>") == "| A | B |\n| --- | --- |\n| 1 | 2 |"
+}
+
+test "a cell keeps to its line" {
+    assert main_md("<table><tr><th>A</th><th>B</th></tr><tr><td>x|y</td><td><code>a|b</code></td></tr></table>") == "| A | B |\n| --- | --- |\n| x\\|y | `a\\|b` |"
+    assert main_md("<table><tr><th>A</th><th>B</th></tr><tr><td><ul><li>x</li><li>y</li></ul></td><td><p>1</p><p>2</p></td></tr></table>") == "| A | B |\n| --- | --- |\n| x; y | 1 2 |"
+    assert main_md("<table><tr><th>A</th><th>B</th></tr><tr><td><pre>a = 1\nb = 2</pre></td><td><h3>c</h3>d</td></tr></table>") == "| A | B |\n| --- | --- |\n| `a = 1` `b = 2` | **c** d |"
+    assert main_md("<table><tr><th><b>A</b></th><th><button>B</button></th></tr><tr><td class='side'>1</td><td>2</td></tr></table>") == "| A | B |\n| --- | --- |\n| 1 | 2 |"
+}
+
+test "code blocks in quotes and lists keep their lines" {
+    assert main_md("<blockquote><pre><code class='language-py'>a\n\nb</code></pre></blockquote>") == "> ```py\n> a\n>\n> b\n> ```"
+    assert main_md("<ol start='9'><li>a</li><li><p>b</p><pre>c\nd</pre></li></ol>") == "9. a\n10. b\n\n    ```\n    c\n    d\n    ```"
+    assert main_md("<pre>```\nx\n```</pre>") == "````\n```\nx\n```\n````"
+}
+
+test "the lines of a code block are the page's lines" {
+    assert main_md("<pre><span class='line'>a</span>\n<span class='line'>b</span></pre>") == "```\na\nb\n```"
+    assert main_md("<pre><div>a</div><div>b</div></pre>") == "```\na\nb\n```"
+    assert main_md("<pre><div>a\n</div><div>b\n</div></pre>") == "```\na\nb\n```"
+    assert main_md("<pre>a<br>  b</pre>") == "```\na\n  b\n```"
+    assert main_md("<pre><span class='lineno'>1</span>a</pre>") == "```\na\n```"
+}
+
+test "what stands around the code of a block is not code" {
+    assert main_md("<pre><div>bash</div><code>ls -l</code><a href='/try'>Try</a></pre>") == "```\nls -l\n```"
+    assert main_md("<pre><span class='lang'>js</span><code>let a</code></pre>") == "```js\nlet a\n```"
+}
+
+test "lists are nested, numbered and ticked as on the page" {
+    assert main_md("<ul><li>a<ul><li>b<ol><li>c</li></ol></li></ul></li><li>d</li></ul>") == "- a\n  - b\n    1. c\n- d"
+    assert main_md("<ol start='98'><li>a</li><li>b</li><li>c<p>d</p></li></ol>") == "98. a\n99. b\n100. c\n\n     d"
+    assert main_md("<ul><li><input type=checkbox checked disabled> done</li><li><input type=checkbox disabled> open</li></ul>") == "- [x] done\n- [ ] open"
+}
+
+test "a mark for bold or italics opens before a word and closes behind one" {
+    assert main_md("<b> spaced </b>word") == "**spaced** word"
+    assert main_md("x<b>.</b>y") == "x.y"
+    assert main_md("<b>Note:</b>text") == "**Note**:text"
+    assert main_md("<b></b><i>it</i><i>al</i>") == "*ital*"
+    assert main_md("<b>one</b><b>two</b>") == "**onetwo**"
+    assert main_md("<i>a<b>b</b></i>c") == "*a**b***c"
+    assert main_md("<b>　日本</b>") == "　**日本**"
+    assert main_md("<b>「東京」</b>は") == "**「東京**」は"
+    assert main_md("<b>a<br>b</b>") == "**a**\n**b**"
+    assert main_md("<del>old</del> <s>gone</s>") == "~~old~~ ~~gone~~"
+    assert main_md("<b><a href='/x'>l</a></b>") == "[**l**](https://e.com/x)"
+    assert main_md("<b><a href='/x'>l</a></b>y") == "[**l**](https://e.com/x)y"
+    assert main_md("<i>*args</i>") == "*args"
+}
+
+test "marks side by side are not taken for others" {
+    assert main_md("<b>x</b><i>y</i>") == "**x**y"
+    assert main_md("<b><i>x</i></b><b>y</b>") == "***x***y"
+    assert main_md("<b>x.<i>y</i></b><i>z</i>") == "**x.*y***z"
+    assert main_md("<i><b>a</b> b<b>c</b></i>") == "***a** bc*"
+}
+
+test "inline code is quoted by as many backticks as it takes" {
+    assert main_md("<code>a`b</code> <code> x </code> <code>**</code> <kbd>Ctrl</kbd>+<kbd>C</kbd>") == "`` a`b `` `x` `**` `Ctrl`+`C`"
+    assert main_md("<code>a</code><code>b</code>") == "`ab`"
+    assert main_md("<code>`a</code><code>b</code>") == "`` `ab ``"
+    assert main_md("<code>a</code>`") == "`a`\\`"
+}
+
+test "text that looks like Markdown stays text where it would be read as something else" {
+    assert main_md("1 &lt; 2, a &lt;b&gt; c, *x* _y_ `z ] [a](b)") == "1 < 2, a \\<b> c, *x* _y_ \\`z ] [a]\\(b)"
+    assert main_md("<p># a</p><p>#a</p><p>- # a</p><p>1. b</p>") == "\\# a\n\n#a\n\n- \\# a\n\n1. b"
+    assert main_md("<p>a<br>---</p><p>---</p>") == "a\n\\---\n\n---"
+    assert main_md("<p>[x]: /a</p><p>see [x]: a</p><p>1. [x]: /a</p><p>[x<i></i>]: /a</p>") == "\\[x]: /a\n\nsee [x]: a\n\n1. \\[x]: /a\n\n[x\\]: /a"
+    assert main_md("<p>~~~</p><p>&gt;~~~</p>") == "\\~~~\n\n>\\~~~"
+    assert main_md("<p>&lt;div</p><p>a &lt;<span>b&gt;</span></p><p>a&lt;<a href='/x'>b</a></p>") == "\\<div\n\na \\<b>\n\na<[b](https://e.com/x)"
+    assert main_md("<p>use `a` or `b</p><p>use `a` or `b`</p>") == "use \\`a\\` or \\`b\n\nuse `a` or `b`"
+    assert main_md("<p>!<a href='/x'>a</a> !<b><a href='/x'>a</a>.</b>c</p>") == "\\![a](https://e.com/x) \\![a](https://e.com/x).c"
+    assert main_md("<p>[<b>x</b>]<i>(y)</i></p>") == "[**x**]*\\(y)*"
+}
+
+test "images take the address that a script or the browser would load" {
+    assert main_md("<img src='data:image/gif;base64,R0' data-src='/real.png' alt='A'><img src='/x.png'>") == "![A](https://e.com/real.png)![](https://e.com/x.png)"
+    assert main_md("<img srcset='/a.png 1x, /b.png 2x' alt='B'>") == "![B](https://e.com/b.png)"
+    assert main_md("<img src='data:image/gif;base64,R0' alt='only data'>") == ""
+}
+
+test "powers and indices are not run together with what they stand behind" {
+    assert main_md("2<sup>30</sup> bytes, H<sub>2</sub>O, x<sup>n+1</sup>, x<sup>a+b</sup>, 10<sup>-3</sup>") == "2³⁰ bytes, H₂O, xⁿ⁺¹, xᵃ⁺ᵇ, 10⁻³"
+    assert main_md("the 4<sup>th</sup>, XIV<sup>e</sup>") == "the 4th, XIVe"
+    assert main_md("text<sup><a href='#n'>[1]</a></sup>") == "text[1]"
+}
+
+test "formulas are written as TeX" {
+    assert main_md("<math alttext='x^2'><mi>x</mi></math>") == "$$x^2$$"
+    assert main_md("<math><semantics><mi>x</mi><annotation encoding='application/x-tex'>\\frac{a}{b}</annotation></semantics></math>") == "$$\\frac{a}{b}$$"
+    assert main_md("<math display='block'><mfrac><mi>a</mi><mi>b</mi></mfrac></math>") == "$$\\frac{a}{b}$$"
+    assert main_md("<math><msup><mi>x</mi><mn>2</mn></msup><mo>+</mo><msqrt><mi>y</mi></msqrt></math>") == "$$x^{2}+\\sqrt{y}$$"
+    assert main_md("<a href='/x'><math><mo>[</mo><mi>a</mi></math></a>") == "[$$\\lbrack a$$](https://e.com/x)"
+}
+
+test "signs a browser adds are added" {
+    assert main_md("He said <q>hi</q>. <ruby>漢<rp>(</rp><rt>kan</rt><rp>)</rp></ruby> <ruby>字<rt>ji</rt></ruby>") == "He said \"hi\". 漢(kan) 字(ji)"
+    assert main_md("a&nbsp;b soft&shy;ly") == "a b softly"
+}
+
+test "forms that only ask for something go" {
+    assert main_md("<p>Text.</p><form><input name=q><button>Search</button></form>") == "Text."
+    assert main_md("<p>Text.</p><form><label>Mail</label><input type=email><p>We write once a month.</p></form>") == "Text."
+    assert main_md("<form><h2>Part</h2><p>One.</p><input name=q></form>") == "## Part\n\nOne."
+    assert main_md("<form><p>One.</p><p>Two.</p><p>Three.</p><input name=q></form>") == "One.\n\nTwo.\n\nThree."
+}
+
+test "a page whose text is all in its noscript elements is read there" {
+    assert main_md("<body><div id='root'></div><noscript><h1>Title</h1><p>This page has a whole text in its noscript element, long enough to be of use to a reader.</p></noscript></body>") == "# Title\n\nThis page has a whole text in its noscript element, long enough to be of use to a reader."
+    assert main_md("<body><div id='root'></div><noscript>You need to enable JavaScript to run this app.</noscript></body>") == ""
+    assert main_md("<body><p>This page has a text of its own, which is long enough to be all that a reader came to it for.</p><noscript><p>And this is for those who do not run scripts, so it stays out.</p></noscript></body>") == "This page has a text of its own, which is long enough to be all that a reader came to it for."
+}

@@ -83,8 +83,6 @@ priv fn is_diagram(mut c: Cleaner, h: [u8], t: Tree, i: u64, at: Attrs) -> bool 
 
 priv const K_TEXT: u64 = k("text");
 priv const K_STYLE: u64 = k("style");
-priv const K_INPUT: u64 = k("input");
-priv const K_TEXTAREA: u64 = k("textarea");
 
 /// Whether an element is left out though nobody asked for that.
 priv fn is_left_out(mut c: Cleaner, h: [u8], t: Tree, i: u64, x: Node) -> bool {
@@ -92,7 +90,7 @@ priv fn is_left_out(mut c: Cleaner, h: [u8], t: Tree, i: u64, x: Node) -> bool {
     if x.tag == K_SELECT || x.tag == K_INPUT || x.tag == K_TEXTAREA { return true }
     let at = if x.after.to_u64() > x.attrs.to_u64() + 1 { parse_attrs(h, x.attrs.to_u64(), x.after.to_u64() - 1) } else { Attrs {} }
     if x.tag == K_SVG && !is_diagram(mut c, h, t, i, at) { return true }
-    if is_hidden(h, t, i, at) || is_chrome(c.place, h, x.tag, at) || is_furniture(c.place, h, t, i, at) { return true }
+    if is_hidden(h, t, i, at) || is_chrome(c.place, h, t, i, at) || is_furniture(c.place, h, t, i, at) { return true }
     x.tag == K_BUTTON && !button_reads(mut c.place, h, t, i, c.heading)
 }
 

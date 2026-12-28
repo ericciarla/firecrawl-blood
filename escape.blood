@@ -1,0 +1,393 @@
+/// Text between our own Markdown: what in it would be read as Markdown or HTML, and where a mark
+/// for bold or italics has to stand to count as one.
+namespace fcb
+
+/// What stands next to a mark, as CommonMark sees it.
+@derive(Copy, Eq) priv enum Side { Blank, Sign, Letter }
+
+/// Ranges of characters from U+00A1 that are punctuation or symbols.
+priv const SIGNS: [(u32, u32); 34] = [
+    (0xa1, 0xa9), (0xab, 0xb1), (0xb4, 0xb4), (0xb6, 0xb8), (0xbb, 0xbb), (0xbf, 0xbf), (0xd7, 0xd7), (0xf7, 0xf7),
+    (0x5be, 0x5be), (0x5c0, 0x5c0), (0x5c3, 0x5c3), (0x5f3, 0x5f4), (0x60c, 0x60c), (0x61b, 0x61b), (0x61f, 0x61f), (0x66a, 0x66d), (0x6d4, 0x6d4),
+    (0x964, 0x965), (0x2010, 0x2027), (0x2030, 0x205e), (0x20a0, 0x20cf), (0x2190, 0x245f), (0x2500, 0x2bff), (0x2e00, 0x2e7f),
+    (0x3001, 0x3003), (0x3008, 0x3020), (0x3030, 0x303f), (0x30fb, 0x30fb), (0xfe10, 0xfe6b), (0xff01, 0xff0f), (0xff1a, 0xff20), (0xff3b, 0xff40), (0xff5b, 0xff65),
+    (0x1f000, 0x1faff),
+];
+
+priv fn side_of(ch: u32) -> Side {
+    if ch < 128 {
+        if ch <= ' ' { return .Blank }
+        let b = ch.to_u8()
+        return if is_alpha(b) || (b >= '0' && b <= '9') { .Letter } else { .Sign }
+    }
+    if ch == 0xa0 || ch == 0x1680 || (ch >= 0x2000 && ch <= 0x200a) || ch == 0x202f || ch == 0x205f || ch == 0x3000 { return .Blank }
+    for (from, to) in SIGNS { if ch >= from && ch <= to { return .Sign } }
+    .Letter
+}
+
+/// The character that starts at `i`, and its length.
+priv fn char_at(h: [u8], i: u64) -> (u32, u64) {
+    let b = h[i].to_u32()
+    let n: u64 = if b < 0xc0 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+    if n == 1 || i + n > h.len { return (b, 1) }
+    let ch = b & (if n == 2 { 0x1fu32 } else if n == 3 { 0xfu32 } else { 7u32 })
+    for j in (i + 1)..(i + n) { ch = (ch << 6) | (h[j] & 0x3f).to_u32() }
+    (ch, n)
+}
+
+/// The character that ends at `e`, and its length.
+priv fn char_before(b: std.bytes.Bytes, e: u64) -> (u32, u64) {
+    if e == 0 { return (10, 0) }
+    let s = e - 1
+    while s > 0 && e - s < 4 && (b.byte(s) & 0xc0) == 0x80 { s -= 1 }
+    char_at(b.view_range(s, e), 0)
+}
+
+/// Moves `out[k..]` behind `sign`.
+priv fn put_before(mut out: std.bytes.Bytes, k: u64, sign: str) {
+    let rest = out.view_range(k, out.len()).to_vec()
+    out.truncate(k)
+    if last(out) == '\\' { settle(mut out) }
+    out.push_str(sign)
+    out.push_bytes(rest)
+}
+
+/// Keeps a link at the start of a line from being the address of a reference, as in "[`]:`](/a)". A
+/// backslash would end the link and a blank would not help.
+priv const NO_REFERENCE: str = "\u{200b}"
+
+/// Takes a mark of `n` bytes out before `from`. What it kept apart may not become a link, an
+/// image or the start of a block.
+priv fn take_out(mut c: Writer, from: u64, n: u64) {
+    let rest = c.out.view_range(from, c.out.len()).to_vec()
+    c.out.truncate(from - n)
+    if rest.len() > 0 {
+        let l = last(c.out)
+        if l == '*' && rest[0] == '*' && !opens_at(c, from - n) {
+            // The end of bold and the start of more: it goes on.
+            let before: u64 = 1
+            let after: u64 = 1
+            while before < c.out.len() && before < 3 && c.out.byte(c.out.len() - before - 1) == '*' { before += 1 }
+            while after < rest.len() && after < 3 && rest[after] == '*' { after += 1 }
+            if before == after { c.out.truncate(c.out.len() - before) } else { c.out.push_byte(' '); after = 0 }
+            c.out.push_bytes(rest[after..rest.len()])
+            c.ours = std.num.min(c.ours, c.out.len())
+            return
+        }
+        let link = rest[0] == '[' && std.bytes.find(rest, 0, rest.len(), "](") < rest.len()
+        if l == '!' && link { c.out.truncate(c.out.len() - 1); push_escape(mut c.out); c.out.push_byte('!') }
+        else if l == '`' && rest[0] == '`' { c.out.push_byte(' ') }
+        else if l == ']' && (rest[0] == '(' || rest[0] == ':') { push_escape(mut c.out) }
+        let k = if l == 0 || is_ws(l) { block_at(rest, true).0 } else { rest.len() }
+        if k < rest.len() && !starts_at(c.out, c.out.len()) { k = rest.len() }
+        c.out.push_bytes(rest[0..k])
+        if k < rest.len() { c.out.push_str(if link { NO_REFERENCE } else { "\\" }) }
+        c.out.push_bytes(rest[k..rest.len()])
+    }
+    c.ours = std.num.min(c.ours, c.out.len())
+}
+
+/// Whether the text of a mark starts at `at`, open or just closed.
+priv fn opens_at(c: Writer, at: u64) -> bool {
+    for m in c.marks { if m.on && m.from == at { return true } }
+    for m in c.closed { if m.from == at { return true } }
+    false
+}
+
+/// Closes bold, italics or struck text. Blanks and stars at its end stay behind the mark, as a mark
+/// after a blank closes nothing, and what holds nothing else gets none.
+priv fn close_emphasis(mut c: Writer, m: InlineMark) {
+    let sign = sign_of(m.kind)
+    let low = std.num.max(m.from, c.ours)
+    let k = c.out.len()
+    while k > low {
+        let (ch, n) = char_before(c.out, k)
+        if ch != '*' && side_of(ch) != Side.Blank { break }
+        k -= n
+    }
+    if k <= m.from { take_out(mut c, m.from, sign.len()); return }
+    let whole = k == c.out.len()
+    if !whole || c.closed_at != k { c.closed.clear(); c.ours_before = c.ours }
+    put_before(mut c.out, k, sign)
+    c.ours = k + sign.len()
+    if !whole { return }
+    c.ours = c.out.len()
+    c.closed.push(ClosedMark { kind: m.kind, from: m.from })
+    c.closed_at = c.out.len()
+}
+
+/// How long the marks that closed last are together, when nothing has come since.
+priv fn closed_len(c: Writer) -> u64 {
+    if c.closed_at != c.out.len() || c.gap > 0 { return 0 }
+    let n: u64 = 0
+    for m in c.closed { n += sign_of(m.kind).len() }
+    n
+}
+
+/// Whether marks are of both kinds: stars and tildes side by side are punctuation to each other.
+priv fn mixed(marks: Vec<ClosedMark>) -> bool {
+    let struck: u64 = 0
+    for m in marks { if m.kind == MarkKind.Struck { struck += 1 } }
+    struck > 0 && struck < marks.len()
+}
+
+/// Whether the marks that closed last do not count when a letter comes next.
+priv fn closing_fails(c: Writer, h: [u8], at: u64) -> bool {
+    let n = closed_len(c)
+    if n == 0 || side_of(char_at(h, at).0) != Side.Letter { return false }
+    mixed(c.closed) || side_of(char_before(c.out, c.out.len() - n).0) == Side.Sign
+}
+
+/// Marks that closed behind punctuation count for nothing when a letter comes next, as in
+/// "**Note:**text". The punctuation goes behind them, or they go.
+priv fn mend_closing(mut c: Writer) {
+    let e = c.out.len() - closed_len(c)
+    let low = c.ours_before
+    for m in c.closed { low = std.num.max(low, m.from) }
+    let k = e
+    while k > low {
+        let (ch, n) = char_before(c.out, k)
+        if side_of(ch) != Side.Sign || (k - n > low && c.out.byte(k - n - 1) == '\\') { break }
+        k -= n
+    }
+    // A "<" at the end meets the next text now.
+    let angle = if c.angle_end == e { e - std.num.min(e, c.angle_at) } else { 0 }
+    let moves = k > low && side_of(char_before(c.out, k).0) == Side.Letter && !mixed(c.closed)
+    let tail = c.out.view_range(if moves { k } else { e }, e).to_vec()
+    c.out.truncate(e - tail.len())
+    if moves {
+        for m in c.closed { c.out.push_str(sign_of(m.kind)) }
+        c.out.push_bytes(tail)
+    } else { for m in c.closed { take_out(mut c, m.from, sign_of(m.kind).len()) } }
+    c.closed.clear()
+    c.closed_at = 0
+    c.ours = c.out.len()
+    c.angle_end = if angle > 0 { c.out.len() } else { 0 }
+    c.angle_at = c.out.len() - angle
+}
+
+/// Whether the first of the marks to open would run into the ones that have just closed: stars of
+/// two kinds side by side are told apart by nobody.
+priv fn runs_together(c: Writer, kinds: Vec<ClosedMark>) -> bool {
+    if closed_len(c) == 0 { return false }
+    let i = c.closed.len()
+    for m in kinds {
+        if i == 0 { return false }
+        i -= 1
+        let k = c.closed[i].kind
+        if k != m.kind { return k != MarkKind.Struck && m.kind != MarkKind.Struck }
+    }
+    false
+}
+
+/// Whether a link or code inside the mark `j` is open already, so that the mark has to wait.
+priv fn around_open(c: Writer, j: u64) -> bool {
+    for i in (j + 1)..c.marks.len() { if c.marks[i].on { return true } }
+    false
+}
+
+/// Whether what is open began with three stars. One or two more right behind a word would close a
+/// part of them.
+priv fn in_three(c: Writer) -> bool {
+    for m in c.marks { if m.on && m.kind != MarkKind.Link && m.kind != MarkKind.Code && three_at(c.out, m.from) { return true } }
+    if closed_len(c) > 0 { for m in c.closed { if three_at(c.out, m.from) { return true } } }
+    false
+}
+
+/// Whether the stars around `at` are three.
+priv fn three_at(out: std.bytes.Bytes, at: u64) -> bool {
+    let s = at
+    let e = at
+    while s > 0 && at - s < 3 && out.byte(s - 1) == '*' { s -= 1 }
+    while e < out.len() && e - s < 3 && out.byte(e) == '*' { e += 1 }
+    e - s >= 3
+}
+
+/// Gets bold and italics ready for the word `h[w..e]` of node `at`: a mark opens only before a
+/// letter, or behind a blank or punctuation. Returns where the text goes on that they may open for.
+/// `block` is where a word that would start a block needs a backslash.
+priv fn before_marks(mut c: Writer, h: [u8], w: u64, e: u64, at: u32, block: u64) -> u64 {
+    let opens = false
+    let kinds: Vec<ClosedMark> = []
+    // Whether a link or code opens too: around the marks, or inside them.
+    let outer = false
+    let inner = false
+    for j in 0..c.marks.len() {
+        let m = c.marks[j]
+        // Those that are open close at the end of a line.
+        if (m.on && c.gap < LINE) || m.spent || at < m.waits { continue }
+        if m.kind != MarkKind.Link && m.kind != MarkKind.Code {
+            if c.gap < LINE && around_open(c, j) { continue }
+            opens = true
+            kinds.push(ClosedMark { kind: m.kind, from: 0 })
+        } else if opens { inner = true } else { outer = true }
+    }
+    if !outer && !inner && closing_fails(c, h, w) { mend_closing(mut c) }
+    if !opens { return w }
+    // A mark that has just closed and one that opens here count as one.
+    let side = if outer || c.gap > 0 { Side.Blank } else { side_of(char_before(c.out, c.out.len() - closed_len(c)).0) }
+    let tight = side == Side.Letter
+    let k = w
+    // The stars of a "*args" in italics, or right before them.
+    let signs = h[w] == '*' || h[w] == '~' || (c.gap == 0 && !outer && c.closed_at != c.out.len() && (last(c.out) == '*' || last(c.out) == '~'))
+    if signs || (!outer && runs_together(c, kinds)) || (tight && (inner || mixed(kinds))) || ((side != Side.Blank || mixed(kinds)) && in_three(c)) { k = e }
+    else {
+        while k < e {
+            let (ch, n) = char_at(h, k)
+            let next = side_of(ch)
+            if next == Side.Letter || (next == Side.Sign && !tight) { break }
+            k = std.num.min(k + n, e)
+        }
+    }
+    if k == w { return w }
+    c.hold = true
+    ready(mut c, at)
+    c.hold = false
+    push_word(mut c, h, w, k, block)
+    k
+}
+
+/// Pushes a backslash that is one, whatever stands before it.
+priv fn push_escape(mut t: std.bytes.Bytes) {
+    if last(t) == '\\' { settle(mut t) }
+    t.push_byte('\\')
+}
+
+@derive(Copy, Eq) priv enum TagStart { No, Yes, Open }
+
+/// Whether the `<` at `i` could start a tag, a comment or an address in angle brackets. At the
+/// end of a text the next one decides.
+priv fn opens_tag(h: [u8], i: u64) -> TagStart {
+    let j = i + 1
+    if j == h.len { return .Open }
+    if h[j] == '/' || h[j] == '!' || h[j] == '?' { return .Yes }
+    if !is_alpha(h[j]) { return .No }
+    while j < h.len && (is_name_byte(h[j]) || h[j] == '.' || h[j] == '+') { if h[j] == ':' { return .Yes }; j += 1 }
+    if j == h.len { .Open } else if h[j] == '>' || h[j] == '/' || h[j] == '@' || is_ws(h[j]) { .Yes } else { .No }
+}
+
+/// Whether the backticks in a text pair up to inline code there. Others are escaped.
+priv fn ticks_pair(h: [u8]) -> bool {
+    let size: u64 = 0
+    let runs: u64 = 0
+    let i: u64 = 0
+    while i < h.len {
+        i = std.bytes.find_byte(h, i, h.len, '`')
+        if i == h.len { break }
+        let s = i
+        while i < h.len && h[i] == '`' { i += 1 }
+        if (runs > 0 && i - s != size) || (s > 0 && h[s - 1] == '\\') { return false }
+        size = i - s
+        runs += 1
+    }
+    // A block of code cannot start in a text.
+    runs % 2 == 0 && size < 3
+}
+
+/// Where a text at the start of a line needs a backslash, so as not to be something else than a
+/// paragraph: a heading, a block of code or the address of a reference, and right below other text
+/// (`under`) also what makes a heading or the header of a table of that. What reads the same either
+/// way, as a quote or an item does, stays as it is. Returns the length of the text when there is no
+/// such place, and whether it is nothing but the signs of quotes and items.
+priv fn block_at(h: [u8], under: bool) -> (u64, bool) {
+    let i: u64 = 0
+    let below = under
+    while i < h.len {
+        let b = h[i]
+        let j = i + 1
+        if b == '#' {
+            while j < h.len && h[j] == '#' { j += 1 }
+            return (if j - i <= 6 && (j == h.len || h[j] == ' ') { i } else { h.len }, false)
+        }
+        if b == '~' { return (if i + 2 < h.len && h[j] == '~' && h[j + 1] == '~' { i } else { h.len }, false) }
+        if b == '[' {
+            while j < h.len && h[j] != '[' && h[j] != ']' { j += if h[j] == '\\' { 2 } else { 1 } }
+            return (if j + 1 < h.len && h[j] == ']' && h[j + 1] == ':' { i } else { h.len }, false)
+        }
+        if below && (b == '-' || b == '=' || b == '|' || b == ':') {
+            let other = for x in h[i..h.len] { if x != '-' && x != '=' && x != '|' && x != ':' && x != ' ' { break true } } else { false }
+            if !other { return (i, false) }
+        }
+        if b >= '0' && b <= '9' {
+            while j < h.len && j - i < 10 && h[j] >= '0' && h[j] <= '9' { j += 1 }
+            if j == h.len || (h[j] != '.' && h[j] != ')') { return (h.len, false) }
+            j += 1
+        } else if b != '>' && b != '-' && b != '+' && b != '*' { return (h.len, false) }
+        if j < h.len && b != '>' && h[j] != ' ' { return (h.len, false) }
+        while j < h.len && h[j] == ' ' { j += 1 }
+        i = j
+        below = false
+    }
+    (h.len, true)
+}
+
+/// Writes the word `h[w..e]`, with a backslash at `block` when nothing stands before it on its line.
+priv fn push_word(mut c: Writer, h: [u8], w: u64, e: u64, block: u64) {
+    let k = if block >= w && block < e && starts_line(c) { block } else { e }
+    c.out.push_bytes(h[w..k])
+    if k < e { c.out.push_byte('\\') }
+    c.out.push_bytes(h[k..e])
+}
+
+/// Whether nothing but the signs of quotes and items stands before `i` on its line.
+priv fn starts_at(out: std.bytes.Bytes, i: u64) -> bool {
+    let s = i
+    while s > 0 && i - s < 64 && out.byte(s - 1) != '\n' { s -= 1 }
+    block_at(std.bytes.trim_ascii(out.view_range(s, i)), false).1
+}
+
+/// Whether the last "[" before `e` starts its line, so that a "]:" would make a reference of it.
+priv fn in_label(out: std.bytes.Bytes, e: u64) -> bool {
+    let i = e
+    while i > 0 && e - i < 1000 { i -= 1; if out.byte(i) == '[' { return starts_at(out, i) } }
+    false
+}
+
+/// Text on its way to [[words]], with a backslash before what would be read as Markdown or HTML:
+/// tags, backticks without a partner, the end of a link. Inside a link, brackets that have no
+/// partner get one too; balanced ones stay, as `[Talk [video]](url)` is a link. Stars and
+/// underscores stay as they are, for the sake of those who read the Markdown itself.
+priv fn put_text(mut c: Writer, h: [u8], at: u32) {
+    let n = h.len
+    if n == 0 { return }
+    let bars = c.in_grid && std.bytes.find_byte(h, 0, n, '|') < n
+    let linked = !c.in_code && c.marks.len() > 0 && in_link(c, at)
+    // "](", "]:" and "~~~" may also come from two texts.
+    let split = false
+    if c.gap == 0 && !c.in_code && (h[0] == '(' || h[0] == ':' || h[0] == '~') {
+        let e = c.out.len() - closed_len(c)
+        split = if h[0] == '~' { last(c.out) == '~' } else { char_before(c.out, e).0 == ']' && (h[0] == '(' || in_label(c.out, e)) }
+    }
+    if !bars && !split && (c.in_code || std.bytes.find_byte3(h, 0, n, '<', '`', ']') == n) && !(linked && std.bytes.find_byte(h, 0, n, '[') < n) { words(mut c, h, at); return }
+    let t = std.bytes.Bytes.with_capacity(n + 8)
+    if c.in_code {
+        for b in h { if b == '|' { push_escape(mut t) }; t.push_byte(b) }
+        words(mut c, t.view_of(), at)
+        return
+    }
+    if c.gap == 0 && last(c.out) == '\\' { settle(mut c.out) }
+    if split { t.push_byte('\\') }
+    let pair = ticks_pair(h) && !(h[0] == '`' && c.gap == 0 && char_before(c.out, c.out.len() - closed_len(c)).0 == '`')
+    let keep = linked && balanced(h, pair)
+    let inside = false
+    let open: u64 = 0
+    for i in 0..n {
+        let b = h[i]
+        if b == '`' {
+            if !pair { push_escape(mut t) } else if i == 0 || h[i - 1] != '`' { inside = !inside }
+        } else if b == '|' { if bars { push_escape(mut t) } }
+        else if inside { }
+        else if b == '<' {
+            let start = opens_tag(h, i)
+            // "<div" alone on a line starts HTML as well.
+            let alone = start == TagStart.Open && i + 1 < n && block_at(std.bytes.trim_ascii(h[0..i]), false).1
+            if start == TagStart.Yes || alone { push_escape(mut t) } else if start == TagStart.Open { open = n - i }
+        }
+        else if (b == '[' || b == ']') && linked { if keep { if last(t) == '\\' { settle(mut t) } } else { push_escape(mut t) } }
+        else if b == ']' && i + 1 < n && h[i + 1] == ':' && std.bytes.find_byte(h, 0, i, '[') == i && in_label(c.out, c.out.len()) { push_escape(mut t) }
+        t.push_byte(b)
+        if b == ']' && !inside && i + 1 < n && h[i + 1] == '(' { t.push_byte('\\') }
+    }
+    words(mut c, t.view_of(), at)
+    if open > 0 { c.angle_at = c.out.len() - open; c.angle_end = c.out.len() }
+}
