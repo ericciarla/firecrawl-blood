@@ -27,7 +27,7 @@ priv fn next_attr(h: [u8], mut i: u64, to: u64) -> Option<(Span, Span)> {
         while i < to && is_ws(h[i]) { i += 1 }
         if i < to && (h[i] == '"' || h[i] == '\'') {
             v.s = i + 1
-            v.e = std.bytes.find_byte(h, i + 1, to, h[i])
+            v.e = find_near(h, i + 1, to, h[i])
             i = if v.e < to { v.e + 1 } else { to }
         } else {
             v.s = i
@@ -40,6 +40,16 @@ priv fn next_attr(h: [u8], mut i: u64, to: u64) -> Option<(Span, Span)> {
 
 /// The value of the attribute `want` in `s..e`; the first of a repeated one counts.
 priv fn attr(h: [u8], s: u64, e: u64, want: u64) -> Span {
+    // Most often it comes first, after one blank and with its value in quotes.
+    let n = 8 - want.leading_zeros() / 8
+    if n < 7 && s + 9 <= e && h[s] == ' ' {
+        let word = lower_word(std.bytes.load_u64_le(h, s + 1)) ^ want
+        let q = h[s + n + 2]
+        if word & ((1u64 << (n * 8)) - 1) == 0 && h[s + n + 1] == '=' && (q == '"' || q == '\'') {
+            let v = s + n + 3
+            return Span { s: v, e: find_near(h, v, e, q), on: true }
+        }
+    }
     let i = s
     while next_attr(h, mut i, e) is .Some((name, v)) { if key(h, name.s, name.e) == want { return v } }
     Span {}

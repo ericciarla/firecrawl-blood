@@ -263,7 +263,7 @@ priv fn opens_tag(h: [u8], i: u64) -> TagStart {
     if h[j] == '/' || h[j] == '!' || h[j] == '?' { return .Yes }
     if !is_alpha(h[j]) { return .No }
     while j < h.len && (is_name_byte(h[j]) || h[j] == '.' || h[j] == '+') { if h[j] == ':' { return .Yes }; j += 1 }
-    if j == h.len { .Open } else if h[j] == '>' || h[j] == '/' || h[j] == '@' || is_ws(h[j]) { .Yes } else { .No }
+    if j == h.len { .Open } else if h[j] == '>' || h[j] == '/' || h[j] == '@' || side_of(char_at(h, j).0) == Side.Blank { .Yes } else { .No }
 }
 
 /// Whether the backticks in a text pair up to inline code there. Others are escaped.

@@ -17,11 +17,25 @@ namespace fcb
 /// One pass over a start tag's attribute text; the first of a repeated attribute wins.
 priv fn parse_attrs(h: [u8], from: u64, to: u64) -> Attrs {
     let at = Attrs {}
+    read_attrs(mut at, h, from, to)
+    at
+}
+
+/// The same in the place of the attributes of another tag, which is quicker than making new ones.
+priv fn read_attrs(mut at: Attrs, h: [u8], from: u64, to: u64) {
+    at.href.on = false
+    at.class.on = false
+    at.id.on = false
+    at.role.on = false
+    at.label.on = false
+    at.aria_hidden.on = false
+    at.style.on = false
+    at.hidden = false
     let i = from
     while i < to {
         while i < to && (is_ws(h[i]) || h[i] == '/') { i += 1 }
         let ns = i
-        while i < to && !is_ws(h[i]) && h[i] != '=' && h[i] != '/' { i += 1 }
+        while i < to && (h[i] > '=' || (h[i] != '=' && h[i] != '/' && !is_ws(h[i]))) { i += 1 }
         let ne = i
         while i < to && is_ws(h[i]) { i += 1 }
         let v = Span { s: i, e: i, on: true }
@@ -30,7 +44,7 @@ priv fn parse_attrs(h: [u8], from: u64, to: u64) -> Attrs {
             while i < to && is_ws(h[i]) { i += 1 }
             if i < to && (h[i] == '"' || h[i] == '\'') {
                 v.s = i + 1
-                v.e = std.bytes.find_byte(h, i + 1, to, h[i])
+                v.e = find_near(h, i + 1, to, h[i])
                 i = if v.e < to { v.e + 1 } else { to }
             } else {
                 v.s = i
@@ -59,7 +73,6 @@ priv fn parse_attrs(h: [u8], from: u64, to: u64) -> Attrs {
         }
         if i == ns { i += 1 }
     }
-    at
 }
 
 /// Classes and ids that mark page furniture, by Firecrawl's lists.
@@ -70,20 +83,28 @@ priv const N_SKIP_LINK: u32 = 4
 /// The numbers beside lines of code.
 priv const N_GUTTER: u32 = 8
 
+priv const CLASS_FURNITURE: str = "navbar footer bottom sidebar side aside modal modal-container popup overlay ad ads advert lang-selector language social social-media social-links menu navigation breadcrumbs share widget cookie fc-decoration grecaptcha-badge"
+priv const CLASS_CONSENT: str = "cky-consent-container cky-modal cky-preference-center"
+priv const CLASS_TOP: str = "header top"
+priv const CLASS_SKIP: str = "skip-link skip-to-content skip-to-content-link skip-main-content sl-skip-link md-skip vpskiplink mw-jump-link"
+priv const CLASS_GUTTER: str = "gutter linenos lineno linenumber line-number line-numbers-rows blob-num hljs-ln-numbers hljs-ln-n react-syntax-highlighter-line-number"
+priv const ID_FURNITURE: str = "footer sidebar modal ad language-selector social nav breadcrumbs share widget cookie"
+priv const ID_CONSENT: str = "onetrust-consent-sdk onetrust-banner-sdk cybotcookiebotdialog truste-consent-track consent_blackbar osano-cm-window"
+
 priv fn class_names() -> Tags {
     let t = Tags { keys: [0; 512], what: [0; 512] }
-    set_tags(mut t, "navbar footer bottom sidebar side aside modal modal-container popup overlay ad ads advert lang-selector language social social-media social-links menu navigation breadcrumbs share widget cookie fc-decoration grecaptcha-badge", N_FURNITURE)
-    set_tags(mut t, "cky-consent-container cky-modal cky-preference-center", N_FURNITURE)
-    set_tags(mut t, "header top", N_TOP)
-    set_tags(mut t, "skip-link skip-to-content skip-to-content-link skip-main-content sl-skip-link md-skip vpskiplink mw-jump-link", N_SKIP_LINK)
-    set_tags(mut t, "gutter linenos lineno linenumber line-number line-numbers-rows blob-num hljs-ln-numbers hljs-ln-n react-syntax-highlighter-line-number", N_GUTTER)
+    set_tags(mut t, CLASS_FURNITURE, N_FURNITURE)
+    set_tags(mut t, CLASS_CONSENT, N_FURNITURE)
+    set_tags(mut t, CLASS_TOP, N_TOP)
+    set_tags(mut t, CLASS_SKIP, N_SKIP_LINK)
+    set_tags(mut t, CLASS_GUTTER, N_GUTTER)
     t
 }
 
 priv fn id_names() -> Tags {
     let t = Tags { keys: [0; 512], what: [0; 512] }
-    set_tags(mut t, "footer sidebar modal ad language-selector social nav breadcrumbs share widget cookie", N_FURNITURE)
-    set_tags(mut t, "onetrust-consent-sdk onetrust-banner-sdk cybotcookiebotdialog truste-consent-track consent_blackbar osano-cm-window", N_FURNITURE)
+    set_tags(mut t, ID_FURNITURE, N_FURNITURE)
+    set_tags(mut t, ID_CONSENT, N_FURNITURE)
     set_tags(mut t, "header", N_TOP)
     t
 }
@@ -93,17 +114,40 @@ priv const IDS: Tags = id_names()
 /// The longest name on either list.
 priv const NAME_MAX: u64 = 37
 
+/// By the last five bits of a name's first letter, the lengths of the names on the lists, as bits.
+/// It spares most names a look at the lists.
+priv const LENGTHS: [u64; 32] = name_lengths()
+
+priv fn name_lengths() -> [u64; 32] {
+    let all: [u64; 32] = [0; 32]
+    for list in [CLASS_FURNITURE, CLASS_CONSENT, CLASS_TOP, CLASS_SKIP, CLASS_GUTTER, ID_FURNITURE, ID_CONSENT] {
+        for name in list.split(" ") { let i = (name.byte(0) & 31).to_u64(); all[i] = all[i] | (1u64 << name.len()) }
+    }
+    all
+}
+
 /// The marks of all names in `v`, which has blanks between them.
 priv fn name_marks(names: Tags, h: [u8], v: Span) -> u32 {
     let all: u32 = 0
-    let i = v.s
-    while i < v.e {
-        while i < v.e && is_ws(h[i]) { i += 1 }
-        let s = i
-        while i < v.e && !is_ws(h[i]) { i += 1 }
-        if i - s < 2 { continue }
-        if i - s <= NAME_MAX { all = all | flags_of(names, key(h, s, i)) }
-        if i - s >= 13 && asks_consent(h, s, i) { all = all | N_FURNITURE }
+    let consent = v.e - v.s >= 13 && (std.bytes.find(h, v.s, v.e, "ookie-") < v.e || std.bytes.find(h, v.s, v.e, "consent-banner") < v.e)
+    // Where the open name starts.
+    let s = v.s
+    let at = v.s
+    while at < v.e {
+        // Where the blanks and the end are in the next 32 bytes.
+        let gaps: u64 = 0
+        if at + 32 <= h.len { gaps = (std.simd.u8x32.load_slice(h, at) <= std.simd.u8x32.splat(32)).bitmask().to_u64() }
+        else { for i in at..v.e { if is_ws(h[i]) { gaps = gaps | (1u64 << (i - at)) } } }
+        if v.e - at <= 32 { gaps = (gaps & ((1u64 << (v.e - at)) - 1)) | (1u64 << (v.e - at)) }
+        while gaps != 0 {
+            let e = at + gaps.trailing_zeros()
+            gaps = gaps & (gaps - 1)
+            let n = e - s
+            if n > 1 && n <= NAME_MAX && (LENGTHS[(h[s] & 31).to_u64()] >> n) & 1 != 0 { all = all | flags_of(names, key(h, s, e)) }
+            if consent && n >= 13 && asks_consent(h, s, e) { all = all | N_FURNITURE }
+            s = e + 1
+        }
+        at += 32
     }
     all
 }

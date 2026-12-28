@@ -11,8 +11,13 @@ namespace fcb
     prose: bool = false
 }
 
-/// Counts a markdown block's visible characters, characters inside link text, and links.
+/// How much prose a page needs to have its edges looked at.
+priv const ENOUGH: u64 = 500
+
+/// Counts a markdown block's visible characters, characters inside link text, and links, as far as
+/// they matter: code is never dropped, and neither is what has this much text outside links.
 priv fn measure(m: [u8], mut b: Block) {
+    if b.code { return }
     let i = b.s
     let depth: u64 = 0
     let line_start = true
@@ -41,7 +46,7 @@ priv fn measure(m: [u8], mut b: Block) {
         }
         if is_ws(ch) || ch == '*' || ch == '`' || ch == '|' || ch == '!' { i += 1; continue }
         b.visible += 1
-        if depth > 0 { b.link_text += 1 }
+        if depth > 0 { b.link_text += 1 } else if b.visible >= b.link_text + ENOUGH { break }
         i += 1
     }
     let first = m[b.s]
@@ -107,12 +112,12 @@ priv fn strip_edges(move md: std.bytes.Bytes) -> std.bytes.Bytes {
     if tail == first { return md }
     let chars = bs[first].visible - bs[first].link_text + bs[tail].visible - bs[tail].link_text
     let x = first + 1
-    while x < tail && chars < 500 {
+    while x < tail && chars < ENOUGH {
         measure(m, mut bs[x])
         if bs[x].prose { chars += bs[x].visible - bs[x].link_text }
         x += 1
     }
-    if chars < 500 { return md }
+    if chars < ENOUGH { return md }
     let out = std.bytes.Bytes.new()
     let dropped = false
     let kept: u64 = 0
@@ -128,7 +133,7 @@ priv fn strip_edges(move md: std.bytes.Bytes) -> std.bytes.Bytes {
         let after_sub = i > 0 && std.bytes.starts_with(m[bs[i - 1].s..bs[i - 1].e], "##")
         let drop = false
         if !after_sub && !b.code && m[b.s] != '#' && b.visible > 0 {
-            let link_row = b.links >= 3 && b.visible <= 500 && b.link_text * 100 >= b.visible * 80
+            let link_row = b.links >= 3 && b.visible <= ENOUGH && b.link_text * 100 >= b.visible * 80
                 && b.link_text / b.links <= 30 && std.bytes.find(m, b.s, b.e, "![") >= b.e
             let copyright = false
             if i > tail && b.visible <= 200 && b.links <= 6 {

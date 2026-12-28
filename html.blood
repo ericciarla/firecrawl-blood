@@ -31,12 +31,23 @@ pub enum LinkUse {
     on: bool = false
 }
 
-@inline priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 12 }
+/// Blanks as bits: a tab, a line feed, a form feed, a carriage return and a space.
+priv const BLANKS: u64 = 0x1_0000_3600
+
+@inline priv fn is_ws(b: u8) -> bool { b <= 32 && (BLANKS >> b.to_u64()) & 1 != 0 }
 
 @inline priv fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
 
 @inline priv fn is_name_byte(b: u8) -> bool {
     is_alpha(b) || (b >= '0' && b <= '9') || b == '-' || b == ':' || b == '_'
+}
+
+/// Where `b` is first in `h[i..e]`, or `e`: quicker than the general search when that is near.
+@inline priv fn find_near(h: [u8], i: u64, e: u64, b: u8) -> u64 {
+    if i + 32 > h.len { return std.bytes.find_byte(h, std.num.min(i, e), e, b) }
+    let hits = (std.simd.u8x32.load_slice(h, i) == std.simd.u8x32.splat(b)).bitmask()
+    if hits != 0 { return std.num.min(e, i + hits.trailing_zeros().to_u64()) }
+    std.bytes.find_byte(h, std.num.min(i + 32, e), e, b)
 }
 
 @inline priv fn lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
