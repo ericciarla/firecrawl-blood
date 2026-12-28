@@ -35,45 +35,90 @@ priv fn stands_for_public(addr: str) -> bool {
 
 /// Hosts that one request may name before it is refused as too much to check.
 priv const HOSTS_MAX: u64 = 200
-/// How often text may be percent-encoded over.
-priv const CODED_MAX: u64 = 3
+/// How many layers of percent-encoding or character references are undone. What has more is refused.
+priv const CODED_MAX: u64 = 8
 
 /// One look through a request.
 priv struct Search {
     /// The private address in it, or "".
     found: str = ""
     too_many: bool = false
+    /// What cannot be read here, so that nobody knows what it names, or "".
+    unread: str = ""
     /// Hosts that turned out to be public.
     public: Vec<str> = []
 }
 
-priv fn Search.over(s: Search) -> bool { s.too_many || s.found.len() > 0 }
+priv fn Search.over(s: Search) -> bool { s.too_many || s.found.len() > 0 || s.unread.len() > 0 }
 
 /// Why a request to the cloud must stay here, or "" when it need not. `body` is read as what
 /// `content_type` says it is; files in a form are the caller's to send.
 pub fn kept_here(target: str, content_type: str, body: [u8]) -> str needs { http.HostLookup } {
     let s = Search {}
     in_text(mut s, target)
-    let kind = std.text.ascii_lower_str(content_type)
     if body.len > 0 && !s.over() {
-        let boundary = if kind.starts_with("multipart/") { attr_in(content_type, kind, "boundary") } else { "" }
-        if boundary.len() > 0 { in_form(mut s, body, std.text.trim_matches(boundary, ";")) } else { in_body(mut s, std.text.from_utf8_lossy(body)) }
+        let boundary = if std.text.ascii_lower_str(content_type).starts_with("multipart/") { param(content_type, "boundary") ?? "" } else { "" }
+        if boundary.len() > 0 { in_form(mut s, body, boundary) } else { in_body(mut s, content_type, body) }
     }
     if s.found.len() > 0 { return "${s.found} can only be reached from this machine or its network, so nothing was sent to Firecrawl cloud." }
+    if s.unread.len() > 0 { return "${s.unread}, so fcb cannot check that it names no private address, and nothing was sent to Firecrawl cloud." }
     if s.too_many { return "This request names more than $HOSTS_MAX sites. fcb checks that none is private before it sends a request to Firecrawl cloud, so send fewer at a time." }
     ""
 }
 
-priv fn in_body(mut s: Search, body: str) needs { http.HostLookup } {
-    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => { in_text(mut s, body); return } }
+/// The parameter `name` of a header such as Content-Type, without its quotes.
+priv fn param(header: str, name: str) -> Option<str> {
+    let b: [u8] = header
+    let quoted = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= b.len {
+        if i < b.len && quoted && b[i] == '\\' { i += 2; continue }
+        if i < b.len && b[i] == '"' { quoted = !quoted }
+        if i >= b.len || (b[i] == ';' && !quoted) {
+            let part = b[from..std.num.min(i, b.len)]
+            let eq = std.bytes.find_byte(part, 0, part.len, '=')
+            if eq < part.len && std.text.ascii_lower_str(std.text.from_utf8_lossy(std.bytes.trim_ascii(part[..eq]))) == name {
+                return .Some(std.text.trim_matches(std.text.from_utf8_lossy(part[(eq + 1)..]).trim(), "\"").clone())
+            }
+            from = i + 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// `body` as text, if it is UTF-8 and nothing calls it something else. ASCII in UTF-16 passes for
+/// UTF-8 with zeros in it.
+priv fn read_text(content_type: str, body: [u8]) -> Option<str> {
+    let charset = std.text.ascii_lower_str(param(content_type, "charset") ?? "utf-8")
+    if charset != "utf-8" && charset != "utf8" && charset != "us-ascii" { return .None }
+    if std.bytes.find_byte(body, 0, body.len, 0) < body.len { return .None }
+    .Some(std.text.from_utf8_slice(body) catch { std.Malformed { .. } => return .None })
+}
+
+priv fn in_body(mut s: Search, content_type: str, body: [u8]) needs { http.HostLookup } {
+    let .Some(text) = read_text(content_type, body) else { s.unread = "This request is not in UTF-8"; return }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => { in_text(mut s, text); return } }
     in_json(mut s, v)
 }
+
+/// The value of the header `name` in the head of a part of a form.
+priv fn part_header(head: str, name: str) -> str {
+    for line in head.split("\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.ascii_lower_str(line[..colon].trim()) == name { return line[(colon + 1)..].trim().clone() }
+    }
+    ""
+}
+
+priv fn is_file(disposition: str) -> bool { !(param(disposition, "filename") is .None) || !(param(disposition, "filename*") is .None) }
 
 /// The fields of a form that are not files.
 priv fn in_form(mut s: Search, body: [u8], boundary: str) needs { http.HostLookup } {
     let mark: [u8] = "--$boundary"
     let at = std.bytes.find(body, 0, body.len, mark)
-    if at >= body.len { in_body(mut s, std.text.from_utf8_lossy(body)); return }
+    if at >= body.len { in_body(mut s, "", body); return }
     while at < body.len && !s.over() {
         let from = at + mark.len
         let to = std.bytes.find(body, from, body.len, mark)
@@ -81,7 +126,11 @@ priv fn in_form(mut s: Search, body: [u8], boundary: str) needs { http.HostLooku
         let head_end = std.bytes.find(part, 0, part.len, "\r\n\r\n")
         let head = std.text.from_utf8_lossy(part[..head_end])
         in_text(mut s, head)
-        if head_end < part.len && !std.text.lower(head).contains("filename") { in_body(mut s, std.text.from_utf8_lossy(part[(head_end + 4)..])) }
+        if head_end < part.len && !is_file(part_header(head, "content-disposition")) {
+            let coding = std.text.ascii_lower_str(part_header(head, "content-transfer-encoding"))
+            if coding.len() > 0 && coding != "7bit" && coding != "8bit" && coding != "binary" { s.unread = "A field of this form is encoded as ${short_of(coding)}"; return }
+            in_body(mut s, part_header(head, "content-type"), part[(head_end + 4)..])
+        }
         at = to
     }
 }
@@ -114,17 +163,25 @@ priv fn names_address(key: str) -> bool {
     false
 }
 
-/// Looks through `text` as it is, and with its percent-encoding undone.
+/// Looks through `text` as it is, and with its percent-encoding and character references undone.
 priv fn in_text(mut s: Search, text: str) needs { http.HostLookup } {
     let t = text.clone()
-    for _ in 0..(CODED_MAX + 1) {
+    for _ in 0..CODED_MAX {
         in_plain(mut s, t)
-        if s.over() || !t.contains("%") { return }
-        let next = ""
-        std.enc.push_percent_decode_lossy(mut next, t)
+        if s.over() { return }
+        let next = undone(t)
         if next == t { return }
         t = next
     }
+    s.unread = "A text in this request is encoded more than $CODED_MAX times over"
+}
+
+priv fn undone(t: str) -> str {
+    let plain = if t.contains("&") { decode_entities(t) } else { t.clone() }
+    if !plain.contains("%") { return plain }
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, plain)
+    out
 }
 
 priv fn host_byte(b: u8) -> bool { is_alpha(b) || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_' || b >= 0x80 }
@@ -166,6 +223,10 @@ priv fn in_plain(mut s: Search, text: str) needs { http.HostLookup } {
         let colons: u64 = 0
         while e < b.len && (host_byte(b[e]) || b[e] == ':') { if b[e] == ':' { colons += 1 }; e += 1 }
         let is_path = e < b.len && (b[e] == '/' || b[e] == '\\')
+        if is_path && e > j && b[e - 1] == ':' && std.bytes.eq_ignore_ascii_case(b, j, e - 1, "file") {
+            s.found = short_of("file:${authority_of(std.text.from_utf8_lossy(b[e..std.num.min(e + 200, b.len)]))}")
+            return
+        }
         if is_path && e > j && b[e - 1] == ':' && ends_with_scheme(b, e - 1) {
             while e < b.len && (b[e] == '/' || b[e] == '\\') { e += 1 }
             let a = authority_of(std.text.from_utf8_lossy(b[e..std.num.min(e + 2048, b.len)]))

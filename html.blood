@@ -238,7 +238,7 @@ pub fn convert(html: str, base: str, how: Conversion) -> Page {
     let picks = picks_of(h, t, how)
     let w = write_main(html, t, site, how.main_only, picks)
     let title = title_of(h, t)
-    let (metadata, description) = read_head(h, t, title)
+    let (metadata, description) = read_head(h, t, title, base)
     // Forums and the like put the whole page there for visitors without JavaScript.
     if w.out.len() < THIN && t.noscript > THIN {
         let plain = read_page(html, true)

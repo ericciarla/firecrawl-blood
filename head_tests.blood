@@ -31,10 +31,21 @@ test "a meta tag cannot pose as what the API writes itself" {
 
 test "links in the head give the icon, the canonical address and the other languages" {
     let m = meta("<link rel='shortcut icon' href=/a.ico><link rel=icon href=/b.ico><link rel='CANONICAL' href=' https://e.com/x '><link rel=alternate hreflang=fr href=/fr><link rel=alternate type='application/rss+xml' title=Feed href=/feed>")
-    assert m == "{\"favicon\":\"/b.ico\",\"canonicalUrl\":\"https://e.com/x\",\"alternates\":[{\"href\":\"/fr\",\"hreflang\":\"fr\"},{\"href\":\"/feed\",\"type\":\"application/rss+xml\",\"title\":\"Feed\"}]}"
+    assert m == "{\"favicon\":\"/b.ico\",\"canonicalUrl\":\"https://e.com/x\",\"alternates\":[{\"href\":\"https://e.com/fr\",\"hreflang\":\"fr\"},{\"href\":\"https://e.com/feed\",\"type\":\"application/rss+xml\",\"title\":\"Feed\"}]}"
+}
+
+test "a tag with a name and a property counts as both" {
+    let m = meta("<meta name=image property='og:image' content=a><meta property='og:image' content=b><meta name property='og:title' content=T><meta name='twitter:description' property='og:description' content=D>")
+    for part in ["\"ogImage\":\"a\"", "\"image\":\"a\"", "\"og:image\":\"b\"", "\"ogTitle\":\"T\"", "\"\":\"T\"", "\"ogDescription\":\"D\"", "\"twitter:description\":\"D\""] { assert m.contains(part) }
+}
+
+test "the attribute where a name belongs wins over the other" {
+    let m = meta("<meta name='og:url' content=n><meta property='og:url' content=p><meta property='dc.date' content=p><meta name='dc.date' content=n><meta name='og:video' content=v>")
+    for part in ["\"ogUrl\":\"p\"", "\"dcDate\":\"n\"", "\"ogVideo\":\"v\""] { assert m.contains(part) }
 }
 
 test "the author is the best of the tags that name one" {
+    assert meta("<meta property=article:author content='https://social.example/a'><meta property=author content=P>").contains("\"author\":\"P\"")
     assert meta("<meta property=og:author content=O><meta property=article:author content=A>").contains("\"author\":\"A\"")
     assert meta("<meta property=article:author content=A><meta name=author content=' N '>").contains("\"author\":\"N\"")
 }
