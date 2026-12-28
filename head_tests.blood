@@ -34,6 +34,13 @@ test "links in the head give the icon, the canonical address and the other langu
     assert m == "{\"favicon\":\"/b.ico\",\"canonicalUrl\":\"https://e.com/x\",\"alternates\":[{\"href\":\"https://e.com/fr\",\"hreflang\":\"fr\"},{\"href\":\"https://e.com/feed\",\"type\":\"application/rss+xml\",\"title\":\"Feed\"}]}"
 }
 
+test "the canonical address is a whole one, joined to the page's own" {
+    for (href, want) in [("../x?a=1&amp;b=2", "https://e.com/x?a=1&b=2"), ("//o.org/ü", "https://o.org/%C3%BC"), ("android-app://com.e/https/e.com/", "android-app://com.e/https/e.com/")] {
+        assert meta("<base href='https://base.org/'><link rel=canonical href='$href'>") == "{\"canonicalUrl\":\"$want\"}"
+    }
+    assert meta("<link rel=canonical href='JavaScript:x'><link rel=alternate href='https://['>") == "{}"
+}
+
 test "a tag with a name and a property counts as both" {
     let m = meta("<meta name=image property='og:image' content=a><meta property='og:image' content=b><meta name property='og:title' content=T><meta name='twitter:description' property='og:description' content=D>")
     for part in ["\"ogImage\":\"a\"", "\"image\":\"a\"", "\"og:image\":\"b\"", "\"ogTitle\":\"T\"", "\"\":\"T\"", "\"ogDescription\":\"D\"", "\"twitter:description\":\"D\""] { assert m.contains(part) }

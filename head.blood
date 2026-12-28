@@ -170,9 +170,11 @@ priv fn rel_of(h: [u8], v: Span) -> Rel {
 }
 
 /// `href` as a whole address, or "".
-priv fn whole(page: str, href: str) -> str {
-    let u = std.url.resolve(page, href) catch { std.Malformed { .. } => return "" }
-    u.href()
+priv fn whole(page: Site, href: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if push_abs(mut out, page, href, true) { return text_of(move out) }
+    let u = std.url.resolve(page.base, href) catch { std.Malformed { .. } => return "" }
+    if u.scheme == "javascript" || u.scheme == "data" { "" } else { u.href() }
 }
 
 /// What the link tags say.
@@ -186,7 +188,7 @@ priv struct Links {
 priv const ABOUT: [str; 3] = ["hreflang", "type", "title"]
 priv const K_ABOUT: [u64; 3] = [k("hreflang"), k("type"), k("title")]
 
-priv fn read_link(mut l: Links, h: [u8], m: Node, page: str) {
+priv fn read_link(mut l: Links, h: [u8], m: Node, page: Site) {
     let rel = Span {}
     let href = Span {}
     let about: [Span; 3] = [Span {}; 3]
@@ -278,7 +280,7 @@ priv fn json_ld(text: [u8], room: u64) -> Vec<str> {
 
 /// The metadata of the page at `page` as the API writes it, and its description. The API joins the
 /// canonical address and the other languages' to the page's own, and leaves the icon as it stands.
-priv fn read_head(h: [u8], t: Tree, title: str, page: str) -> (api.Fields, str) {
+priv fn read_head(h: [u8], t: Tree, title: str, page: Site) -> (api.Fields, str) {
     let metas: Vec<Meta> = []
     let links = Links {}
     let language = Span {}
