@@ -1,0 +1,515 @@
+/// The batch tools. Batches of scrapes run on this machine; the rest is the Cloud's.
+namespace fcb.mcp
+
+/// Some of a batch's operations, as JSON.
+priv struct Page {
+    job: std.json.Value
+    ops: Vec<std.json.Value> = []
+    /// How many there are with the tag that was asked for.
+    total: u64 = 0
+    /// Whether some that belong to the page had no room.
+    cut: bool = false
+    /// Operations with that tag that are still to end.
+    left: u64 = 0
+    exports: Vec<std.json.Value> = []
+}
+
+/// Which operations to show.
+priv struct Wanted {
+    /// The first operation to look at.
+    from: u64 = 0
+    tag: str = ""
+    offset: u64 = 0
+    limit: u64 = 100
+    data: bool = false
+    /// How many bytes they may take; 0 for any number.
+    room: u64 = 0
+}
+
+/// A file made of a batch's results.
+priv struct Made {
+    bytes: std.bytes.Bytes
+    rows: u64
+}
+
+/// The batches of this session.
+priv shareable service Book {
+    fn has(id: str) -> bool;
+    /// False when there are too many that still run.
+    fn create(id: str, label: str, key: std.crypto.SipKey, now: i64) -> bool;
+    /// Adds operations and tells the workers. `limit` 0 leaves the batch's as it is. Gives back the
+    /// place of the first; nothing when the batch is gone or would have too many.
+    fn add(id: str, ops: Vec<Op>, limit: u64, now: i64) -> Option<u64>;
+    fn take(now: i64) -> Option<Job>;
+    fn land(job: Job, data: str, error: str, code: str, now: i64);
+    /// How many operations from place `from` on are still to end.
+    fn left(id: str, from: u64) -> u64;
+    fn cancel(id: str, from: u64, now: i64) -> u64;
+    fn page(id: str, w: Wanted, now: i64) -> Option<Page>;
+    /// The newest first.
+    fn list(limit: u64, now: i64) -> Vec<std.json.Value>;
+    fn export(id: str, tag: str, all: bool, format: str, columns: Vec<str>, now: i64) -> Option<Made>;
+    fn exported(id: str, json: str, now: i64);
+}
+
+priv layer HeldBatches(bell: std.sync.Channel<bool>): Book {
+    let all: std.sync.Shared<std.sync.Mutex<Batches>> = std.sync.Shared.new_mutex<Batches>(Batches {})
+
+    fn has(id: str) -> bool { std.sync.Shared.with_mutex(all) { b => b.find(id) is .Some(_) } }
+    fn create(id: str, label: str, key: std.crypto.SipKey, now: i64) -> bool {
+        std.sync.Shared.with_mutex(all) { mut b =>
+            b.items.push(Batch { id: id.clone(), label: label.clone(), created: now, updated: now, places: std.SecureMap.with_key(key) })
+            b.trim(now, 0, id)
+            let fits = b.items.len() <= BATCHES_MOST
+            if !fits { b.items.retain(|x| x.id != id) }
+            fits
+        }
+    }
+    fn add(id: str, ops: Vec<Op>, limit: u64, now: i64) -> Option<u64> {
+        let first: Option<u64> = std.sync.Shared.with_mutex(all) { mut b =>
+            if b.find(id) is .Some(i) && b.items[i].ops.len() + ops.len() <= OPS_MOST {
+                let first = b.items[i].ops.len()
+                if limit > 0 { b.items[i].limit = limit }
+                b.add(i, ops.clone(), now)
+                .Some(first)
+            } else { .None }
+        }
+        // A bell that is full wakes every worker anyway.
+        for _ in 0..std.num.min(ops.len(), BATCH_WORKERS) { let _ = bell.try_send(true) is .Ok(_) }
+        first
+    }
+    fn take(now: i64) -> Option<Job> { std.sync.Shared.with_mutex(all) { mut b => b.take(now) } }
+    fn land(job: Job, data: str, error: str, code: str, now: i64) { std.sync.Shared.with_mutex(all) { mut b => b.land(job, data.clone(), error.clone(), code.clone(), now) } }
+    fn left(id: str, from: u64) -> u64 {
+        std.sync.Shared.with_mutex(all) { b =>
+            let n: u64 = 0
+            if b.find(id) is .Some(i) { for k in from..b.items[i].ops.len() { if !ended(b.items[i].ops[k].state) { n += 1 } } }
+            n
+        }
+    }
+    fn cancel(id: str, from: u64, now: i64) -> u64 { std.sync.Shared.with_mutex(all) { mut b => if b.find(id) is .Some(i) { b.cancel(i, from, now) } else { 0 } } }
+    fn page(id: str, w: Wanted, now: i64) -> Option<Page> { std.sync.Shared.with_mutex(all) { b => if b.find(id) is .Some(i) { .Some(page_in(b.items[i], w, now)) } else { .None } } }
+    fn list(limit: u64, now: i64) -> Vec<std.json.Value> {
+        std.sync.Shared.with_mutex(all) { b =>
+            let out: Vec<std.json.Value> = []
+            let i = b.items.len()
+            while i > 0 && out.len() < limit { i -= 1; out.push(batch_json(b.items[i], now)) }
+            out
+        }
+    }
+    fn export(id: str, tag: str, all_ops: bool, format: str, columns: Vec<str>, now: i64) -> Option<Made> {
+        std.sync.Shared.with_mutex(all) { b =>
+            if b.find(id) is .Some(i) {
+                let places: Vec<u64> = []
+                for k in 0..b.items[i].ops.len() {
+                    let done = b.items[i].ops[k].state == State.Completed
+                    if (all_ops || done) && (tag.len() == 0 || b.items[i].ops[k].tag == tag) { places.push(k) }
+                }
+                .Some(Made { rows: places.len(), bytes: export_bytes(b.items[i], places, format, columns, now) })
+            } else { .None }
+        }
+    }
+    fn exported(id: str, json: str, now: i64) {
+        std.sync.Shared.with_mutex(all) { mut b => if b.find(id) is .Some(i) {
+            b.items[i].exports.push(json.clone())
+            b.items[i].updated = now
+        } }
+    }
+}
+
+priv fn page_in(x: Batch, w: Wanted, now: i64) -> Page {
+    let page = Page { job: batch_json(x, now) }
+    let used: u64 = 0
+    for k in w.from..x.ops.len() {
+        if w.tag.len() > 0 && x.ops[k].tag != w.tag { continue }
+        let n = page.total
+        page.total += 1
+        if !ended(x.ops[k].state) { page.left += 1 }
+        if page.cut || n < w.offset || n - w.offset >= w.limit { continue }
+        let op = op_json(x, k, w.data)
+        used += op.encode().len() + 1
+        if w.room > 0 && used > w.room && page.ops.len() > 0 { page.cut = true; continue }
+        page.ops.push(move op)
+    }
+    // The last ones, because an answer has little room for them.
+    let skip = if x.exports.len() > EXPORTS_SHOWN { x.exports.len() - EXPORTS_SHOWN } else { 0 }
+    for k in skip..x.exports.len() { page.exports.push(parsed(x.exports[k]) ?? .Null) }
+    page
+}
+
+priv const EXPORTS_SHOWN: u64 = 5
+/// How long a call waits for its batch before it answers with what there is. Clients give up on a
+/// call after two minutes or more.
+priv const WAIT_MOST_MS: i64 = 110_000
+/// Batches with more operations are not waited for, unless the call says so.
+priv const WAITED_OPS: u64 = 20
+priv const JOB_TOOLS: str = "firecrawl_job_"
+priv const BATCH_TOOLS: str = "firecrawl_batch_"
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// `n` random bytes in hex.
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    for b in std.sys.Random.bytes(n)? { for d in [b >> 4, b & 15] { out.push_byte(if d < 10 { '0' + d } else { 'a' + d - 10 }) } }
+    out.into_str_lossy()
+}
+
+/// Runs a batch's scrapes until the session ends.
+priv fn serve_batches(bell: std.sync.Channel<bool>) needs { Host, Book, std.sys.Clock } {
+    loop {
+        let _ = bell.recv() catch { std.sync.ChannelClosed { .. } => return }
+        while Book.take(now_ms()) is .Some(job) {
+            let r = Host.call(fcb.api.Request { method: "POST", path: "/v2/scrape", body: job.body.clone() })
+            let failure = parsed(r.body) ?? .Null
+            match page_of("firecrawl_scrape", r) {
+                .Ok(v) => Book.land(job, v.encode(), "", "", now_ms()),
+                .Err(_) => {
+                    let said = text_at(failure, "error")
+                    if said.len() == 0 { said = "The scrape failed (HTTP ${r.status})" }
+                    let code = text_at(failure, "code")
+                    Book.land(job, "", said[..said.floor_char_boundary(std.num.min(said.len(), 2000))].clone(), if code.len() > 0 { code } else { status_code(r.status) }, now_ms())
+                },
+            }
+        }
+    }
+}
+
+/// A batch tool's call.
+priv struct BatchCall {
+    room: u64
+    /// The name it was called by.
+    name: str
+    /// Whether that is one of the older names.
+    old: bool
+    cloud: Cloud
+    /// The folder for temporary files.
+    temp: str
+    /// The arguments as they were sent.
+    raw: std.json.Value
+}
+
+/// Answers a batch tool. `tool` is its name after "firecrawl_batch_".
+priv fn batch(c: BatchCall, tool: str, move args: Obj) -> Outcome needs { Host, Caller, Book, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let done = try {
+        if tool == "create" || tool == "run" { batch_run(c, move args, tool == "create")? }
+        else if tool == "status" { batch_status(c, move args) }
+        else if tool == "export" { batch_export(c, move args)? }
+        else { batch_cancel(c, move args) }
+    } catch { std.os.Errno { .. } => Turn.Here(refused("server_error", "This machine gave fcb no random numbers, which a batch needs for its name.")) }
+    match move done {
+        .Here(a) => .Result { json: result_json(if c.old { deprecated(tool, move a) } else { move a }) },
+        .Cloud => cloud_call(c.room, c.name, c.raw),
+    }
+}
+
+/// Who answers a batch call.
+priv enum Turn { Here(Answer), Cloud }
+
+priv fn deprecated(tool: str, move a: Answer) -> Answer {
+    a.more.push(",{\"type\":\"text\",\"text\":\"Deprecated. Use $BATCH_TOOLS$tool when available. Existing job IDs still work.\"}")
+    a
+}
+
+/// An error as the API would give it.
+priv fn api_error(c: BatchCall, status: u16, message: str) -> Turn {
+    let o = Obj {}
+    o.put("success", flag(false))
+    o.put_text("error", message)
+    match answered(c.name, fcb.api.Reply { status, body: o.value().encode() }) { .Err(a) => .Here(a), .Ok(_) => .Here(told(message)) }
+}
+
+/// For a batch this session does not have.
+priv fn elsewhere(c: BatchCall) -> Turn {
+    if c.cloud == Cloud.Account { return .Cloud }
+    api_error(c, 404, "Job not found. Batches on this machine end with the session that started them.")
+}
+
+priv fn batch_run(c: BatchCall, move args: Obj, create: bool) -> Turn needs { Caller, Book, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.os.Errno } {
+    let sent = if args.take("ops") is .Some(v) { items_of(move v) } else { [] }
+    let export = args.take("export")
+    let is_async: Option<bool> = if args.get("async") is .Some(v) { v.as_bool() } else { .None }
+    if export is .Some(_) && is_async == .Some(true) { return .Here(told("export cannot be combined with async: true; wait for completion with ${BATCH_TOOLS}status(wait: true) and call ${BATCH_TOOLS}export.")) }
+    if export is .Some(_) && sent.len() == 0 { return .Here(told("export requires initial ops on ${BATCH_TOOLS}create.")) }
+    let id = args.text("jobId")
+    let fresh = create || id == "new"
+    if !fresh && !Book.has(id) { return elsewhere(c) }
+    for i in 0..sent.len() {
+        let kind = text_at(sent[i], "op")
+        if kind == "scrape" { continue }
+        if !fresh { return api_error(c, 400, "ops.$i.op: this batch runs on this machine, and \"$kind\" runs on Firecrawl Cloud. Use jobId \"new\" to run it in another batch.") }
+        if c.cloud == Cloud.Account { return .Cloud }
+        return api_error(c, 400, "ops.$i.op: \"$kind\" runs on Firecrawl Cloud, ${if c.cloud == Cloud.Off { "and FIRECRAWL_CLOUD is set so that nothing is sent there" } else { "which needs an account: set FIRECRAWL_API_KEY" }}. This machine runs \"scrape\".")
+    }
+    let now = now_ms()
+    let ops: Vec<Op> = []
+    for i in 0..sent.len() {
+        match op_of(sent[i], now)? { .Ok(op) => ops.push(op), .Err(fault) => return api_error(c, 400, "ops.$i.$fault") }
+    }
+    if fresh {
+        id = "job_${random_hex(12)?}"
+        if !Book.create(id, if args.get("label") is .Some(l) { l.encode() } else { "null" }, std.crypto.SipKey.random()?, now) { return api_error(c, 429, "$BATCHES_MOST batches are still running. Wait for one, or cancel one with ${BATCH_TOOLS}cancel.") }
+    }
+    let count = ops.len()
+    let first = Book.add(id, ops, std.num.min(take_count(mut args, "concurrency"), BATCH_WORKERS), now) ?? { return api_error(c, 400, "A batch has at most ${grouped(OPS_MOST)} operations. Use jobId \"new\" for more.") }
+    let wait = !(is_async ?? (count > WAITED_OPS && export is .None))
+    if wait { wait_for(id, first, count, WAIT_MOST_MS) }
+    if wait && Caller.gone() {
+        let _ = Book.cancel(id, first, now_ms())
+        return .Here(told("The batch was cancelled."))
+    }
+    let o = Obj {}
+    o.put("success", flag(true))
+    let says: Vec<str> = []
+    if export is .Some(e) {
+        let made = write_export(c, id, Obj.of(e.clone()), if c.room == 0 { 0 } else { c.room / 2 })?
+        match made {
+            .Ok(done) => { o.put("export", done.json); if done.says.len() > 0 { says.push(done.says) } },
+            .Err(fault) => return .Here(told("Job $id operations completed, but inline export failed: $fault. Retry with ${BATCH_TOOLS}export using jobId \"$id\".")),
+        }
+    }
+    .Here(ops_answer(c, id, move o, move says, Wanted { from: first, limit: std.num.max(count, 1), data: wait && count > 0 }))
+}
+
+/// Waits until the operations of a batch from place `first` on have ended, for `most` milliseconds at most.
+priv fn wait_for(id: str, first: u64, count: u64, most: i64) needs { Caller, Book, std.sys.Clock } {
+    let until = std.sys.Clock.now() + most.to_u64() * 1_000_000
+    let pause: i64 = 2
+    let last: u64 = 0
+    loop {
+        let left = Book.left(id, first)
+        if left == 0 || Caller.gone() || std.sys.Clock.now() >= until { return }
+        let done = if count > left { count - left } else { 0 }
+        if done > last { last = done; Caller.progress(done, count, "$done of $count operations") }
+        std.sys.Clock.sleep(std.time.millis(pause))
+        pause = std.num.min(pause + pause / 2, 100)
+    }
+}
+
+/// An operation as it was sent, ready to run; or the member that is wrong and why.
+priv fn op_of(v: std.json.Value, now: i64) -> Result<Op, str> needs { std.sys.Random } fails { std.os.Errno } {
+    let o = Obj.of(v.clone())
+    let url = o.text("url")
+    if url.len() == 0 { return .Err("url: a \"scrape\" needs a url") }
+    let low = std.text.lower(url)
+    if !low.starts_with("http://") && !low.starts_with("https://") { return .Err("url: URL must use http or https") }
+    let tag = o.text("tag")
+    let _ = o.take("op")
+    let _ = o.take("tag")
+    let body = api_options(move o)
+    let fault = formats_fault(body)
+    if fault.len() > 0 { return .Err("formats: $fault") }
+    let sent = Obj { keys: body.keys.clone(), values: body.values.clone() }
+    sent.put_text("url", same_url(url))
+    .Ok(Op { id: "op_${random_hex(8)?}", url, tag, input: v.encode(), body: body.value().encode(), key: sent.value().encode(), created: now })
+}
+
+/// `url` without what does not change the page: a fragment, and a lone slash after the host.
+priv fn same_url(url: str) -> str {
+    let u = before(url, "#")
+    let rest = after_first(u, "://")
+    if last_of(rest, "/") == .Some(rest.len() - 1) && before(rest, "/").len() == rest.len() - 1 { u[..(u.len() - 1)].clone() } else { u }
+}
+
+priv fn batch_status(c: BatchCall, move args: Obj) -> Turn needs { Host, Caller, Book, std.sys.Clock } {
+    let id = args.text("jobId")
+    let limit = take_count(mut args, "limit")
+    if id.len() == 0 {
+        if limit > 100 { return .Here(told("limit must be at most 100 when listing recent jobs without a jobId.")) }
+        return .Here(batch_list(c, if limit == 0 { 20 } else { limit }))
+    }
+    if !Book.has(id) { return elsewhere(c) }
+    let tag = args.text("tag")
+    let asked = take_count(mut args, "timeoutMs")
+    if args.get("wait") is .Some(w) && w.as_bool() == .Some(true) {
+        let ms = if asked == 0 { 15_000 } else { std.num.clamp(asked, 100, 30_000) }
+        wait_for(id, 0, Book.left(id, 0), ms.to_i64())
+    }
+    // The older tool sends the results unless it is told not to.
+    let data = if c.old && c.raw.get_view("includeData") is .None { true } else if args.get("includeData") is .Some(d) { d.as_bool() ?? false } else { false }
+    let o = Obj {}
+    o.put("success", flag(true))
+    .Here(ops_answer(c, id, move o, [], Wanted { tag, offset: take_count(mut args, "offset"), limit: if limit == 0 { 100 } else { limit }, data }))
+}
+
+/// The batches of this session, then the account's on the Cloud.
+priv fn batch_list(c: BatchCall, limit: u64) -> Answer needs { Host, Book, std.sys.Clock } {
+    let jobs = Book.list(limit, now_ms())
+    let says: Vec<str> = []
+    if c.cloud == Cloud.Account && jobs.len() < limit {
+        let theirs = match cloud_call(0, c.name, c.raw) { .Result { json } => parsed(json) ?? .Null, .Fault { message, .. } => { let o = Obj {}; o.put("isError", flag(true)); o.put_text("said", message); o.value() } }
+        let block = if theirs.get_view("content") is .Some(b) && b.at_view(0) is .Some(t) { text_at(t, "text") } else { text_at(theirs, "said") }
+        let failed = if theirs.get_view("isError") is .Some(e) { e.as_bool() ?? false } else { false }
+        let found = if theirs.get_view("structuredContent") is .Some(s) { s.to_owned() } else { parsed(block) ?? .Null }
+        if !failed && found.get_view("jobs") is .Some(all) { for x in move items_of(all.to_owned()) { if jobs.len() < limit { jobs.push(move x) } } }
+        else { says.push("Firecrawl Cloud did not list its batches${if block.len() > 0 { ": ${block[..block.floor_char_boundary(std.num.min(block.len(), 300))]}" } else { "" }}") }
+    }
+    let used: u64 = SAYS_ROOM
+    let fit: Vec<std.json.Value> = []
+    let total = jobs.len()
+    for j in move jobs {
+        used += j.encode().len() + 1
+        if c.room > 0 && used > c.room && fit.len() > 0 { break }
+        fit.push(move j)
+    }
+    if fit.len() < total { says.push("These are the newest ${fit.len()} of $total batches: more do not fit in one answer.") }
+    let o = Obj {}
+    o.put("success", flag(true))
+    if says.len() > 0 { o.put_text("notice", std.text.join(says, " ")) }
+    o.put("jobs", list(move fit))
+    shown(o.value(), output_of("${BATCH_TOOLS}status"), true)
+}
+
+/// Finishes an answer about a batch with the operations that were asked for and have room.
+priv fn ops_answer(c: BatchCall, id: str, move o: Obj, move says: Vec<str>, move w: Wanted) -> Answer needs { Book, std.sys.Clock } {
+    let status = w.from == 0 && !(o.get("export") is .Some(_))
+    let base = Obj { keys: o.keys.clone(), values: o.values.clone() }
+    let used = base.value().encode().len() + SAYS_ROOM + 1500
+    w.room = if c.room == 0 { 0 } else if used + 4000 > c.room { 4000 } else { c.room - used }
+    let Option.Some(page) = Book.page(id, w, now_ms()) else { return told("Job not found.") }
+    // Its state can be long as well, when it has many tags.
+    let state = page.job.encode().len()
+    if w.room > 0 && state > 1500 {
+        w.room = if w.room > state + 4000 { w.room - (state - 1500) } else { 4000 }
+        if Book.page(id, w, now_ms()) is .Some(again) { page = again }
+    }
+    let n = page.ops.len()
+    let next = w.offset + n
+    let again = Obj {}
+    again.put_text("jobId", id)
+    if w.tag.len() > 0 { again.put_text("tag", w.tag) }
+    if page.left > 0 { again.put("wait", flag(true)) }
+    if w.data || page.left > 0 { again.put("includeData", flag(true)) }
+    if w.data && page.left > 0 { says.push("${page.left} of ${page.total} operations are still to end. Get their results with ${BATCH_TOOLS}status ${again.value().encode()}.") }
+    let ops: Vec<std.json.Value> = []
+    for op in move page.ops { ops.push(if n == 1 && w.room > 0 && op.encode().len() > w.room { cut_op(move op, id, w, mut says) } else { move op }) }
+    if page.cut {
+        let rest = Obj {}
+        rest.put_text("jobId", id)
+        if w.tag.len() > 0 { rest.put_text("tag", w.tag) }
+        if w.data { rest.put("includeData", flag(true)) }
+        rest.put_number("offset", w.from + next)
+        says.push("These are operations ${w.from + w.offset + 1} to ${w.from + next}: more do not fit in one answer. Read on with ${BATCH_TOOLS}status ${rest.value().encode()}.")
+    }
+    let out = Obj {}
+    out.put("success", flag(true))
+    if says.len() > 0 { out.put_text("notice", std.text.join(says, " ")) }
+    out.put("job", move page.job)
+    out.put("ops", list(move ops))
+    for i in 0..o.keys.len() { out.put(o.keys[i], o.values[i].clone()) }
+    if status && c.name.ends_with("_status") {
+        let p = Obj {}
+        p.put_number("offset", w.offset)
+        p.put_number("limit", if page.cut { n } else { w.limit })
+        p.put_number("total", page.total)
+        p.put("hasMore", flag(next < page.total))
+        p.put("nextOffset", if next < page.total { number(next) } else { .Null })
+        out.put("pagination", p.value())
+        out.put("exports", list(move page.exports))
+    }
+    shown(out.value(), output_of("$BATCH_TOOLS${after_last(c.name, "_")}"), true)
+}
+
+/// An operation whose page is too long for an answer on its own.
+priv fn cut_op(move op: std.json.Value, id: str, w: Wanted, mut says: Vec<str>) -> std.json.Value {
+    let o = Obj.of(move op)
+    let data = o.take("data") ?? .Null
+    let size = data.encode().len()
+    o.put("dataTruncated", flag(true))
+    o.put_number("dataBytes", size)
+    o.put("data", shorten(data, w.room - std.num.min(w.room / 2, 1500)))
+    let call = Obj {}
+    call.put_text("jobId", id)
+    if w.tag.len() > 0 { call.put_text("tag", w.tag) }
+    call.put_text("format", "markdown")
+    call.put("inline", flag(false))
+    says.push("Operation ${o.text("id")} has a result of ${grouped(size)} bytes, so it was cut. For all of it, call ${BATCH_TOOLS}export ${call.value().encode()} and read the file at export.downloadPath, or firecrawl_scrape ${std.json.encode(o.text("target"))} and read on with its offset.")
+    o.value()
+}
+
+/// An export that was written.
+priv struct Written {
+    json: std.json.Value
+    says: str = ""
+}
+
+priv fn batch_export(c: BatchCall, move args: Obj) -> Turn needs { Book, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.os.Errno } {
+    let id = args.text("jobId")
+    if !Book.has(id) { return elsewhere(c) }
+    let done = match write_export(c, id, args, c.room)? { .Ok(w) => w, .Err(fault) => return api_error(c, 400, fault) }
+    let o = Obj {}
+    o.put("success", flag(true))
+    if done.says.len() > 0 { o.put_text("notice", done.says) }
+    o.put("export", done.json)
+    if Book.page(id, Wanted { limit: 0 }, now_ms()) is .Some(p) { o.put("job", p.job.clone()) }
+    .Here(shown(o.value(), output_of("${BATCH_TOOLS}export"), true))
+}
+
+/// Writes an export to a file that only this user can read, and describes it. The text is in the
+/// description if it fits in `room` bytes and was not declined.
+priv fn write_export(c: BatchCall, id: str, options: Obj, room: u64) -> Result<Written, str> needs { Book, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.os.Errno } {
+    let format = if options.text("format").len() > 0 { options.text("format") } else { "markdown" }
+    let which: u64 = 4
+    for i in 0..FORMATS.len() { if FORMATS[i].0 == format { which = i } }
+    let kind = FORMATS[which]
+    let columns: Vec<str> = []
+    if options.get("columns") is .Some(all) { for x in items_of(all.to_owned()) { columns.push(x.as_str() ?? "") } }
+    let known = [n.clone() for n in COLUMNS]
+    for k in columns { if !known.contains(k) { return .Err("columns: there is no column ${std.json.encode(k)}. The columns are ${std.text.join(known, ", ")}.") } }
+    if columns.len() == 0 { columns = move known }
+    let tag = options.text("tag")
+    let now = now_ms()
+    let Option.Some(made) = Book.export(id, tag, options.text("status") == "all", format, columns, now) else { return .Err("Job not found.") }
+    let name = "$id.${kind.1}"
+    let export_id = "exp_${random_hex(12)?}"
+    let folder = std.path.join(c.temp, "fcb-$export_id")
+    let path = std.path.join(folder, name)
+    let size = made.bytes.len()
+    let content = if kind.3 { std.text.from_utf8_lossy(made.bytes.view_of()) } else { "" }
+    let written = try save(folder, path, move made.bytes)
+    if written is .Err(e) { return .Err("cannot write $path: ${e.kind.message()}") }
+    let o = Obj {}
+    o.put_text("id", export_id)
+    o.put_text("jobId", id)
+    o.put_text("format", format)
+    o.put_text("contentType", kind.2)
+    o.put_text("filename", name)
+    o.put_number("bytes", size)
+    o.put_number("rowCount", made.rows)
+    o.put("tag", or_null(tag))
+    o.put_text("downloadPath", path)
+    o.put_text("downloadUrl", file_url(path))
+    o.put("createdAt", iso(now))
+    let short = Obj { keys: o.keys.clone(), values: o.values.clone() }
+    Book.exported(id, short.value().encode(), now)
+    if !kind.3 || (options.get("inline") is .Some(i) && i.as_bool() == .Some(false)) { return .Ok(Written { json: o.value() }) }
+    let long = room > 0 && escaped_len(content) + 3000 > room
+    if long { return .Ok(Written { json: o.value(), says: "The export has ${grouped(size)} bytes, too many for an answer. Read the file at export.downloadPath, narrow it with tag or columns, or read the results with ${BATCH_TOOLS}status {\"jobId\":\"$id\",\"includeData\":true}." }) }
+    o.put_text("encoding", "utf8")
+    o.put_text("content", content)
+    .Ok(Written { json: o.value() })
+}
+
+priv fn save(folder: str, path: str, move bytes: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    std.sys.Fs.write(path, bytes.into_vec())?
+}
+
+priv fn file_url(path: str) -> str {
+    let out = "file://"
+    for part in path.split("/") {
+        if out.len() > 7 || part.len() > 0 { out.push("/") }
+        std.url.encode_component(mut out, part)
+    }
+    out
+}
+
+priv fn batch_cancel(c: BatchCall, move args: Obj) -> Turn needs { Book, std.sys.Clock } {
+    let id = args.text("jobId")
+    if !Book.has(id) { return elsewhere(c) }
+    let o = Obj {}
+    o.put("success", flag(true))
+    o.put_number("cancelledOps", Book.cancel(id, 0, now_ms()))
+    if Book.page(id, Wanted { limit: 0 }, now_ms()) is .Some(p) { o.put("job", p.job.clone()) }
+    .Here(shown(o.value(), output_of("${BATCH_TOOLS}cancel"), true))
+}

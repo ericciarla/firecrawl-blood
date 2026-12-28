@@ -107,10 +107,10 @@ priv fn grouped(n: u64) -> str {
     out
 }
 
-/// A page (or anything else with one long text) in at most `room` bytes, read from byte `offset` of
+/// A page (or anything else with one long text) in at most `most` bytes (0 for any number), read from byte `offset` of
 /// that text. `only` is how a format alone is asked for, and empty if the tool has no formats.
-priv fn fit_page(move v: std.json.Value, offset: u64, room: u64, again: Again) -> std.json.Value {
-    if offset == 0 && (room == 0 || pretty(v).len() <= room) { return move v }
+priv fn fit_page(move v: std.json.Value, offset: u64, most: u64, again: Again) -> std.json.Value {
+    if offset == 0 && (most == 0 || pretty(v).len() <= most) { return move v }
     let from = Obj.of(move v)
     let name = main_member(from)
     let main = from.take(name) ?? std.json.Value.Null
@@ -119,13 +119,13 @@ priv fn fit_page(move v: std.json.Value, offset: u64, room: u64, again: Again) -
         let items: Vec<std.json.Value> = []
         let i: u64 = 0
         for x in move items_of(move main) { if i >= offset { items.push(move x) }; i += 1 }
-        return fit_list(move from, name, move items, offset, total, name, room, again)
+        return fit_list(move from, name, move items, offset, total, name, most, again)
     }
     let says: Vec<str> = []
     if from.take("warning") is .Some(w) && w.as_str() is .Some(s) && s.len() > 0 { says.push(s[..s.floor_char_boundary(500)].clone()) }
     let out = Obj {}
     out.put_text("warning", "")
-    let room = if room == 0 { std.u64.MAX / 2 } else { std.num.max(room, 4000) }
+    let room = if most == 0 { std.u64.MAX / 2 } else { std.num.max(most, 4000) }
     let used = SAYS_ROOM
     let rest = Obj {}
     if offset == 0 {

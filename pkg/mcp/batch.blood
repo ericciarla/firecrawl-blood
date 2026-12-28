@@ -1,0 +1,327 @@
+/// Batches of scrapes that run on this machine, in memory, for as long as the session.
+namespace fcb.mcp
+
+@derive(Copy, Eq)
+priv enum State { Queued, Running, Completed, Failed, Cancelled }
+
+/// One scrape of a batch.
+priv struct Op {
+    id: str
+    url: str
+    /// Empty when it has none.
+    tag: str
+    /// The operation as it was sent, as JSON.
+    input: str
+    /// The body for /v2/scrape.
+    body: str
+    /// Two operations of a batch with the same key are done once.
+    key: str
+    /// The place of the operation whose result this one shares.
+    source: Option<u64> = .None
+    state: State = State.Queued
+    /// Milliseconds since 1970; 0 for not yet.
+    created: i64
+    started: i64 = 0
+    ended: i64 = 0
+    /// The page, as JSON.
+    data: str = ""
+    error: str = ""
+    code: str = ""
+}
+
+priv struct Batch {
+    id: str
+    /// As JSON.
+    label: str
+    created: i64
+    updated: i64
+    /// Scrapes at once.
+    limit: u64 = BATCH_DEFAULT
+    running: u64 = 0
+    /// No operation before this one is queued.
+    next: u64 = 0
+    ops: Vec<Op> = []
+    /// Where an operation with this key is.
+    places: std.SecureMap<str, u64>
+    /// What was exported, as JSON.
+    exports: Vec<str> = []
+    bytes: u64 = 0
+}
+
+pub struct Batches {
+    items: Vec<Batch> = []
+}
+
+/// A scrape to run now.
+priv struct Job {
+    batch: str
+    op: u64
+    body: str
+}
+
+/// Scrapes at once in a batch that does not say, in one that does, and in all of them.
+priv const BATCH_DEFAULT: u64 = 8
+priv const BATCH_WORKERS: u64 = 16
+priv const BATCHES_MOST: u64 = 100
+priv const OPS_MOST: u64 = 10_000
+/// Results that are kept, in bytes.
+priv const RESULTS_MOST: u64 = 256 << 20
+priv const BATCH_LIFE_MS: i64 = 24 * 60 * 60 * 1000
+
+pub fn Batches.find(b: Batches, id: str) -> Option<u64> {
+    for i in 0..b.items.len() { if b.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn ended(s: State) -> bool { s != State.Queued && s != State.Running }
+
+/// Drops finished batches that are too old, then the oldest until there is room for `more` bytes.
+pub fn Batches.trim(mut b: Batches, now: i64, more: u64, but: str) {
+    let bytes = more
+    for x in b.items { bytes += x.bytes }
+    let i: u64 = 0
+    while i < b.items.len() {
+        let full = bytes > RESULTS_MOST || b.items.len() > BATCHES_MOST
+        let old = now > b.items[i].created + BATCH_LIFE_MS
+        if (full || old) && b.items[i].id != but && !working(b.items[i]) {
+            bytes -= b.items[i].bytes
+            b.items[i].id = ""
+            b.items.retain(|x| x.id.len() > 0)
+        } else { i += 1 }
+    }
+}
+
+/// Whether an operation of it is still to end.
+priv fn working(x: Batch) -> bool {
+    if x.running > 0 { return true }
+    for o in x.ops { if !ended(o.state) { return true } }
+    false
+}
+
+/// Adds operations to a batch. An operation that was asked for before in it is not done again,
+/// unless it failed.
+pub fn Batches.add(mut b: Batches, at: u64, move ops: Vec<Op>, now: i64) {
+    b.items[at].updated = now
+    for o in move ops {
+        let place = b.items[at].ops.len()
+        let first = b.items[at].places.get(o.key) ?? place
+        if first != place && b.items[at].ops[first].state != State.Failed && b.items[at].ops[first].state != State.Cancelled {
+            o.source = .Some(first)
+            o.state = if b.items[at].ops[first].state == State.Completed { State.Completed } else { State.Queued }
+            if o.state == State.Completed { o.started = now; o.ended = now }
+        } else { b.items[at].places.insert(o.key.clone(), place) }
+        b.items[at].ops.push(move o)
+    }
+}
+
+/// The next scrape to run: from the batch that runs the fewest, within its limit.
+pub fn Batches.take(mut b: Batches, now: i64) -> Option<Job> {
+    let best: Option<u64> = .None
+    for i in 0..b.items.len() {
+        if b.items[i].running >= b.items[i].limit { continue }
+        while b.items[i].next < b.items[i].ops.len() {
+            let n = b.items[i].next
+            if b.items[i].ops[n].state == State.Queued && b.items[i].ops[n].source is .None { break }
+            b.items[i].next += 1
+        }
+        if b.items[i].next == b.items[i].ops.len() { continue }
+        if best is .Some(x) && b.items[x].running <= b.items[i].running { continue }
+        best = .Some(i)
+    }
+    let Option.Some(i) = best else { return .None }
+    let n = b.items[i].next
+    b.items[i].next += 1
+    b.items[i].running += 1
+    b.items[i].ops[n].state = .Running
+    b.items[i].ops[n].started = now
+    for k in 0..b.items[i].ops.len() { if b.items[i].ops[k].source == .Some(n) && b.items[i].ops[k].state == State.Queued { b.items[i].ops[k].state = .Running; b.items[i].ops[k].started = now } }
+    .Some(Job { batch: b.items[i].id.clone(), op: n, body: b.items[i].ops[n].body.clone() })
+}
+
+/// Notes how a scrape ended: with `data`, or with an error.
+pub fn Batches.land(mut b: Batches, job: Job, move data: str, move error: str, move code: str, now: i64) {
+    b.trim(now, data.len(), job.batch)
+    let Option.Some(i) = b.find(job.batch) else { return }
+    let held = data.len()
+    for x in b.items { held += x.bytes }
+    if held > RESULTS_MOST {
+        data = ""
+        code = "BATCH_TOO_LARGE"
+        error = "fcb keeps at most ${RESULTS_MOST >> 20} MB of batch results, and they are full. Export this batch and run the rest in a new one."
+    }
+    b.items[i].running -= 1
+    b.items[i].updated = now
+    b.items[i].bytes += data.len()
+    let state = if code.len() > 0 { State.Failed } else { State.Completed }
+    for k in job.op..b.items[i].ops.len() {
+        if k != job.op && b.items[i].ops[k].source != .Some(job.op) { continue }
+        if ended(b.items[i].ops[k].state) { continue }
+        b.items[i].ops[k].state = state
+        b.items[i].ops[k].ended = now
+        b.items[i].ops[k].error = error.clone()
+        b.items[i].ops[k].code = code.clone()
+    }
+    b.items[i].ops[job.op].data = move data
+}
+
+/// Cancels what has not started, from operation `from` on. Gives back how many operations that were.
+pub fn Batches.cancel(mut b: Batches, at: u64, from: u64, now: i64) -> u64 {
+    let n: u64 = 0
+    for k in from..b.items[at].ops.len() {
+        if b.items[at].ops[k].state != State.Queued { continue }
+        b.items[at].ops[k].state = .Cancelled
+        b.items[at].ops[k].ended = now
+        n += 1
+    }
+    b.items[at].updated = now
+    n
+}
+
+priv fn state_name(s: State) -> str {
+    match s { .Queued => "queued", .Running => "running", .Completed => "completed", .Failed => "failed", .Cancelled => "cancelled" }
+}
+
+/// An instant as JavaScript writes it: 2026-12-28T19:23:38.740Z.
+priv fn iso(ms: i64) -> std.json.Value {
+    if ms <= 0 { return .Null }
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })
+    let rest = "${1000 + ms % 1000}"
+    text("${before(whole, "Z")}.${rest[1..]}Z")
+}
+
+priv fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+/// How many operations are in each state.
+@derive(Copy)
+priv struct Tally {
+    total: u64 = 0
+    queued: u64 = 0
+    running: u64 = 0
+    completed: u64 = 0
+    failed: u64 = 0
+    cancelled: u64 = 0
+}
+
+pub fn Tally.count(mut t: Tally, s: State) {
+    t.total += 1
+    match s { .Queued => t.queued += 1, .Running => t.running += 1, .Completed => t.completed += 1, .Failed => t.failed += 1, .Cancelled => t.cancelled += 1 }
+}
+
+pub fn Tally.members(t: Tally) -> Obj {
+    let o = Obj {}
+    o.put_number("total", t.total)
+    o.put_number("queued", t.queued)
+    o.put_number("running", t.running)
+    o.put_number("completed", t.completed)
+    o.put_number("failed", t.failed)
+    o.put_number("cancelled", t.cancelled)
+    o
+}
+
+/// A batch's state lists this many of its tags.
+priv const TAGS_SHOWN: u64 = 40
+
+/// A batch as `job` in an answer.
+priv fn batch_json(x: Batch, now: i64) -> std.json.Value {
+    let all = Tally {}
+    let shared: u64 = 0
+    let tags: Vec<str> = []
+    let by_tag: Vec<Tally> = []
+    let codes: Vec<str> = []
+    let code_counts: Vec<u64> = []
+    let spent: i64 = 0
+    let measured: i64 = 0
+    for o in x.ops {
+        all.count(o.state)
+        if o.source is .Some(_) { shared += 1 }
+        else if o.ended > 0 && o.started > 0 { spent += o.ended - o.started; measured += 1 }
+        if o.tag.len() > 0 { let i = place_in(mut tags, o.tag); if i == by_tag.len() { by_tag.push(Tally {}) }; by_tag[i].count(o.state) }
+        if o.code.len() > 0 { let i = place_in(mut codes, o.code); if i == code_counts.len() { code_counts.push(0) }; code_counts[i] += 1 }
+    }
+    let status = if all.total == 0 { "idle" }
+        else if all.queued + all.running > 0 { "running" }
+        else if all.cancelled == all.total { "cancelled" }
+        else if all.completed == all.total { "completed" }
+        else if all.completed == 0 && all.failed > 0 { "failed" }
+        else { "partial" }
+    let o = Obj {}
+    o.put_text("id", x.id)
+    o.put("label", parsed(x.label) ?? .Null)
+    o.put_text("status", status)
+    o.put("createdAt", iso(x.created))
+    o.put("updatedAt", iso(x.updated))
+    o.put("expiresAt", iso(x.created + BATCH_LIFE_MS))
+    o.put_number("concurrencyLimit", x.limit)
+    let counts = all.members()
+    counts.put_number("deduped", shared)
+    o.put("counts", counts.value())
+    let tagged = Obj {}
+    for i in 0..std.num.min(tags.len(), TAGS_SHOWN) { tagged.put(tags[i], by_tag[i].members().value()) }
+    o.put("byTag", tagged.value())
+    if tags.len() > TAGS_SHOWN { o.put_number("moreTags", tags.len() - TAGS_SHOWN) }
+    let price = Obj {}
+    price.put_text("billingMode", "local")
+    for k in ["listCredits", "billedCredits", "discountCredits", "effectiveDiscountPct", "thirdPartyCredits", "alexandriaCredits"] { price.put_number(k, 0) }
+    o.put("pricing", price.value())
+    o.put("estimate", if status == "running" { estimate(all.queued + all.running, x.limit, if measured > 0 { spent / measured } else { 0 }, now) } else { .Null })
+    if codes.len() > 0 {
+        let c = Obj {}
+        for i in 0..codes.len() { c.put_number(codes[i], code_counts[i]) }
+        o.put("errorCodes", c.value())
+    }
+    o.value()
+}
+
+/// Where `s` is in `all`, which it is added to if it is not there.
+priv fn place_in(mut all: Vec<str>, s: str) -> u64 {
+    for i in 0..all.len() { if all[i] == s { return i } }
+    all.push(s.clone())
+    all.len() - 1
+}
+
+/// When the rest will be done, from how long scrapes took so far. `average` 0 means that none ended yet.
+priv fn estimate(left: u64, limit: u64, average: i64, now: i64) -> std.json.Value {
+    let each: i64 = if average > 0 { average } else { 1000 }
+    let ms = std.num.max(left.to_i64() * each / std.num.max(limit, 1).to_i64(), 100)
+    let o = Obj {}
+    o.put_number("remainingOps", left)
+    o.put_number("concurrencyLimit", limit)
+    o.put_number("avgOpDurationMs", each.to_u64())
+    o.put_number("estimatedRemainingMs", ms.to_u64())
+    o.put_number("estimatedRemainingSeconds", (ms.to_u64() + 999) / 1000)
+    o.put("estimatedCompletionAt", iso(now + ms))
+    o.put_text("basis", if average > 0 { "observed" } else { "heuristic" })
+    o.value()
+}
+
+/// The page of an operation, as JSON; empty if there is none.
+priv fn data_of(x: Batch, at: u64) -> str {
+    let from = x.ops[at].source ?? at
+    if x.ops[at].state == State.Completed { x.ops[from].data.clone() } else { "" }
+}
+
+priv fn op_json(x: Batch, at: u64, with_data: bool) -> std.json.Value {
+    let op = x.ops[at].clone()
+    let data = data_of(x, at)
+    let o = Obj {}
+    o.put_text("id", op.id)
+    o.put_number("index", at)
+    o.put_text("op", "scrape")
+    o.put("tag", or_null(op.tag))
+    o.put_text("status", state_name(op.state))
+    o.put("deduped", flag(op.source is .Some(_)))
+    o.put("dedupSourceOpId", if op.source is .Some(s) { text(x.ops[s].id) } else { .Null })
+    o.put("createdAt", iso(op.created))
+    o.put("startedAt", iso(op.started))
+    o.put("completedAt", iso(op.ended))
+    o.put("latencyMs", if op.started > 0 && op.ended > 0 { std.json.Value.from_i64(op.ended - op.started) } else { .Null })
+    for k in ["listCredits", "billedCredits", "thirdPartyCredits"] { o.put_number(k, 0) }
+    o.put_number("resultSizeBytes", data.len())
+    o.put("error", or_null(op.error))
+    o.put("errorCode", or_null(op.code))
+    o.put_text("target", op.url)
+    if with_data { o.put("data", if data.len() > 0 { parsed(data) ?? .Null } else { .Null }) }
+    o.value()
+}
+
+priv fn or_null(s: str) -> std.json.Value { if s.len() > 0 { text(s) } else { .Null } }

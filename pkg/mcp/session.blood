@@ -38,8 +38,7 @@ priv shareable service Calls {
     fn stop(id: str);
     fn stop_all();
     fn stopped(call: u64) -> bool;
-    /// Ends a call. False if nobody wants its answer.
-    fn close(call: u64) -> bool;
+    fn close(call: u64);
     fn count() -> u64;
 }
 
@@ -61,17 +60,7 @@ priv layer OpenCalls(): Calls {
     fn stop(id: str) { std.sync.Shared.with_mutex(table) { mut t => for i in 0..t.open.len() { if t.open[i].id == id { t.open[i].stopped = true } } } }
     fn stop_all() { std.sync.Shared.with_mutex(table) { mut t => for i in 0..t.open.len() { t.open[i].stopped = true } } }
     fn stopped(call: u64) -> bool { std.sync.Shared.with_mutex(table) { t => { for o in t.open { if o.call == call { return o.stopped } }; true } } }
-    fn close(call: u64) -> bool {
-        std.sync.Shared.with_mutex(table) { mut t =>
-            for i in 0..t.open.len() {
-                if t.open[i].call != call { continue }
-                let wanted = !t.open[i].stopped
-                let _ = t.open.remove(i) ?? Open { call, id: "" }
-                return wanted
-            }
-            false
-        }
-    }
+    fn close(call: u64) { std.sync.Shared.with_mutex(table) { mut t => for i in 0..t.open.len() { if t.open[i].call == call { let _ = t.open.remove(i) ?? Open { call, id: "" }; return } } } }
     fn count() -> u64 { std.sync.Shared.with_mutex(table) { t => t.open.len() } }
 }
 
@@ -98,6 +87,8 @@ priv fn say_error(out: std.sync.Channel<str>, id: str, code: i64, message: str) 
 priv struct Server {
     options: ServeOptions
     cloud: Cloud
+    /// The folder for temporary files.
+    temp: str
 }
 
 /// Answers one message, or hands a tool call to the workers. Gives back the tool, if it was one.
@@ -143,24 +134,29 @@ priv fn call_tool(out: std.sync.Channel<str>, work: std.sync.Channel<Work>, id: 
 }
 
 /// Runs calls until there are no more.
-priv fn serve_calls(s: Server, out: std.sync.Channel<str>, work: std.sync.Channel<Work>) needs { Host, Calls, Results, std.sys.Clock } {
+priv fn serve_calls(s: Server, out: std.sync.Channel<str>, work: std.sync.Channel<Work>) needs { Host, Calls, Results, Book, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     loop {
         let w = work.recv() catch { std.sync.ChannelClosed { .. } => return }
-        if Calls.stopped(w.call) { let _ = Calls.close(w.call); continue }
-        let done = provide { ToClient(w.call, w.token, out) } { run(s, w.tool, w.args) }
-        if !Calls.close(w.call) { continue }
-        match move done {
-            .Result { json } => say_result(out, w.id, json),
-            .Fault { code, message } => say_error(out, w.id, code, message),
+        if !Calls.stopped(w.call) {
+            let done = provide { ToClient(w.call, w.token, out) } { run(s, w.tool, w.args) }
+            if !Calls.stopped(w.call) {
+                match move done {
+                    .Result { json } => say_result(out, w.id, json),
+                    .Fault { code, message } => say_error(out, w.id, code, message),
+                }
+            }
         }
+        // Last, because the session ends when no call is left.
+        Calls.close(w.call)
     }
 }
 
 /// Runs one tool.
-priv fn run(s: Server, name: str, args: std.json.Value) -> Outcome needs { Host, Caller, Results, std.sys.Clock } {
+priv fn run(s: Server, name: str, args: std.json.Value) -> Outcome needs { Host, Caller, Results, Book, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     if host_hidden(args) { return .Result { json: result_json(refused("invalid_input", HIDDEN_HOST_SAYS)) } }
     let room = s.options.max_bytes
-    let found = tool_index(name)
+    let old = name.starts_with(JOB_TOOLS)
+    let found = tool_index(if old { "$BATCH_TOOLS${name[JOB_TOOLS.len()..]}" } else { name })
     let here = if found is .Some(i) { TOOLS[i].place == Place.Here } else { false }
     // A provider's data is the Cloud's, also when it is asked for in the way of older versions.
     if !here || (name == "firecrawl_scrape" && args.get_view("alexandria") is .Some(_)) {
@@ -174,12 +170,12 @@ priv fn run(s: Server, name: str, args: std.json.Value) -> Outcome needs { Host,
         .Err(wrong) => return bad_args(name, wrong),
     }
     if name == "firecrawl_scrape" && checked.text("url").len() == 0 { return bad_args(name, "root: Provide a url") }
+    if name.starts_with(BATCH_TOOLS) || old { return batch(BatchCall { room, name: name.clone(), old, cloud: s.cloud, temp: s.temp.clone(), raw: args.clone() }, after_last(name, "_"), move checked) }
     let a = if name == "firecrawl_scrape" { scrape(room, move checked) }
         else if name == "firecrawl_map" { map(room, move checked) }
         else if name == "firecrawl_crawl" { crawl(room, move checked) }
         else if name == "firecrawl_check_crawl_status" { crawl_status(room, move checked) }
-        else if name == "firecrawl_parse" { parse(room, move checked) }
-        else { told("not yet") }
+        else { parse(room, move checked) }
     .Result { json: result_json(a) }
 }
 
@@ -188,21 +184,25 @@ priv fn bad_args(name: str, wrong: str) -> Outcome {
 }
 
 /// Serves MCP until stdin closes. The return value is the exit code.
-pub fn serve(options: ServeOptions) -> u8 needs { Host, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
-    let s = Server { options: options.clone(), cloud: Host.cloud() }
+pub fn serve(options: ServeOptions) -> u8 needs { Host, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let s = Server { options: options.clone(), cloud: Host.cloud(), temp: std.sys.temp_dir_for(std.path.host_flavor()) }
     let out: std.sync.Channel<str> = std.sync.Channel.new(256)
     let work: std.sync.Channel<Work> = std.sync.Channel.unbounded()
-    let code = provide { OpenCalls(), Shelved() } { session(s, out, work) }
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new(BATCH_WORKERS)
+    let code = provide { OpenCalls(), Shelved(), HeldBatches(bell) } { session(s, out, work, bell) }
+    std.sync.Channel.release(move bell)
     std.sync.Channel.release(move out)
     std.sync.Channel.release(move work)
     code
 }
 
-priv fn session(s: Server, out: std.sync.Channel<str>, work: std.sync.Channel<Work>) -> u8 needs { Host, Calls, Results, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+priv fn session(s: Server, out: std.sync.Channel<str>, work: std.sync.Channel<Work>, bell: std.sync.Channel<bool>) -> u8 needs { Host, Calls, Results, Book, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let code: u8 = 0
     scope {
         let writer = fork { write_all(out) }
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let callers: u64 = 0
+        let batches = false
         let lines = Lines {}
         loop {
             let line = lines.next() catch {
@@ -210,14 +210,16 @@ priv fn session(s: Server, out: std.sync.Channel<str>, work: std.sync.Channel<Wo
             }
             let bytes = match move line { .Line(b) => b, .TooLong => { say_error(out, "null", -32600, "Invalid Request: a message has at most ${LINE_MOST >> 20} MB"); continue }, .End => break }
             for m in messages(out, bytes) {
-                let _ = receive(s, out, work, m)
-                while workers.len() < CALLS_MOST && workers.len() < Calls.count() + 1 { workers.push(fork { serve_calls(s, out, work) }) }
+                let tool = receive(s, out, work, m)
+                if !batches && (tool.ends_with("_create") || tool.ends_with("_run")) { batches = true; for _ in 0..BATCH_WORKERS { workers.push(fork { serve_batches(bell) }) } }
+                while callers < CALLS_MOST && callers < Calls.count() + 1 { callers += 1; workers.push(fork { serve_calls(s, out, work) }) }
             }
         }
         let since = std.sys.Clock.now()
         while Calls.count() > 0 && std.sys.Clock.now() - since < LAST_CALLS_NS { std.sys.Clock.sleep(std.time.millis(5)) }
         Calls.stop_all()
         std.sync.Channel.close(work)
+        std.sync.Channel.close(bell)
         std.sync.Channel.close(out)
         std.tasks.Task.join_ok(move writer)
         std.tasks.scope_token().cancel()

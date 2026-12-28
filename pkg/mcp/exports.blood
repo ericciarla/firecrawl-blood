@@ -1,0 +1,257 @@
+/// Writing a batch's results as a file.
+namespace fcb.mcp
+
+/// One line of an export.
+priv struct Row {
+    op_id: str
+    index: u64
+    tag: str
+    state: State
+    deduped: bool
+    title: str = ""
+    url: str
+    description: str = ""
+    content: str = ""
+    error: str
+}
+
+priv const COLUMNS: [str; 12] = ["op_id", "op_index", "kind", "tag", "status", "deduped", "billed_credits", "title", "url", "description", "content", "error"]
+
+/// The name's ending, the type and whether it is text, for each format.
+priv const FORMATS: [(str, str, str, bool); 7] = [
+    ("json", "json", "application/json; charset=utf-8", true),
+    ("jsonl", "jsonl", "application/x-ndjson; charset=utf-8", true),
+    ("csv", "csv", "text/csv; charset=utf-8", true),
+    ("tsv", "tsv", "text/tab-separated-values; charset=utf-8", true),
+    ("markdown", "md", "text/markdown; charset=utf-8", true),
+    ("xlsx", "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", false),
+    ("zip", "zip", "application/zip", false),
+]
+
+/// `s` on one line, with single spaces.
+priv fn one_line(s: str) -> str { std.text.join([w.clone() for w in std.text.split_whitespace(s)], " ") }
+
+priv fn row_of(x: Batch, at: u64) -> Row {
+    let op = x.ops[at].clone()
+    let r = Row { op_id: op.id, index: at, tag: op.tag, state: op.state, deduped: op.source is .Some(_), url: op.url, error: op.error }
+    let Option.Some(page) = parsed(data_of(x, at)) else { return r }
+    let meta = if page.get_view("metadata") is .Some(m) { m.to_owned() } else { std.json.Value.Null }
+    r.title = one_line(text_at(meta, "title"))
+    r.description = text_at(meta, "description")
+    let from = text_at(meta, "sourceURL")
+    if from.len() > 0 { r.url = from }
+    r.content = if text_at(page, "markdown").len() > 0 { text_at(page, "markdown") } else if text_at(page, "html").len() > 0 { text_at(page, "html") } else { page.encode() }
+    r
+}
+
+priv fn cell(r: Row, column: str) -> str {
+    if column == "op_id" { r.op_id.clone() }
+    else if column == "op_index" { "${r.index}" }
+    else if column == "kind" { "scrape" }
+    else if column == "tag" { r.tag.clone() }
+    else if column == "status" { state_name(r.state) }
+    else if column == "deduped" { "${r.deduped}" }
+    else if column == "billed_credits" { "0" }
+    else if column == "title" { r.title.clone() }
+    else if column == "url" { r.url.clone() }
+    else if column == "description" { r.description.clone() }
+    else if column == "content" { r.content.clone() }
+    else { r.error.clone() }
+}
+
+/// A web page's text may start like a formula. An apostrophe keeps a spreadsheet from running it.
+priv fn inert(s: str) -> str {
+    if s.len() > 0 && (s.byte(0) == '=' || s.byte(0) == '+' || s.byte(0) == '-' || s.byte(0) == '@' || s.byte(0) == '\t' || s.byte(0) == '\r') { "'$s" } else { s.clone() }
+}
+
+priv fn csv_cell(s: str) -> str {
+    let t = inert(s)
+    if t.contains(",") || t.contains("\"") || t.contains("\n") || t.contains("\r") { "\"${t.replace("\"", "\"\"")}\"" } else { t }
+}
+
+priv fn tsv_cell(s: str) -> str { inert(s.replace("\r\n", " ").replace("\t", " ").replace("\n", " ").replace("\r", " ")) }
+
+/// The operations `places` as a table, with the names of the columns first.
+priv fn table(mut out: std.bytes.Bytes, x: Batch, places: Vec<u64>, columns: Vec<str>, between: str, write: |str| -> str) {
+    out.push_str(std.text.join(columns, between))
+    out.push_byte('\n')
+    for p in places {
+        let r = row_of(x, p)
+        out.push_str(std.text.join([write(cell(r, c)) for c in columns], between))
+        out.push_byte('\n')
+    }
+}
+
+priv fn row_json(r: Row) -> std.json.Value {
+    let o = Obj {}
+    for c in ["op_id", "op_index", "kind", "tag", "status", "deduped", "billed_credits", "error", "title", "url", "description", "content"] {
+        if c == "op_index" { o.put_number(c, r.index) } else if c == "billed_credits" { o.put_number(c, 0) } else if c == "deduped" { o.put(c, flag(r.deduped)) } else { o.put_text(c, cell(r, c)) }
+    }
+    o.value()
+}
+
+priv fn row_markdown(r: Row) -> str {
+    let out = "## [${r.index}] scrape${if r.tag.len() > 0 { " (${r.tag})" } else { "" }} - ${state_name(r.state)}\n\n"
+    if r.error.len() > 0 { out.push("URL: ${r.url}\nError: ${r.error}\n\n"); return out }
+    if r.title.len() > 0 { out.push("### ${r.title}\n") }
+    out.push("URL: ${r.url}\n\n")
+    if r.content.len() > 0 { out.push(r.content); out.push("\n\n") }
+    out
+}
+
+/// The file. `places` are the operations it holds.
+priv fn export_bytes(x: Batch, places: Vec<u64>, format: str, columns: Vec<str>, now: i64) -> std.bytes.Bytes {
+    if format == "xlsx" { return workbook(x, places, columns) }
+    if format == "zip" { return archive(x, places) }
+    let out = std.bytes.Bytes.new()
+    if format == "json" {
+        let all = Obj {}
+        all.put("job", batch_json(x, now))
+        let ops: Vec<std.json.Value> = []
+        for p in places {
+            let o = Obj.of(op_json(x, p, false))
+            let _ = o.take("op")
+            let _ = o.take("target")
+            o.put_text("kind", "scrape")
+            o.put("input", parsed(x.ops[p].input) ?? .Null)
+            o.put("result", parsed(data_of(x, p)) ?? .Null)
+            ops.push(o.value())
+        }
+        all.put("ops", list(move ops))
+        all.put("rows", list([row_json(row_of(x, p)) for p in places]))
+        out.push_str(all.value().encode())
+    } else if format == "jsonl" {
+        for p in places { out.push_str(row_json(row_of(x, p)).encode()); out.push_byte('\n') }
+    } else if format == "csv" {
+        // The mark tells Excel that this is UTF-8.
+        out.push_str("\u{feff}")
+        table(mut out, x, places, columns, ",", csv_cell)
+    } else if format == "tsv" { table(mut out, x, places, columns, "\t", tsv_cell) }
+    else {
+        out.push_str("# Firecrawl Job ${x.id}\n\n- Label: ${if parsed(x.label) is .Some(l) { l.as_str() ?? "none" } else { "none" }}\n- Ops exported: ${places.len()}\n- Credits: 0 (scraped on this machine)\n\n")
+        for p in places { out.push_str(row_markdown(row_of(x, p))) }
+    }
+    out
+}
+
+/// A file for each result, and an index.
+priv fn archive(x: Batch, places: Vec<u64>) -> std.bytes.Bytes {
+    let files: Vec<(str, str)> = []
+    let index: Vec<std.json.Value> = []
+    for p in places {
+        let r = row_of(x, p)
+        let name = "${r.index}-${file_name(r.url)}.md"
+        let o = Obj.of(row_json(r))
+        let _ = o.take("content")
+        o.put_text("file", name)
+        index.push(o.value())
+        files.push((name, row_markdown(r)))
+    }
+    files.push(("index.json", list(move index).encode()))
+    zipped(files)
+}
+
+/// A file name made of an address: letters, digits, dots and dashes.
+priv fn file_name(url: str) -> str {
+    let s = after_first(url, "://")
+    let out = ""
+    for i in 0..s.len() {
+        if out.len() >= 80 { break }
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '.' { out.push(s[i..(i + 1)]) } else if !out.ends_with("-") { out.push("-") }
+    }
+    std.text.trim_matches(out, "-.")
+}
+
+/// Excel opens no file that has a cell with more characters.
+priv const CELL_MOST: u64 = 32_767
+
+/// `s` as the text of a cell.
+priv fn cell_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let t = inert(s)
+    let units: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < 128 || b >= 192 { units += if b >= 240 { 2 } else { 1 } }
+        if units > CELL_MOST - 100 && t.len() - i > 100 { out.push_str(" [cut at Excel's limit for a cell: ${grouped(chars(t))} characters in all]"); break }
+        if b == '&' { out.push_str("&amp;") } else if b == '<' { out.push_str("&lt;") } else if b == '>' { out.push_str("&gt;") }
+        else if b >= 32 || b == '\n' || b == '\t' || b == '\r' { out.push_byte(b) }
+    }
+    // XML has no U+FFFE and U+FFFF.
+    out.into_str_lossy().replace("\u{fffe}", "").replace("\u{ffff}", "")
+}
+
+priv const XML: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+
+/// The operations `places` as an Excel workbook with one sheet.
+priv fn workbook(x: Batch, places: Vec<u64>, columns: Vec<str>) -> std.bytes.Bytes {
+    let sheet = "$XML<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row>"
+    for c in columns { sheet.push("<c t=\"inlineStr\"><is><t>$c</t></is></c>") }
+    sheet.push("</row>")
+    for p in places {
+        let r = row_of(x, p)
+        sheet.push("<row>")
+        for c in columns {
+            let s = cell(r, c)
+            if c == "op_index" || c == "billed_credits" { sheet.push("<c><v>$s</v></c>") }
+            else if c == "deduped" { sheet.push("<c t=\"b\"><v>${if r.deduped { "1" } else { "0" }}</v></c>") }
+            else { sheet.push("<c t=\"inlineStr\"><is><t xml:space=\"preserve\">${cell_text(s)}</t></is></c>") }
+        }
+        sheet.push("</row>")
+    }
+    sheet.push("</sheetData></worksheet>")
+    let rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let types = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+    zipped([
+        ("[Content_Types].xml", "$XML<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"$types.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"$types.worksheet+xml\"/></Types>"),
+        ("_rels/.rels", "$XML<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$rels/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"),
+        ("xl/workbook.xml", "$XML<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"$rels\"><sheets><sheet name=\"Results\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+        ("xl/_rels/workbook.xml.rels", "$XML<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$rels/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+        ("xl/worksheets/sheet1.xml", sheet),
+    ])
+}
+
+/// A zip file. Its files are stored as they are, without compression.
+priv fn zipped(files: Vec<(str, str)>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let index = std.bytes.Bytes.new()
+    for f in files {
+        let at = out.len()
+        let sum = std.hash.crc32(f.1)
+        for central in [false, true] {
+            // Version 2.0, names in UTF-8, stored, January 1, 1980.
+            let h = std.bytes.Bytes.new()
+            little(mut h, if central { 0x02014b50 } else { 0x04034b50 }, 4)
+            if central { little(mut h, 20, 2) }
+            little(mut h, 20, 2)
+            little(mut h, 0x0800, 2)
+            little(mut h, 0, 4)
+            little(mut h, 0x21, 2)
+            little(mut h, sum.to_u64(), 4)
+            little(mut h, f.1.len(), 4)
+            little(mut h, f.1.len(), 4)
+            little(mut h, f.0.len(), 2)
+            little(mut h, 0, 2)
+            if central { little(mut h, 0, 10); little(mut h, at, 4) }
+            h.push_str(f.0)
+            if central { index.push_bytes(h.view_of()) } else { out.push_bytes(h.view_of()); out.push_str(f.1) }
+        }
+    }
+    let start = out.len()
+    out.push_bytes(index.view_of())
+    little(mut out, 0x06054b50, 4)
+    little(mut out, 0, 4)
+    little(mut out, files.len(), 2)
+    little(mut out, files.len(), 2)
+    little(mut out, index.len(), 4)
+    little(mut out, start, 4)
+    little(mut out, 0, 2)
+    out
+}
+
+/// `n` in `size` bytes, the lowest first.
+priv fn little(mut out: std.bytes.Bytes, n: u64, size: u64) {
+    let rest = n
+    for _ in 0..size { out.push_byte((rest & 255).to_u8()); rest = rest >> 8 }
+}

@@ -15,5 +15,7 @@ test "every listing is JSON, and names only tools it lists" {
 }
 
 test "every input schema is JSON" {
-    for t in TOOLS { if t.place == Place.Here { let _ = std.json.Value.parse(t.input)? } }
+    let here: u64 = 0
+    for t in TOOLS { if t.place == Place.Here { here += 1; let _ = std.json.Value.parse(t.input)? } }
+    assert here == 10
 }

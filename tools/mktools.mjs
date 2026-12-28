@@ -83,6 +83,22 @@ const OFFSET = {
 }
 const SCRAPE_OP = ['op', 'url', 'formats', 'onlyMainContent', 'tag']
 
+// What firecrawl-mcp's next version takes for a scrape in a batch.
+const SCRAPE_ALSO = {
+  waitFor: { description: 'ms to wait before reading the page.', type: 'integer', minimum: 0, maximum: 60000 },
+  timeout: { description: 'time limit in ms.', type: 'integer', minimum: 1000, maximum: 300000 },
+  mobile: { description: 'emulate a mobile device.', type: 'boolean' },
+  includeTags: { description: 'keep only these tags or CSS selectors.', type: 'array', items: { type: 'string' } },
+  excludeTags: { description: 'remove these tags or CSS selectors.', type: 'array', items: { type: 'string' } },
+}
+
+/** Changes a description that must still say `from`. */
+function say(property, from, to) {
+  const next = property.description.replace(from, () => to)
+  if (next === property.description) throw new Error(`firecrawl-mcp no longer says "${from}"`)
+  property.description = next
+}
+
 /** The input schema a client is shown. */
 function shown(tool, alone) {
   const s = clone(tool.inputSchema)
@@ -94,6 +110,14 @@ function shown(tool, alone) {
     items.required = ['op', 'url']
     s.properties.ops.description = s.properties.ops.description.replace(' (search, scrape, pipe, or alexandria)', '')
   }
+  if (items) {
+    say(s.properties.concurrency, /\(defaults to your plan concurrency limit, capped at your team limit, max 500\)\. For large batches \(>10 ops\) on lower-concurrency plans, set/, alone
+      ? '(default 8, at most 16 on this machine). For large batches (>10 ops), set'
+      : '(on this machine: default 8, at most 16; on Firecrawl Cloud: your plan\'s limit). For large batches (>10 ops), set')
+    Object.assign(items.properties, clone(alone ? SCRAPE_ALSO : Object.fromEntries(Object.entries(SCRAPE_ALSO).map(([k, v]) => [k, { ...v, description: `"scrape": ${v.description}` }]))))
+  }
+  const inline = s.properties.export?.properties.inline ?? (tool.name === 'firecrawl_batch_export' ? s.properties.inline : undefined)
+  if (inline) say(inline, 'up to the 100 KB response limit', 'when it fits in the answer')
   if (tool.name === 'firecrawl_batch_run') s.properties.jobId.pattern = '^new$|^job_[a-zA-Z0-9_-]+$'
   return s
 }
