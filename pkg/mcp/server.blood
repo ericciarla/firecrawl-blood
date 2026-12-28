@@ -7,6 +7,9 @@ pub struct ServeOptions {
     pub version: str
     /// About how many bytes an answer may have; 0 for any number.
     pub max_bytes: u64 = 40_000
+    /// Why nothing goes to Firecrawl Cloud, when `Host.cloud` says `Off`: the rest of the sentence
+    /// "firecrawl_search runs on Firecrawl Cloud, ".
+    pub no_cloud: str = "which this program doesn't use"
 }
 
 /// The client that a running tool answers.

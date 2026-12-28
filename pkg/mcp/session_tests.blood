@@ -36,8 +36,17 @@ test "calls are checked in firecrawl-mcp's words" {
         let got = answers(request("1", "tools/call", "{\"name\":\"firecrawl_scrape\"}"))
         assert error_of(got[0]) == "-32602 MCP error -32602: Tool 'firecrawl_scrape' parameter validation failed: root: Provide a url. Please check the parameter types and values according to the tool's schema."
         assert error_of(answers(request("1", "tools/call", "{\"name\":\"nope\"}"))[1]) == "-32601 MCP error -32601: Unknown tool: nope"
-        assert answers(request("1", "tools/call", "{\"name\":\"firecrawl_search\",\"arguments\":{\"query\":\"q\"}}"))[2].contains("\"code\":\"CLOUD_ONLY\"")
+        let search = answers(request("1", "tools/call", "{\"name\":\"firecrawl_search\",\"arguments\":{\"query\":\"q\"}}"))[2].clone()
+        assert search.contains("\"code\":\"CLOUD_ONLY\"") && search.contains("firecrawl_search runs on Firecrawl Cloud, which this program doesn't use.")
         assert answers(request("1", "tools/call", "{\"name\":\"firecrawl_scrape\",\"arguments\":{\"url\":\"https://<scrubbed-url-domain>/a\"}}"))[3].contains("\"code\":\"invalid_input\"")
+    }
+}
+
+test "the program says why there is no Cloud" {
+    provide { Log(), FakeApi, std.sys.Stdio.Capture, std.tasks.PoolTasks, StillClock, std.sys.MemFs, std.sys.Env.Empty, Dice() } {
+        std.sys.Stdio.Capture.feed_text("${request("1", "tools/call", "{\"name\":\"firecrawl_search\",\"arguments\":{\"query\":\"q\"}}")}${request("2", "tools/call", "{\"name\":\"firecrawl_batch_create\",\"arguments\":{\"ops\":[{\"op\":\"search\",\"query\":\"q\"}]}}")}")
+        assert serve(ServeOptions { version: "1", no_cloud: "and it is off" }) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.count("runs on Firecrawl Cloud, and it is off.") >= 2
     }
 }
 

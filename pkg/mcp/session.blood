@@ -165,7 +165,7 @@ priv fn run(s: Server, name: str, args: std.json.Value) -> Outcome needs { Host,
     if !here || (name == "firecrawl_scrape" && args.get_view("alexandria") is .Some(_)) {
         if s.cloud != Cloud.Off { return cloud_call(room, name, args) }
         if found is .None { return .Fault { code: -32601, message: "MCP error -32601: Unknown tool: $name" } }
-        return .Result { json: result_json(refused("CLOUD_ONLY", "$name runs on Firecrawl Cloud, and FIRECRAWL_CLOUD is set so that nothing is sent there. Unset FIRECRAWL_CLOUD, or set it to auto, to use it.")) }
+        return .Result { json: result_json(refused("CLOUD_ONLY", "$name runs on Firecrawl Cloud, ${s.options.no_cloud}.")) }
     }
     let schema = parsed(if found is .Some(i) { TOOLS[i].input } else { "{}" }) ?? std.json.Value.Null
     let checked = match checked_args(schema, args.clone()) {
@@ -173,7 +173,7 @@ priv fn run(s: Server, name: str, args: std.json.Value) -> Outcome needs { Host,
         .Err(wrong) => return bad_args(name, wrong),
     }
     if name == "firecrawl_scrape" && checked.text("url").len() == 0 { return bad_args(name, "root: Provide a url") }
-    if name.starts_with(BATCH_TOOLS) || old { return batch(BatchCall { room, name: name.clone(), old, cloud: s.cloud, temp: s.temp.clone(), raw: args.clone() }, after_last(name, "_"), move checked) }
+    if name.starts_with(BATCH_TOOLS) || old { return batch(BatchCall { room, name: name.clone(), old, cloud: s.cloud, no_cloud: s.options.no_cloud.clone(), temp: s.temp.clone(), raw: args.clone() }, after_last(name, "_"), move checked) }
     let a = if name == "firecrawl_scrape" { scrape(room, move checked) }
         else if name == "firecrawl_map" { map(room, move checked) }
         else if name == "firecrawl_crawl" { crawl(room, move checked) }
@@ -209,7 +209,7 @@ priv fn session(s: Server, out: std.sync.Channel<str>, work: std.sync.Channel<Wo
         let lines = Lines {}
         loop {
             let line = lines.next() catch {
-                std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("fcb mcp: cannot read from stdin: ${kind.message()}"); code = 1; break }
+                std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("mcp: cannot read from stdin: ${kind.message()}"); code = 1; break }
             }
             let bytes = match move line { .Line(b) => b, .TooLong => { say_error(out, "null", -32600, "Invalid Request: a message has at most ${LINE_MOST >> 20} MB"); continue }, .End => break }
             for m in messages(out, bytes) {

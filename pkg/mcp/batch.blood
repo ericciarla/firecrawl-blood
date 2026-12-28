@@ -147,7 +147,7 @@ pub fn Batches.land(mut b: Batches, job: Job, move data: str, move error: str, m
     if held > RESULTS_MOST {
         data = ""
         code = "BATCH_TOO_LARGE"
-        error = "fcb keeps at most ${RESULTS_MOST >> 20} MB of batch results, and they are full. Export this batch and run the rest in a new one."
+        error = "This server keeps at most ${RESULTS_MOST >> 20} MB of batch results, and they are full. Export this batch and run the rest in a new one."
     }
     b.items[i].running -= 1
     b.items[i].updated = now

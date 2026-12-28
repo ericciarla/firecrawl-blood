@@ -183,6 +183,8 @@ priv struct BatchCall {
     /// Whether that is one of the older names.
     old: bool
     cloud: Cloud
+    /// `ServeOptions.no_cloud`.
+    no_cloud: str
     /// The folder for temporary files.
     temp: str
     /// The arguments as they were sent.
@@ -196,7 +198,7 @@ priv fn batch(c: BatchCall, tool: str, move args: Obj) -> Outcome needs { Host, 
         else if tool == "status" { batch_status(c, move args) }
         else if tool == "export" { batch_export(c, move args)? }
         else { batch_cancel(c, move args) }
-    } catch { std.os.Errno { .. } => Turn.Here(refused("server_error", "This machine gave fcb no random numbers, which a batch needs for its name.")) }
+    } catch { std.os.Errno { .. } => Turn.Here(refused("server_error", "This machine gave no random numbers, which a batch needs for its name.")) }
     match move done {
         .Here(a) => .Result { json: result_json(if c.old { deprecated(tool, move a) } else { move a }) },
         .Cloud => cloud_call(c.room, c.name, c.raw),
@@ -239,7 +241,7 @@ priv fn batch_run(c: BatchCall, move args: Obj, create: bool) -> Turn needs { Ca
         if kind == "scrape" { continue }
         if !fresh { return api_error(c, 400, "ops.$i.op: this batch runs on this machine, and \"$kind\" runs on Firecrawl Cloud. Use jobId \"new\" to run it in another batch.") }
         if c.cloud == Cloud.Account { return .Cloud }
-        return api_error(c, 400, "ops.$i.op: \"$kind\" runs on Firecrawl Cloud, ${if c.cloud == Cloud.Off { "and FIRECRAWL_CLOUD is set so that nothing is sent there" } else { "which needs an account: set FIRECRAWL_API_KEY" }}. This machine runs \"scrape\".")
+        return api_error(c, 400, "ops.$i.op: \"$kind\" runs on Firecrawl Cloud, ${if c.cloud == Cloud.Off { c.no_cloud.clone() } else { "which needs an account: set FIRECRAWL_API_KEY" }}. This machine runs \"scrape\".")
     }
     let now = now_ms()
     let ops: Vec<Op> = []
@@ -462,7 +464,7 @@ priv fn write_export(c: BatchCall, id: str, options: Obj, room: u64) -> Result<W
     let Option.Some(made) = Book.export(id, tag, options.text("status") == "all", format, columns, now) else { return .Err("Job not found.") }
     let name = "$id.${kind.1}"
     let export_id = "exp_${random_hex(12)?}"
-    let folder = std.path.join(c.temp, "fcb-$export_id")
+    let folder = std.path.join(c.temp, "firecrawl-$export_id")
     let path = std.path.join(folder, name)
     let size = made.bytes.len()
     let content = if kind.3 { std.text.from_utf8_lossy(made.bytes.view_of()) } else { "" }

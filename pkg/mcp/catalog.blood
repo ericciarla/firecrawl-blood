@@ -29,7 +29,7 @@ pub struct Tool {
 /// What Firecrawl Cloud is to this run.
 @derive(Copy, Eq)
 pub enum Cloud {
-    /// Turned off, or not Firecrawl's own.
+    /// Not used. `ServeOptions.no_cloud` says why.
     Off
     /// Usable without an account, or for search only.
     Open
