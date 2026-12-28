@@ -135,29 +135,56 @@ priv fn push_named(mut out: std.bytes.Bytes, name: [u8]) -> bool {
     true
 }
 
-priv fn parse_num(s: [u8], hex: bool) -> u32 {
-    let v: u64 = 0
-    for i in 0..s.len {
-        let b = s[i]
-        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
-            else if hex && b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
-            else if hex && b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
-            else { return 0 }
-        v = v * (if hex { 16 } else { 10 }) + d
-        if v > 0x10ffff { return 0 }
+/// The names that count without their semicolon, as in `&copy 2026`: those of HTML 2 and 3.2.
+priv const BARE: [u64; 70] = [
+    k("aacute"), k("acirc"), k("acute"), k("aelig"), k("agrave"), k("amp"), k("aring"), k("atilde"), k("auml"), k("brvbar"), k("ccedil"), k("cedil"), k("cent"), k("copy"), k("curren"),
+    k("deg"), k("divide"), k("eacute"), k("ecirc"), k("egrave"), k("eth"), k("euml"), k("frac12"), k("frac14"), k("frac34"), k("gt"), k("iacute"), k("icirc"), k("iexcl"), k("igrave"),
+    k("iquest"), k("iuml"), k("laquo"), k("lt"), k("macr"), k("micro"), k("middot"), k("nbsp"), k("not"), k("ntilde"), k("oacute"), k("ocirc"), k("ograve"), k("ordf"), k("ordm"),
+    k("oslash"), k("otilde"), k("ouml"), k("para"), k("plusmn"), k("pound"), k("quot"), k("raquo"), k("reg"), k("sect"), k("shy"), k("sup1"), k("sup2"), k("sup3"), k("szlig"),
+    k("thorn"), k("times"), k("uacute"), k("ucirc"), k("ugrave"), k("uml"), k("uuml"), k("yacute"), k("yen"), k("yuml"),
+];
+
+/// Appends what `&name` stands for when no semicolon follows; false when that is no reference.
+priv fn push_bare(mut out: std.bytes.Bytes, name: [u8]) -> bool {
+    if name.len < 2 || name.len > 6 { return false }
+    let x = key(name, 0, name.len)
+    let c: [u8; 6] = [0; 6]
+    for b in BARE {
+        if b != x { continue }
+        // "Not" and "Gt" are names of other signs, which need the semicolon.
+        let n = html.named_entity_into(name, mut c)
+        return n > 0 && n <= 2 && push_named(mut out, name)
     }
-    v.to_u32()
+    false
 }
 
-/// Appends the character `&#body;` stands for; false when it is not a number or out of range.
-priv fn push_numbered(mut out: std.bytes.Bytes, body: [u8]) -> bool {
-    let hex = body.len > 0 && (body[0] == 'x' || body[0] == 'X')
-    let cp = if hex { parse_num(body[1..], true) } else { parse_num(body, false) }
-    if cp == 0 { return false }
-    if cp == 0x200b { return true }
-    if std.text.Char.check(cp) is .Some(_) { let _ = out.push_scalar(cp) } else { out.push_str("\u{fffd}") }
-    true
+/// What the numbers 128 to 159 stand for: the signs of windows-1252, as in browsers.
+priv const C1: [u32; 32] = [
+    0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
+];
+
+/// Appends the character of the reference `&#...` whose number starts at `i`, and gives the end of
+/// it; `i` itself when there is no number or it is out of range.
+priv fn push_numbered(mut out: std.bytes.Bytes, h: [u8], i: u64, e: u64) -> u64 {
+    let hex = i < e && (h[i] | 32) == 'x'
+    let j = if hex { i + 1 } else { i }
+    let from = j
+    let v: u64 = 0
+    while j < e {
+        let b = h[j] | 32
+        let d: u64 = if h[j] >= '0' && h[j] <= '9' { (h[j] - '0').to_u64() } else if hex && b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { break }
+        v = std.num.min(v * (if hex { 16 } else { 10 }) + d, 0x110000)
+        j += 1
+    }
+    if j == from || v == 0 || v > 0x10ffff { return i }
+    let cp = v.to_u32()
+    if cp >= 128 && cp < 160 { cp = C1[v - 128] }
+    if cp != 0x200b { if std.text.Char.check(cp) is .Some(_) { let _ = out.push_scalar(cp) } else { out.push_str("\u{fffd}") } }
+    if j < e && h[j] == ';' { j + 1 } else { j }
 }
+
+priv fn is_alnum(b: u8) -> bool { is_alpha(b) || (b >= '0' && b <= '9') }
 
 /// Appends `h[s..e]` with character references decoded; unknown ones pass through.
 priv fn push_decoded(mut out: std.bytes.Bytes, h: [u8], s: u64, e: u64) {
@@ -166,20 +193,22 @@ priv fn push_decoded(mut out: std.bytes.Bytes, h: [u8], s: u64, e: u64) {
     while true {
         i = std.bytes.find_byte(h, i, e, '&')
         if i >= e { break }
-        let j = i + 1
-        while j < e && j <= i + html.MAX_ENTITY_NAME_LEN && h[j] != ';' && h[j] != '&' && !is_ws(h[j]) { j += 1 }
-        if j < e && h[j] == ';' && j > i + 1 {
-            let body = h[(i + 1)..j]
-            out.push_bytes(h[run..i])
-            run = i
-            let known = if body[0] == '#' { push_numbered(mut out, body[1..]) } else { push_named(mut out, body) }
-            if known {
-                i = j + 1
-                run = i
-                continue
-            }
+        out.push_bytes(h[run..i])
+        run = i
+        if i + 1 < e && h[i + 1] == '#' {
+            let after = push_numbered(mut out, h, i + 2, e)
+            if after > i + 2 { i = after; run = after } else { i += 2 }
+            continue
         }
-        i += 1
+        let j = i + 1
+        while j < e && j <= i + html.MAX_ENTITY_NAME_LEN && is_alnum(h[j]) { j += 1 }
+        let name = h[(i + 1)..j]
+        let ends = j < e && h[j] == ';'
+        // In an address, "&copy=1" and "&reg_id=1" are parameters.
+        if name.len > 0 && (if ends { push_named(mut out, name) } else { (j >= e || (h[j] != '=' && h[j] != '_')) && push_bare(mut out, name) }) {
+            i = if ends { j + 1 } else { j }
+            run = i
+        } else { i += 1 }
     }
     out.push_bytes(h[run..e])
 }
