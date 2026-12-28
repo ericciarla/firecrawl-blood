@@ -1,8 +1,8 @@
 /// Fetching: request shape, redirects, gzip, charsets, and the link-local and metadata guard.
 namespace fcb
 
-pub const VERSION: str = "0.3.1"
-priv const UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 FirecrawlBlood/0.3.1 (+https://firecrawl.dev/local)"
+pub const VERSION: str = "0.3.2"
+priv const UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 FirecrawlBlood/0.3.2 (+https://firecrawl.dev/local)"
 /// Pages may come as markdown. Some sites answer 404 to any request that says so.
 priv const ACCEPT_PAGE: str = "text/html,application/xhtml+xml,application/xml;q=0.9,text/markdown;q=0.9,*/*;q=0.8"
 priv const ACCEPT_HTML: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -86,10 +86,18 @@ pub fn never_reachable(addr: str) -> bool {
     }
 }
 
-/// Drops link-local and metadata addresses from every lookup, so no policy can reach them.
-pub layer Guarded: http.HostLookup needs { http.HostLookup } {
+/// How long an address is remembered.
+priv const DNS_TTL_NS: u64 = 60_000_000_000
+
+/// Drops link-local and metadata addresses from every lookup, so no policy can reach them, and
+/// remembers the answers. `http.Client` asks before every request, even over a connection it kept,
+/// and on Linux one lost DNS reply holds that request for 5 s.
+pub layer Guarded: http.HostLookup needs { http.HostLookup, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let cache: http.HostCache = http.HostCache.new(http.HostCacheConfig { ttl_ns: DNS_TTL_NS })?
+    defer http.HostCache.release(move cache)
+
     fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
-        let all = http.HostLookup.resolve(host)?
+        let all = provide { http.HostLookup.FromCache(cache) } { http.HostLookup.resolve(host)? }
         let kept: Vec<str> = []
         for a in all {
             if !never_reachable(a) { kept.push(a.clone()) }

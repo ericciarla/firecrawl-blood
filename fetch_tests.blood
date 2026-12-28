@@ -103,3 +103,28 @@ test "a stray lead byte does not swallow the tag after it" {
         assert md == "one\u{fffd}\n\ntwo"
     }
 }
+
+/// A resolver that counts how often it is asked.
+priv layer Counted(asked: std.sync.Shared<std.sync.Mutex<u64>>): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        std.sync.Shared.with_mutex<u64, ()>(asked, |mut n: u64| { n += 1 })
+        if host == "gone.example.com" { fail http.FetchError.NoAddress { host: host.clone() } }
+        if host == "metadata.example.com" { return ["169.254.169.254"] }
+        ["93.184.215.14", "fe80::1"]
+    }
+}
+
+test "a site's address is looked up once, not for every request, and is still checked every time" {
+    let asked = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex<u64>(move asked)
+    provide { std.sys.Host } {
+        provide { Counted(asked), Guarded } {
+            for _ in 0..50 { assert http.HostLookup.resolve("docs.example.com")? == ["93.184.215.14"] }
+            assert std.sync.Shared.with_mutex<u64, u64>(asked, |mut n: u64| -> u64 { n }) == 1
+            for host in ["metadata.example.com", "metadata.example.com", "gone.example.com"] {
+                let failed = try { let _ = http.HostLookup.resolve(host)?; false } catch { http.FetchError.PrivateAddress { .. } | http.FetchError.NoAddress { .. } => true, e => fail e }
+                assert failed
+            }
+        }
+    }
+}

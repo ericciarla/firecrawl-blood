@@ -251,9 +251,13 @@ pub fn main() -> u8 {
             .with_allow_private_ips(if a.cmd == "serve" { a.allow_private } else { !a.public_only })
             .with_max_idle_per_host(64)
         let keychain = (std.sys.Env.var("FCB_KEYCHAIN") ?? "") == "1"
-        provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct } {
-            if keychain || !(std.os.target() is .MacOs) { return run(a) }
-            provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } { run(a) }
+        try {
+            provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct } {
+                if keychain || !(std.os.target() is .MacOs) { return run(a) }
+                provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } { run(a) }
+            }
+        } catch {
+            e => { std.sys.Stdio.eprintln("cannot set up host lookups: ${std.text.show(e)}"); 1 }
         }
     }
 }
