@@ -53,6 +53,15 @@ priv fn read_as(ctype: str, body: Vec<u8>, gz: bool) -> str {
     }
 }
 
+test "a charset name that is not ASCII is one nobody knows" {
+    for name in ["é", "utf-8é", "\u{130}", "漢字", "\u{1f600}"] {
+        for page in ["<meta charset=$name><p>caf\u{e9}</p>", "<meta charset=\"$name\"><p>caf\u{e9}</p>", "<meta http-equiv=content-type content='text/html;charset=$name'><p>caf\u{e9}</p>", "<?xml version='1.0' encoding='$name'?><p>caf\u{e9}</p>"] {
+            assert read_as("text/html", std.bytes.of_str(page), false) == "café"
+        }
+        assert read_as("text/html; charset=$name", b"<p>caf\xc3\xa9</p>", false) == "café"
+    }
+}
+
 test "a page is read in the charset its header names" {
     assert read_as("text/html; charset=Shift_JIS", b"<p>\x88\xa2\x95\x94 \x8a\xb0</p>", false) == "阿部 寛"
     assert read_as("text/html;charset=\"EUC-JP\"", b"<p>\xc6\xfc\xcb\xdc</p>", true) == "日本"
