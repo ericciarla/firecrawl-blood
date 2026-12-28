@@ -121,7 +121,7 @@ priv fn cmd_map(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.
         .Map { crawl, search, warnings } => {
             let out = api.Fields {}
             out.flag("success", true)
-            out.texts("links", run_map(move crawl, search))
+            out.texts("links", run_map(move crawl, search, mut warnings))
             for w in warnings { std.sys.Stdio.eprintln("warning: $w") }
             say(out.object())
             say("\n")

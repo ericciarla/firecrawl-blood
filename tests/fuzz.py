@@ -192,7 +192,9 @@ class Page:
         b = text.encode("utf-8", "surrogatepass")
         if r.random() < 0.15:
             i = r.randint(0, len(b))
-            b = r.choice([b[:i], b[:i] + r.choice(RAW) + b[i:], b[:i] + b[i + 1:], b"[" * 5000 + b])
+            # A digit less could make 127.0.0.1 an address that never answers.
+            gone = i + (b[i : i + 1] not in (b"0", b"1", b"2", b"7", b"."))
+            b = r.choice([b[:i], b[:i] + r.choice(RAW) + b[i:], b[:i] + b[gone:], b"[" * 5000 + b])
         return b
 
     def call(self, ids):

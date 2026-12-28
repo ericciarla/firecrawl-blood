@@ -146,13 +146,14 @@ pub fn run_crawl(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOut
     CrawlOutcome { pages: done.pages, errors: done.crawl.errors, robots_blocked: done.crawl.blocked }
 }
 
-/// Runs a map: its steps come one after another.
-pub fn run_map(move crawl: api.Crawl, search: str) -> Vec<str> needs { Web, http.HostLookup } {
+/// Runs a map: its steps come one after another. Adds to `warnings` why its page could not be read.
+pub fn run_map(move crawl: api.Crawl, search: str, mut warnings: Vec<str>) -> Vec<str> needs { Web, http.HostLookup } {
     let spec = api.ScrapeSpec {}
     while crawl.next(now_ms()) is .Fetch(t) {
         let (landed, _) = run_task(t, spec, true)
         let _ = crawl.landed(t, landed, now_ms())
     }
+    for e in crawl.errors { warnings.push("${e.url} could not be read, so its links are missing: ${e.error}") }
     crawl.links(search)
 }
 

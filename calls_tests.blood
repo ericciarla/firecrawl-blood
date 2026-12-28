@@ -48,7 +48,7 @@ priv fn crawl_site(url: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.Hos
 
 priv fn map_site(url: str, limit: u64, search: str) -> Vec<str> needs { Web, http.HostLookup } {
     let c = api.Crawl.map(api.MapSpec { url: url.clone(), limit }, test_key()) catch { api.Fault { .. } => return [] }
-    run_map(move c, search)
+    run_map(move c, search, mut [])
 }
 
 /// What the API answers to a scrape, as a caller sees it.

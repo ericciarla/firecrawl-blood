@@ -24,7 +24,7 @@ fcb now does most of what Firecrawl Local does: the whole local part of the Fire
 - A connection that breaks before an answer is tried once more.
 - `--timeout` can be longer than 30 seconds. A site that took longer than that to answer was given up, whatever you had set.
 - A site that can't do TLS 1.3 gets an error that says so.
-- `crawl --out` names the pages that failed.
+- `crawl --out` names the pages that failed, and `map` says so when it can't read the page you gave it.
 
 **Changed**
 

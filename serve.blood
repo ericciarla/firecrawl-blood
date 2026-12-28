@@ -139,7 +139,10 @@ priv fn Desk.run(d: Desk, move call: api.Call, path: str) -> api.Reply needs { W
     match move call {
         .Reply(reply) => reply,
         .Scrape { url, spec } => api.scrape_reply(url, spec, scrape_page(url, spec, d.cloud)),
-        .Map { crawl, search, warnings } => api.map_reply(run_map(move crawl, search), warnings),
+        .Map { crawl, search, warnings } => {
+            let links = run_map(move crawl, search, mut warnings)
+            api.map_reply(links, warnings)
+        }
         .Job(call) => {
             let now = wall_ms()
             let (reply, started) = d.jobs.with { mut j => j.handle(call, now) }

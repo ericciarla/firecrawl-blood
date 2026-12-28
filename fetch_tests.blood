@@ -105,6 +105,18 @@ test "a site without TLS 1.3 is named as one" {
     assert !tls_fault(.Expired, "at: Phase.Certificate").contains("1.3")
 }
 
+test "a map whose page can't be read says why" {
+    let down: http.StubReply = .Err { kind: .Connect { detail: "Connection refused" } }
+    provide { Names, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(down) }), Direct } {
+        let c = api.Crawl.map(api.MapSpec { url: "https://e.com/" }, test_key())?
+        let warnings: Vec<str> = ["Before."]
+        assert run_map(move c, "", mut warnings).len() == 0
+        assert warnings.len() == 2
+        assert warnings[1].starts_with("https://e.com/ could not be read, so its links are missing: ")
+        assert warnings[1].ends_with("Connection refused")
+    }
+}
+
 /// The markdown of a page of `body` bytes that came with the Content-Type `ctype`.
 priv fn read_as(ctype: str, body: Vec<u8>, gz: bool) -> str {
     let headers = http.ClientHeaders.new()
