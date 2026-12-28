@@ -27,7 +27,12 @@ priv fn scrape_document(kind: doc.Kind, move body: Vec<u8>, at: str, status: u16
         .Done(d) => {
             let p = api.Page { url: at.clone(), status, content_type: ctype.clone(), engine: if kind == doc.Kind.Pdf { "local-pdf" } else { "local-document" } }
             if d.title.len() > 0 { p.metadata.text("title", d.title) }
-            for (name, value) in d.metadata { if name != "title" && name != "numPages" && !api.reserved(name) { p.metadata.text(name, value) } }
+            let named: Vec<str> = ["title", "numPages"]
+            for (name, value) in d.metadata {
+                if api.reserved(name) || named.contains(name) { continue }
+                p.metadata.text(name, value)
+                named.push(name.clone())
+            }
             if d.pages > 0 { p.metadata.number("numPages", d.pages) }
             if d.needs_ocr.len() > 0 { p.warnings.push("${d.needs_ocr.len()} page(s) of this PDF are scanned images; the local engine has no OCR, so their text is missing.") }
             if d.warning.len() > 0 { p.warnings.push(d.warning) }
