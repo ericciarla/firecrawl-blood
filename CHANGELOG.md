@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.3
+
+**Fixed**
+
+- A page that names a charset with a character outside ASCII, as in `<meta charset=é>`, no longer ends the program. One such page stopped a whole crawl, or `fcb serve` with everything it was doing.
+
 ## 0.3.2
 
 **Fixed**

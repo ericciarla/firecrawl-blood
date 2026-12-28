@@ -1,6 +1,6 @@
 Package {
     name: "fcb"
-    version: "0.3.2"
+    version: "0.3.3"
     entry: "fcb.main"
     deps: [
         Dep { name: "html", source: .Blood, caps: [] }

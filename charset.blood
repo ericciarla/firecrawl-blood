@@ -76,6 +76,8 @@ priv fn past_spaces(s: str, from: u64) -> u64 {
     i
 }
 
+priv fn ends_label(b: u8) -> bool { std.text.is_ascii_space(b) || b == '"' || b == '\'' || b == ';' || b == '>' || b == '/' || b == '?' }
+
 /// The label after `key=` in `s`, which is in lower case, without its quotes.
 priv fn label_after(s: str, key: str) -> str {
     let i: u64 = 0
@@ -86,7 +88,7 @@ priv fn label_after(s: str, key: str) -> str {
     i = past_spaces(s, i + 1)
     if i < s.len() && (s.byte(i) == '"' || s.byte(i) == '\'') { i = past_spaces(s, i + 1) }
     let end = i
-    while end < s.len() && !std.text.is_ascii_space(s.byte(end)) && !"\"';>/?".contains(s[end..(end + 1)]) { end += 1 }
+    while end < s.len() && !ends_label(s.byte(end)) { end += 1 }
     s[i..end].clone()
 }
 
