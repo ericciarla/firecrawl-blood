@@ -1,0 +1,125 @@
+namespace fcb.tls12
+
+/// What OpenSSL 3.0 sent, as a server for `localhost`, to the client that `replay` starts.
+const SAID_GCM: [str; 11] = [
+    "160303005d020000590303c54ed42a5a95a2c91d6f41d0b26cd66ae83fafe1d073755359e1e5487f61091e20717e04c960ace4245c44cb5f134f111971a1c14d5fe46f5ea306d3dce55ceb09c02b0000",
+    "11ff01000100000b0004030001020017000016030301a60b0001a200019f00019c308201983082013ea003020102021479bed90c6a31bb723e327efed442cad63b98beb2300a06082a8648ce3d040302",
+    "300f310d300b06035504030c0454657374301e170d3236313232383233313330355a170d3436313232333233313330355a300f310d300b06035504030c04736974653059301306072a8648ce3d020106",
+    "082a8648ce3d03010703420004de9c9c27b94b0af2fed87570ecac35033352456d370d7a1d0d610850fdefe8a068ee055469d52674123051f44533ed51bbd2f86ff636c8b28a736a62dd4a59f8a37830",
+    "7630140603551d11040d300b82096c6f63616c686f737430130603551d25040c300a06082b0601050507030130090603551d1304023000301d0603551d0e04160414456b770254b2871e954b5b6a6ed6",
+    "c6b62bf24e73301f0603551d23041830168014f896808361bc44b825158ceaff5d75f7ffe050ba300a06082a8648ce3d0403020348003045022100f10dd237b3cdd7bac54defd058ff419f3311a16008",
+    "2447bbbec4c38355a595cb02207ed14fb051eb4b3be886aa4f11182ad3316d776c061e2ec45ecdda13714c5d6a16030300720c00006e03001d209961e32105f350894ec542208bc05f42431a0a79a0a8",
+    "609b4998e13c24caea370403004630440220639ecdbe7136f0fa3c2ced2c4973146334f71c1d5ebf51b7f622b00f7aea073f02204e5902cd483246ec8d2f434c3cb3922c80ee6524f5c1120aeb3efbc6",
+    "a9786dd916030300040e0000001403030001011603030028d1835ca6e7ff6713d68075af13bb7855dcb019c755bfd8c399c962052cd729a07880aabc54c3d3601703030043d1835ca6e7ff67148368f2",
+    "41b9fe7cb1e777599a0c32dceef1199eeff0a50a0db1e84cbb8cd0b4da67be558c3e24f58700b81528ca985cef73dda6b2dcd459c3982045150303001ad1835ca6e7ff67158def54a710425a575fa1b2",
+    "256194602af266",
+]
+const SAID_CHACHA: [str; 10] = [
+    "160303005d020000590303ac87760b5fbc2334904a345098a8cfeccdacbcb42224cc99b997dddb18459a5120be7ceb6cbf20f488081b438ccbddfe59cb15b6b1ba5216ba730729b9d144fcbccca90000",
+    "11ff01000100000b0004030001020017000016030301a60b0001a200019f00019c308201983082013ea003020102021479bed90c6a31bb723e327efed442cad63b98beb2300a06082a8648ce3d040302",
+    "300f310d300b06035504030c0454657374301e170d3236313232383233313330355a170d3436313232333233313330355a300f310d300b06035504030c04736974653059301306072a8648ce3d020106",
+    "082a8648ce3d03010703420004de9c9c27b94b0af2fed87570ecac35033352456d370d7a1d0d610850fdefe8a068ee055469d52674123051f44533ed51bbd2f86ff636c8b28a736a62dd4a59f8a37830",
+    "7630140603551d11040d300b82096c6f63616c686f737430130603551d25040c300a06082b0601050507030130090603551d1304023000301d0603551d0e04160414456b770254b2871e954b5b6a6ed6",
+    "c6b62bf24e73301f0603551d23041830168014f896808361bc44b825158ceaff5d75f7ffe050ba300a06082a8648ce3d0403020348003045022100f10dd237b3cdd7bac54defd058ff419f3311a16008",
+    "2447bbbec4c38355a595cb02207ed14fb051eb4b3be886aa4f11182ad3316d776c061e2ec45ecdda13714c5d6a16030300740c00007003001d201f48bef91965643717842e095524712a607748113335",
+    "914199365dec8c7f437f040300483046022100cff04e16e48335511fd0cea4ba1aadf79f3a7e0c0a059d8ec683e5eb1379fe33022100ed1c6a90e1e0d649c04a7d7be6ffe2c10449f835c59152736a66",
+    "d3f736f79c8516030300040e000000140303000101160303002082b453c4c892934f6cf208483b445841f6e1b0d751f5e0178ea541403a832a49170303003b5ddb30f7010286a6622c60656b0c1c8cac",
+    "cd9120d70f9219a62cf598b6299ba85edbf9da1d31cb4d82e478ff9d6a0e1c236bcefc0dac3f69b8e17c1503030012eeb7084a9f7d7b98525bd486d9fe6c6c8475",
+]
+/// The authority that signed its certificate, made for these tests.
+const AUTHORITY: [str; 4] = [
+    "MIIBgjCCASmgAwIBAgIUVorn0rd5d/91vK7iSnmcwNx+AF4wCgYIKoZIzj0EAwIwDzENMAsGA1UEAwwEVGVzdDAeFw0yNjEyMjgyMzEzMDRaFw00NjEyMjMyMzEzMDRaMA8xDTALBgNVBAMMBFRlc3QwWTATBgcq",
+    "hkjOPQIBBggqhkjOPQMBBwNCAARBcO4cve2oAjskjnWnJ8i68t3JemBqXBjjFZMoMA1DGgbIKxDw2nwEXoDCqnTY3txlxGJiXg85Tp+nohv7fLClo2MwYTAdBgNVHQ4EFgQU+JaAg2G8RLglFYzq/1119//gULow",
+    "HwYDVR0jBBgwFoAU+JaAg2G8RLglFYzq/1119//gULowDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgCn03cWsYXx8Ma6Qu+NA78OKdHvr2R9MWzmKKA3GCUcMCIETF",
+    "TyUxz/hQy2gHxduvA1EwvDUEjPVEvv/HW2Z63+0X",
+]
+
+/// Late in 2026.
+const THEN: std.time.Timestamp = std.time.Timestamp { ns: 1_798_500_000_000_000_000 }
+
+fn heard(lines: [str]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for l in lines { let _ = v.push_hex_decoded(l) ?? 0 }
+    v
+}
+
+fn trust() -> tls.TrustStore { tls.TrustStore.from_pem("-----BEGIN CERTIFICATE-----\n${std.text.join(std.slice.to_vec(AUTHORITY), "\n")}\n-----END CERTIFICATE-----\n") ?? tls.TrustStore.new() }
+
+/// Plays `said` to a client in pieces of `size` bytes: the page it read, or how it failed.
+fn replay(said: [u8], size: u64, host: str, roots: tls.TrustStore, now: std.time.Timestamp) -> str {
+    let name = tls.ServerName.parse(host) catch { tls.BadServerName {} => return "bad name" }
+    let seed: [u8; 64] = [0; 64]
+    for i in 0..64 { seed[i] = i.to_u8() }
+    let tx = std.bytes.Bytes.new()
+    let t = Tls12.start(move name, ["http/1.1"], seed, now, true, mut tx)
+    let out = listen(mut t, said, size, roots, mut tx) catch { f => "$f" }
+    t.discard()
+    out
+}
+
+fn listen(mut t: Tls12, said: [u8], size: u64, roots: tls.TrustStore, mut tx: std.bytes.Bytes) -> str fails { Fault } {
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < said.len() {
+        let end = std.num.min(at + size, said.len())
+        rx.push_bytes(said[at..end])
+        at = end
+        if !t.step(roots, mut rx, mut tx)? { continue }
+        loop {
+            match t.open(mut rx, mut plain, mut tx)? {
+                .NeedMore => break,
+                .Closed => return std.text.from_utf8_lossy(plain.view_of()),
+                .Data | .Handled => {},
+            }
+        }
+    }
+    "still waiting"
+}
+
+const PAGE: str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+
+test "a recorded conversation is read again, however it is cut up" {
+    let roots = trust()
+    let wrong: Vec<str> = []
+    for said in [heard(SAID_GCM), heard(SAID_CHACHA)] {
+        for size in [1u64, 2, 3, 5, 7, 64, 100, 300, 10_000] {
+            let got = replay(said, size, "localhost", roots, THEN)
+            if got != PAGE { wrong.push("$size: $got") }
+        }
+    }
+    assert wrong == []
+}
+
+test "the certificate has to be for the site, from somebody known, and of today" {
+    let said = heard(SAID_GCM)
+    let day: i64 = 86_400_000_000_000
+    assert replay(said, 1000, "example.com", trust(), THEN).contains("NameMismatch")
+    assert replay(said, 1000, "localhost", tls.TrustStore.new(), THEN).contains("UnknownIssuer")
+    assert replay(said, 1000, "localhost", trust(), std.time.Timestamp { ns: THEN.ns - 400 * day }).contains("NotYetValid")
+    assert replay(said, 1000, "localhost", trust(), std.time.Timestamp { ns: THEN.ns + 8000 * day }).contains("Expired")
+}
+
+test "a byte that changes on the way is noticed, wherever it is" {
+    let roots = trust()
+    let said = heard(SAID_GCM)
+    let wrong: Vec<u64> = []
+    let record: u64 = 0
+    for i in 0..said.len() {
+        if i == record + 5 + (said[record + 3].to_u64() << 8) + said[record + 4].to_u64() { record = i }
+        // The second half of a record's version means nothing and nobody reads it.
+        if i == record + 2 { continue }
+        let bad = said.clone()
+        bad[i] = bad[i] ^ 1
+        if replay(bad, 10_000, "localhost", roots, THEN) == PAGE { wrong.push(i) }
+    }
+    assert wrong == []
+}
+
+test "a conversation that is cut off is never taken for a whole one" {
+    let roots = trust()
+    let said = heard(SAID_GCM)
+    let wrong: Vec<u64> = []
+    for i in 0..said.len() / 7 { if replay(said[0..i * 7], 10_000, "localhost", roots, THEN) != "still waiting" { wrong.push(i * 7) } }
+    assert wrong == []
+}

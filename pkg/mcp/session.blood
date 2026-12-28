@@ -214,8 +214,10 @@ priv fn session(s: Server, out: std.sync.Channel<str>, work: std.sync.Channel<Wo
             let bytes = match move line { .Line(b) => b, .TooLong => { say_error(out, "null", -32600, "Invalid Request: a message has at most ${LINE_MOST >> 20} MB"); continue }, .End => break }
             for m in messages(out, bytes) {
                 let tool = receive(s, out, work, m)
-                if !batches && (tool.ends_with("_create") || tool.ends_with("_run")) { batches = true; for _ in 0..BATCH_WORKERS { workers.push(fork { serve_batches(bell) }) } }
-                while callers < CALLS_MOST && callers < Calls.count() + 1 { callers += 1; workers.push(fork { serve_calls(s, out, work) }) }
+                let pollers: u64 = if !batches && (tool.ends_with("_create") || tool.ends_with("_run")) { batches = true; BATCH_WORKERS } else { 0 }
+                let wanted = std.num.max(std.num.min(Calls.count() + 1, CALLS_MOST), callers)
+                for i in 0..pollers + wanted - callers { workers.push(fork { if i < pollers { serve_batches(bell) } else { serve_calls(s, out, work) } }) }
+                callers = wanted
             }
         }
         let since = std.sys.Clock.now()

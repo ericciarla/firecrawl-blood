@@ -140,7 +140,7 @@ pub fn fault_of(e: http.ClientError) -> api.Fault {
             http.RequestError.Timeout { .. } => api.Fault { code: "SCRAPE_TIMEOUT", error: "The scrape timed out." },
             http.RequestError.PrivateAddress { host, .. } => api.Fault { code: "BLOCKED_TARGET", error: "$host is an address this program does not go to: a private one while those are off, a link-local or a metadata one." },
             http.RequestError.InvalidUrl { .. } => api.Fault { code: "BAD_REQUEST", error: std.text.show(e) },
-            http.RequestError.Tls { kind: http.TlsErrorKind.Handshake | http.TlsErrorKind.Closed, detail } if detail.contains("ServerHello") => api.Fault { code: "FETCH_FAILED", error: "The site did not take a TLS 1.3 connection, the only kind fcb can make ($detail)." },
+            http.RequestError.Tls { kind: http.TlsErrorKind.Handshake | http.TlsErrorKind.Closed, detail } if detail.starts_with("over TLS 1.2") => api.Fault { code: "FETCH_FAILED", error: "The site took neither a TLS 1.3 nor a TLS 1.2 connection: $detail." },
             _ => api.Fault { code: "FETCH_FAILED", error: std.text.show(e) },
         },
         http.ClientError.Response { kind, .. } => match kind {
