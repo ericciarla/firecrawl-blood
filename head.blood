@@ -10,6 +10,7 @@ priv const JSON_LD_ITEMS: u64 = 50
 priv const JSON_LD_BYTES: u64 = 262_144
 
 priv const K_LINK: u64 = k("link");
+priv const K_REL: u64 = k("rel");
 priv const K_SCRIPT: u64 = k("script");
 
 /// The attribute at `i`, as its name and value, and where the next one starts.
@@ -150,16 +151,22 @@ priv fn read_meta(h: [u8], m: Node) -> Meta {
 
 priv fn trimmed(h: [u8], v: Span) -> str { if v.on { value(h, v).trim().clone() } else { "" } }
 
-/// Whether `rel` has the token `want`, whatever its case.
-priv fn has_rel(h: [u8], rel: Span, want: u64) -> bool {
-    let i = rel.s
-    while i < rel.e {
-        while i < rel.e && is_ws(h[i]) { i += 1 }
+/// What the words of a `rel` say.
+priv struct Rel { is_icon: bool = false, has_icon: bool = false, canonical: bool = false, alternate: bool = false }
+
+priv fn rel_of(h: [u8], v: Span) -> Rel {
+    let r = Rel { is_icon: key(h, v.s, v.e) == k("icon") }
+    let i = v.s
+    while i < v.e {
+        while i < v.e && is_ws(h[i]) { i += 1 }
         let s = i
-        while i < rel.e && !is_ws(h[i]) { i += 1 }
-        if i > s && key(h, s, i) == want { return true }
+        while i < v.e && !is_ws(h[i]) { i += 1 }
+        if i == s { break }
+        let x = key(h, s, i)
+        if x == k("canonical") { r.canonical = true } else if x == k("alternate") { r.alternate = true }
+        for at in s..std.num.max(s + 3, i) - 3 { if h[at] | 32 == 'i' && std.bytes.eq_ignore_ascii_case(h, at, at + 4, "icon") { r.has_icon = true } }
     }
-    false
+    r
 }
 
 /// `href` as a whole address, or "".
@@ -176,24 +183,37 @@ priv struct Links {
     alternates: Vec<str> = []
 }
 
+priv const ABOUT: [str; 3] = ["hreflang", "type", "title"]
+priv const K_ABOUT: [u64; 3] = [k("hreflang"), k("type"), k("title")]
+
 priv fn read_link(mut l: Links, h: [u8], m: Node, page: str) {
-    let rel = node_attr(h, m, k("rel"))
-    let href = node_attr(h, m, K_HREF)
+    let rel = Span {}
+    let href = Span {}
+    let about: [Span; 3] = [Span {}; 3]
+    let i = m.attrs.to_u64()
+    while next_attr(h, mut i, m.after.to_u64() - 1) is .Some((n, v)) {
+        let x = key(h, n.s, n.e)
+        if x == K_REL { if !rel.on { rel = v } }
+        else if x == K_HREF { if !href.on { href = v } }
+        else { for j in 0..K_ABOUT.len { if x == K_ABOUT[j] && !about[j].on { about[j] = v } } }
+    }
     if !rel.on || !href.on { return }
-    let low = std.text.lower(std.text.from_utf8_lossy(h[rel.s..rel.e]))
+    let r = rel_of(h, rel)
+    let wanted = (r.is_icon && l.icon.len() == 0) || (r.has_icon && l.any_icon.len() == 0) || (r.canonical && l.canonical.len() == 0) || (r.alternate && l.alternates.len() < ALTERNATES_MAX)
+    if !wanted { return }
     let to = trimmed(h, href)
     if to.len() == 0 { return }
-    if low == "icon" && l.icon.len() == 0 { l.icon = to.clone() }
-    if low.contains("icon") && l.any_icon.len() == 0 { l.any_icon = to.clone() }
-    if l.canonical.len() == 0 && has_rel(h, rel, k("canonical")) { l.canonical = whole(page, to) }
-    if l.alternates.len() >= ALTERNATES_MAX || !has_rel(h, rel, k("alternate")) { return }
+    if r.is_icon && l.icon.len() == 0 { l.icon = to.clone() }
+    if r.has_icon && l.any_icon.len() == 0 { l.any_icon = to.clone() }
+    if r.canonical && l.canonical.len() == 0 { l.canonical = whole(page, to) }
+    if !r.alternate || l.alternates.len() >= ALTERNATES_MAX { return }
     let at = whole(page, to)
     if at.len() == 0 { return }
     let o = api.Fields {}
     o.text("href", at)
-    for name in ["hreflang", "type", "title"] {
-        let v = trimmed(h, node_attr(h, m, k(name)))
-        if v.len() > 0 { o.text(name, v) }
+    for j in 0..ABOUT.len {
+        let v = trimmed(h, about[j])
+        if v.len() > 0 { o.text(ABOUT[j], v) }
     }
     l.alternates.push(o.object())
 }
