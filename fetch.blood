@@ -205,6 +205,17 @@ pub layer Direct: Web needs { http.Client } {
     fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } { send_direct(req, follow)? }
 }
 
+/// Sends as `agent` what would have gone out under this program's own name. A User-Agent among the
+/// headers of a scrape stays.
+pub layer CalledBy(agent: str): Web needs { Web } {
+    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } {
+        if (req.headers.get("User-Agent") ?? "") != UA { return Web.send(req, follow)? }
+        let r = req.clone()
+        r.headers.set("User-Agent", agent) catch { err => fail refused(req.url, .InvalidHeader { err }) }
+        Web.send(r, follow)?
+    }
+}
+
 /// Sends through the ambient client, then through the outer `Web` when a site's certificate comes
 /// from an authority this client does not know, such as a company proxy's.
 pub layer OrOuter: Web needs { http.Client, Web } {

@@ -133,8 +133,10 @@ priv fn request_of(req: http.Request, body: str) -> api.Request {
 }
 
 /// Answers one API call, running what it asks for.
-pub fn Desk.answer(d: Desk, r: api.Request) -> api.Reply needs { Web, http.HostLookup, std.sys.Clock } {
-    match read_call(d.config, r) {
+pub fn Desk.answer(d: Desk, r: api.Request) -> api.Reply needs { Web, Uplink, http.HostLookup, std.sys.Clock } { d.run(read_call(d.config, r), r.path) }
+
+priv fn Desk.run(d: Desk, move call: api.Call, path: str) -> api.Reply needs { Web, Uplink, http.HostLookup, std.sys.Clock } {
+    match move call {
         .Reply(reply) => reply,
         .Scrape { url, spec } => api.scrape_reply(url, spec, scrape_page(url, spec, d.cloud)),
         .Map { crawl, search, warnings } => api.map_reply(run_map(move crawl, search), warnings),
@@ -144,8 +146,35 @@ pub fn Desk.answer(d: Desk, r: api.Request) -> api.Reply needs { Web, http.HostL
             if started is .Some(id) { let _ = d.later.try_send(Later { job: id, at_ms: 0 }) }
             reply
         }
-        .Forward => api.not_served(r.path),
+        .Forward => api.not_served(path),
     }
+}
+
+/// Passes a request that this program does not serve on to the cloud, and its answer back.
+priv fn Desk.pass_on(d: Desk, mut req: http.Request, path: str) -> http.Response needs { Uplink, http.HostLookup } {
+    let query = std.text.from_utf8_lossy(req.query())
+    let ctype = req.header("Content-Type") ?? ""
+    let refusal = no_passage(path, d.cloud)
+    if refusal is .Some(f) { return sent(api.fault_reply(f)) }
+    if !api.is_json_type(ctype) && ((req.header("Origin") ?? "").len() > 0 || api.from_elsewhere(req.header("Sec-Fetch-Site") ?? "")) {
+        return sent(api.fault_reply(api.Fault { code: "CROSS_SITE_REQUEST", error: "fcb does not pass requests from web pages on to Firecrawl cloud. Call it from a program." }))
+    }
+    let method = req.method()
+    let cfg = signed_in(d.cloud)
+    // With a token set, the caller's bearer is that token, which is nobody else's business.
+    let key = if cfg.key.len() > 0 { cfg.key.clone() } else if d.gate.token.len() > 0 { "" } else { api.bearer(req.header("Authorization") ?? "") }
+    let keyless = key.len() == 0
+    let call = CloudCall {
+        method, target: if query.len() > 0 { "$path?$query" } else { path.clone() }, content_type: ctype,
+        body: std.slice.to_vec(req.body_bytes()), key, origin: visible_only(req.header("x-origin") ?? ""), timeout_ms: 190_000,
+    }
+    let r = send_to_cloud(cfg.base, move call) catch { api.Fault { code, error } => return sent(api.fault_reply(api.Fault { code, error })) }
+    let status = r.status
+    let its_type = r.header("Content-Type") ?? ""
+    let .Some(body) = plain_body(mut r) else { return sent(api.fault_reply(api.Fault { code: "CLOUD_ERROR", error: "Firecrawl cloud's answer is damaged." })) }
+    if keyless && refuses(status) { body = with_sign_in(status, move body) }
+    let out = http.Response.bytes(status, move body)
+    if its_type.len() > 0 { out.with_content_type(its_type) } else { out }
 }
 
 priv layer ApiRoutes(d: Desk): http.Exchange needs { std.sys.Clock } {
@@ -186,34 +215,65 @@ priv layer ApiRoutes(d: Desk): http.Exchange needs { std.sys.Clock } {
 }
 
 /// Runs each call on a worker thread, so a slow site holds up nobody else.
-priv layer ApiWork(d: Desk): http.WorkerHandler needs { Web, http.HostLookup, std.sys.Clock } {
+priv layer ApiWork(d: Desk): http.WorkerHandler needs { Web, Uplink, http.HostLookup, std.sys.Clock } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if d.refusal(req) is .Some(no) { return http.Outcome.Reply(no) }
-        http.Outcome.Reply(sent(d.answer(request_of(req, std.text.from_utf8_lossy(req.body_bytes())))))
+        let r = request_of(req, std.text.from_utf8_lossy(req.body_bytes()))
+        let call = read_call(d.config, r)
+        if call is .Forward { return http.Outcome.Reply(d.pass_on(mut req, r.path)) }
+        http.Outcome.Reply(sent(d.run(move call, r.path)))
     }
 }
 
 priv struct ServeError { message: str }
 
 pub struct ServeCfg {
+    /// An IP address or "localhost".
+    pub host: str = "127.0.0.1"
     pub port: u16 = 3002
     pub gate: api.Gate = api.Gate {}
 }
 
 /// Serves until killed.
-pub fn cmd_serve(o: ServeCfg) -> u8 needs { Web, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+pub fn cmd_serve(o: ServeCfg) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     serve_api(o) catch { ServeError { message } => { std.sys.Stdio.eprintln("serve: $message"); return 1 } }
     0
 }
 
+/// The address that `--host` names, and whether only this machine can reach it.
+priv fn bind_address(host: str) -> (std.sys.IpAddr, bool) fails { ServeError } {
+    let name = if std.text.lower(host) == "localhost" { "127.0.0.1" } else { std.text.trim_matches(host.trim(), "[]").clone() }
+    let ip = std.sys.IpAddr.parse(name) catch { std.Malformed { .. } => fail ServeError { message: "--host $host: give an IP address of this machine, or 0.0.0.0 for all of them" } }
+    let here = match ip {
+        .V4(a) => (a.bits() >> 24) == 127,
+        .V6(a) => a.text() == "::1",
+    }
+    (ip, here)
+}
+
+/// An address as it stands in a URL and in a Host header.
+priv fn in_url(ip: std.sys.IpAddr) -> str { if ip is .V6(_) { "[${ip.text()}]" } else { ip.text() } }
+
+priv fn bound(ip: std.sys.IpAddr, port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    let config = http.ServerConfig { port, max_conns: SERVE_QUEUE, config: http.Config { max_body: REQUEST_MAX } }
+    if ip is .V4(a) { return http.BoundServer.bind(http.ServerConfig { addr: a.bits(), ..config })? }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, port), std.sys.ListenOptions { backlog: 1024 })?
+    let nonblocking = try std.sys.Net.set_nonblocking(fd, true)
+    if nonblocking is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.io(e.kind, "")
+    }
+    http.BoundServer.from_listener(move fd, http.BoundAddr.Tcp { addr: 0, port }, move config)
+}
+
 /// Linux keeps the port of a server that has just stopped for some milliseconds, until it has wound
 /// up its io_uring, so a port that is taken is tried again for a second.
-priv fn listen(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net, std.sys.Clock } fails { ServeError } {
+priv fn listen(ip: std.sys.IpAddr, port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net, std.sys.Clock } fails { ServeError } {
     let tries: u64 = 20
     loop {
-        let e = try { return http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, max_conns: SERVE_QUEUE, config: http.Config { max_body: REQUEST_MAX } })? } catch { e => e }
+        let e = try { return bound(ip, port)? } catch { e => e }
         let taken = e.kind is .Other { code } && code == std.os.EADDRINUSE
-        if !taken || tries == 0 { fail ServeError { message: "could not listen on 127.0.0.1:$port: ${e.kind.message()}" } }
+        if !taken || tries == 0 { fail ServeError { message: "could not listen on ${in_url(ip)}:$port: ${e.kind.message()}" } }
         tries -= 1
         std.sys.Clock.sleep(std.time.millis(50))
     }
@@ -227,23 +287,31 @@ priv fn api_config() -> api.Config needs { std.sys.Random } {
     api.Config { version: VERSION, seed }
 }
 
-priv fn serve_api(o: ServeCfg) needs { Web, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
+priv fn serve_api(o: ServeCfg) needs { Web, Uplink, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
+    let (ip, here) = bind_address(o.host)?
+    if !here && o.gate.token.len() == 0 {
+        fail ServeError { message: "other machines can reach ${ip.text()}, so callers need a token. Start it with --token TOKEN or set FIRECRAWL_LOCAL_TOKEN, or leave out --host to serve this machine alone." }
+    }
+    let gate = o.gate.clone()
+    let everywhere = ip.text() == "0.0.0.0" || ip.text() == "::"
+    if !everywhere { gate.hosts.push(in_url(ip)) }
     let workers = std.num.min(SERVE_WORKERS, http.WorkerPool.max_workers())
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: SERVE_QUEUE }, workers, max_response_bytes: ANSWER_MAX }) catch {
         http.WorkerLimitExceeded { .. } => fail ServeError { message: "could not start $workers workers" },
     }
     defer pool.release()
-    let (srv, handle) = listen(o.port)?
+    let (srv, handle) = listen(ip, o.port)?
     defer handle.release()
-    let d = Desk.open(cloud_cfg(), o.gate)
-    std.sys.Stdio.eprintln("fcb $VERSION serving the Firecrawl v2 API on http://127.0.0.1:${o.port}")
+    let d = Desk.open(cloud_cfg(), gate)
+    std.sys.Stdio.eprintln("fcb $VERSION serving the Firecrawl v2 API on http://${in_url(ip)}:${o.port}")
+    if everywhere && o.gate.hosts.len() == 0 { std.sys.Stdio.eprintln("Callers on other machines are refused until you name this one, as in --allowed-host my-server.local or --allowed-host 192.0.2.10.") }
     let fault = run_desk(d, move srv, pool)
     d.shut()
     if fault.len() > 0 { fail ServeError { message: "the server stopped: $fault" } }
 }
 
 /// Answers requests until the server stops, and says why it did.
-priv fn run_desk(d: Desk, move srv: http.BoundServer, pool: http.WorkerPool) -> str needs { Web, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_desk(d: Desk, move srv: http.BoundServer, pool: http.WorkerPool) -> str needs { Web, Uplink, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     provide { http.SseHub.None, ApiWork(d) } {
         scope {
             let calls = fork { pool.run() }

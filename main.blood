@@ -10,7 +10,7 @@ usage:
   fcb crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--include REGEX]...
                   [--exclude REGEX]... [--delay SECONDS] [--concurrency N] [--out DIR]
                   [--ignore-robots] and the page options of scrape
-  fcb map <url>   [--limit N] [--search TEXT]
+  fcb map <url>   [--limit N] [--search TEXT] [--entire-domain] [--ignore-robots]
   fcb serve       [--host 127.0.0.1] [--port 3002] [--token TOKEN] [--allow-private]
                   [--allowed-host NAME]...
                   the Firecrawl v2 API, for its SDKs
@@ -20,12 +20,21 @@ usage:
                   adds those tools to Claude Code, Claude Desktop, Cursor, Windsurf,
                   Gemini CLI and Codex
 
+on Firecrawl cloud:
+  fcb login [--no-browser]           signs you in; the Firecrawl CLI shares the login
+  fcb search <query> [--limit 5]     searches the web
+  fcb find-tools <query> [--limit 10]
+                                     finds data providers
+  fcb data <provider> <capability> [--options JSON]
+                                     asks one of them
+
 scrape, crawl, map and mcp reach this machine and its network unless --public-only is given;
 serve does not unless --allow-private is. --user-agent TEXT replaces fcb's own.
 
-Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried
-through Firecrawl cloud, as Firecrawl Local does. FIRECRAWL_CLOUD=off turns that off;
-FIRECRAWL_API_KEY uses your account instead of the keyless tier. Private addresses are never sent.
+Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried through
+Firecrawl cloud, as Firecrawl Local does, and serve passes the parts of the API on that run there.
+FIRECRAWL_CLOUD=search keeps that to searches, and FIRECRAWL_CLOUD=off sends nothing. Your account
+is used when FIRECRAWL_API_KEY is set or you are logged in. Private addresses are never sent.
 "
 
 priv fn say(s: str) needs { std.sys.Stdio } {
@@ -57,7 +66,7 @@ priv struct Printed {
     error: str = ""
 }
 
-priv fn scrape_one(url: str, a: Args, c: api.Config, cloud: CloudCfg) -> Printed needs { Web, http.HostLookup } {
+priv fn scrape_one(url: str, a: Args, c: api.Config, cloud: CloudCfg) -> Printed needs { Web, Uplink, http.HostLookup } {
     let o = a.page_options()
     o.text("url", url)
     match call_of(c, "/v2/scrape", o) {
@@ -79,7 +88,7 @@ priv fn error_in(body: str) -> str {
     text_at(v, "error")
 }
 
-priv fn cmd_scrape(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+priv fn cmd_scrape(a: Args) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     let cloud = cloud_cfg()
     let c = api_config()
     let done = std.tasks.par_map_dynamic(a.targets, std.num.min(std.num.max(a.concurrency ?? 16, 1), 64)) { u => scrape_one(u, a, c, cloud) }
@@ -198,20 +207,67 @@ priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+/// Prints what the cloud answered, or why it did not.
+priv fn cmd_cloud(a: Args) -> u8 needs { Uplink, http.HostLookup, std.sys.Env, std.sys.Stdio } {
+    let cfg = cloud_cfg()
+    let query = std.text.join(a.targets, " ")
+    let answer = try {
+        match a.cmd {
+            "search" => cloud_search(cfg, query, a.limit ?? 5)?,
+            "find-tools" => cloud_find_tools(cfg, query, a.limit ?? 10)?,
+            _ => cloud_provider(cfg, a.targets[0], a.targets[1], a.options)?,
+        }
+    } catch { api.Fault { error, .. } => { std.sys.Stdio.eprintln(error); return 1 } }
+    say(answer)
+    say("\n")
+    0
+}
+
+/// How many targets a command needs at least and takes at most.
+priv fn targets_of(cmd: str) -> (u64, u64) {
+    match cmd {
+        "serve" | "mcp" | "login" => (0, 0),
+        "crawl" | "map" => (1, 1),
+        "data" => (2, 2),
+        _ => (1, 1_000_000),
+    }
+}
+
+/// Settings that were not given as flags and are in the environment, by Local's names.
+priv fn with_environment(mut a: Args) needs { std.sys.Env } {
+    if a.token.len() == 0 { a.token = env_or("FIRECRAWL_LOCAL_TOKEN", "") }
+    if a.user_agent.len() == 0 {
+        a.user_agent = env_or("FIRECRAWL_LOCAL_USER_AGENT", "")
+        if has_control(a.user_agent) { a.reject("FIRECRAWL_LOCAL_USER_AGENT: control characters cannot be sent") }
+    }
+    if !a.allow_private { a.allow_private = !one_of(["", "0", "f", "false", "n", "no", "off"][..], std.text.lower(env_or("FIRECRAWL_LOCAL_ALLOW_PRIVATE", ""))) }
+}
+
+priv fn run(a: Args) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return 0 }
-    if a.cmd.len() == 0 || a.cmd == "help" || a.cmd == "--help" || a.cmd == "-h" { say(HELP); return 0 }
+    if a.help || a.cmd == "help" { say(HELP); return 0 }
     if a.bad.len() > 0 { std.sys.Stdio.eprintln(a.bad); say(HELP); return 2 }
-    if a.targets.len() == 0 && a.cmd != "serve" && a.cmd != "mcp" { say(HELP); return 2 }
+    let (least, most) = targets_of(a.cmd)
+    if a.cmd.len() == 0 || a.targets.len() < least { say(HELP); return 2 }
+    if a.targets.len() > most { std.sys.Stdio.eprintln("${a.cmd}: '${a.targets[most]}' is one too many"); return 2 }
+    for f in a.idle_flags() { std.sys.Stdio.eprintln("warning: $f does nothing for fcb ${a.cmd}") }
     if a.cmd == "scrape" { return cmd_scrape(a) }
     if a.cmd == "crawl" { return cmd_crawl(a) }
     if a.cmd == "map" { return cmd_map(a) }
     if a.cmd == "file" { return cmd_file(a) }
     if a.cmd == "mcp" { return cmd_mcp(a.max_chars) }
+    if a.cmd == "login" { return cmd_login(a.no_browser) }
+    if a.cmd == "search" || a.cmd == "find-tools" || a.cmd == "data" { return cmd_cloud(a) }
     if a.cmd == "serve" { return cmd_serve(a.serve_config()) }
     std.sys.Stdio.eprintln("unknown command ${a.cmd}")
     say(HELP)
     2
+}
+
+/// `run`, with the caller's User-Agent in place of this program's own when there is one.
+priv fn run_as(a: Args) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    if a.user_agent.len() == 0 { return run(a) }
+    provide { CalledBy(a.user_agent.clone()) } { run(a) }
 }
 
 /// As in Local, private networks are open to the command line unless --public-only and closed to
@@ -221,15 +277,18 @@ pub fn main() -> u8 {
         let argv = std.os.args()
         if argv.len() > 0 && argv[0] == "init" { return cmd_init(argv) }
         let a = parse_args(argv)
+        with_environment(mut a)
+        let open = if a.cmd == "serve" { a.allow_private } else { !a.public_only }
         let cfg = http.ClientReactorConfig.default()
             .with_allow_http(true)
-            .with_allow_private_ips(if a.cmd == "serve" { a.allow_private } else { !a.public_only })
+            .with_allow_private_ips(open)
             .with_max_idle_per_host(64)
         let keychain = (std.sys.Env.var("FCB_KEYCHAIN") ?? "") == "1"
+        let login = login_path()
         try {
             provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct } {
-                if keychain || !(std.os.target() is .MacOs) { return run(a) }
-                provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } { run(a) }
+                if keychain || !(std.os.target() is .MacOs) { return provide { ToCloud(login, !open) } { run_as(a) } }
+                provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter, ToCloud(login, !open) } { run_as(a) }
             }
         } catch {
             e => { std.sys.Stdio.eprintln("cannot set up host lookups: ${std.text.show(e)}"); 1 }

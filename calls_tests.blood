@@ -18,9 +18,15 @@ priv fn scope_prefix(path: str) -> str { api.scope_prefix(path) }
 
 priv fn test_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]) }
 
+/// Goes to the cloud the way it goes to sites, without a login.
+priv layer Beside: Uplink needs { Web } {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } { Web.send(req, false)? }
+    fn saved() -> Saved { Saved {} }
+}
+
 priv fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -> ScrapedPage needs { Web, http.HostLookup } {
     let spec = api.ScrapeSpec { only_main_content: main_only, timeout_ms }
-    let r = api.scrape_reply(url, spec, scrape_page(url, spec, cloud))
+    let r = api.scrape_reply(url, spec, provide { Beside } { scrape_page(url, spec, cloud) })
     let v = std.json.Value.parse(r.body) catch { std.json.Bad { .. } => return ScrapedPage {} }
     let .Some(d) = v.get_view("data") else { return ScrapedPage { error: text_at(v, "error") } }
     ScrapedPage { markdown: text_at(d, "markdown"), data_json: d.encode(), warning: text_at(d, "warning") }
@@ -48,7 +54,7 @@ priv fn map_site(url: str, limit: u64, search: str) -> Vec<str> needs { Web, htt
 /// What the API answers to a scrape, as a caller sees it.
 priv fn ask_scrape(body: str) -> api.Reply needs { Web, http.HostLookup } {
     match read_call(api.Config { seed: [1u8; 32] }, api.Request { method: "POST", path: "/v2/scrape", body: body.clone() }) {
-        .Scrape { url, spec } => api.scrape_reply(url, spec, scrape_page(url, spec, CloudCfg { on: false })),
+        .Scrape { url, spec } => api.scrape_reply(url, spec, provide { Beside } { scrape_page(url, spec, CloudCfg { on: false }) }),
         .Reply(r) => r,
         _ => api.Reply { status: 0 },
     }

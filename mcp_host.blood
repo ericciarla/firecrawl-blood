@@ -7,15 +7,15 @@ priv const HOSTED_MCP: str = "https://mcp.firecrawl.dev/v2/mcp"
 priv const FILE_MAX: u64 = 50 << 20
 
 /// What the Cloud is to `fcb mcp`, and what to say about it on stderr.
-priv fn cloud_for_tools(cfg: CloudCfg) -> (fcb.mcp.Cloud, str) needs { std.sys.Env } {
-    let home = (std.url.parse(cfg.base) catch { std.Malformed { .. } => return (.Off, "FIRECRAWL_API_URL is not an address, so only the tools that run on this machine are listed") }).host
+priv fn cloud_for_tools(cfg: CloudCfg) -> (fcb.mcp.Cloud, str) needs { Uplink } {
+    if !cfg.on && !cfg.search { return (.Off, "") }
+    let who = signed_in(cfg)
+    let home = (std.url.parse(who.base) catch { std.Malformed { .. } => return (.Off, "FIRECRAWL_API_URL is not an address, so only the tools that run on this machine are listed") }).host
     if home != "api.firecrawl.dev" { return (.Off, "FIRECRAWL_API_URL is not Firecrawl Cloud, so only the tools that run on this machine are listed") }
-    if std.text.lower(env_or("FIRECRAWL_CLOUD", "")) == "search" { return (.Open, "") }
-    if !cfg.on { return (.Off, "") }
-    (if cfg.key.len() > 0 { fcb.mcp.Cloud.Account } else { fcb.mcp.Cloud.Open }, "")
+    (if cfg.on && who.key.len() > 0 { fcb.mcp.Cloud.Account } else { fcb.mcp.Cloud.Open }, "")
 }
 
-priv layer ForTools(d: Desk, cloud: fcb.mcp.Cloud): fcb.mcp.Host needs { Web, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv layer ForTools(d: Desk, cloud: fcb.mcp.Cloud): fcb.mcp.Host needs { Web, Uplink, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     fn call(r: api.Request) -> api.Reply { d.answer(r) }
     fn cloud() -> fcb.mcp.Cloud { cloud }
     fn cloud_tool(message: str) -> api.Reply { hosted(message, d.cloud) }
@@ -27,20 +27,10 @@ priv layer ForTools(d: Desk, cloud: fcb.mcp.Cloud): fcb.mcp.Host needs { Web, ht
 priv fn failed_reply(code: str, error: str) -> api.Reply { api.fault_reply(api.Fault { code: code.clone(), error: error.clone() }) }
 
 /// Sends one JSON-RPC message to Firecrawl's MCP server.
-priv fn hosted(message: str, cfg: CloudCfg) -> api.Reply needs { Web } {
-    let req = http.ClientRequest.post(HOSTED_MCP)
-        .with_json_body(message)
-        .with_timeout(http.ClientTimeout { total_ms: 300_000 })
-        .with_max_response_bytes(MAX_BODY)
-    let signed = try {
-        let r = req.with_header("Accept", "application/json, text/event-stream")?.with_header("x-origin", "fcb@blood-$VERSION")?.with_header("User-Agent", "fcb/$VERSION")?
-        if cfg.key.len() > 0 { r.with_bearer(cfg.key)? } else { r }
-    } catch {
-        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return failed_reply("BAD_REQUEST", "FIRECRAWL_API_KEY has a character that a header cannot hold"),
-    }
-    let resp = Web.send(signed, false) catch { e => return failed_reply("CLOUD_ERROR", "could not reach Firecrawl Cloud: ${std.text.show(e)}") }
-    let status = resp.status
-    api.Reply { status, body: body_text(mut resp) ?? "" }
+priv fn hosted(message: str, cfg: CloudCfg) -> api.Reply needs { Uplink, http.HostLookup } {
+    let r = send_to_cloud(HOSTED_MCP, CloudCall { target: "", body: std.bytes.of_str(message), key: signed_in(cfg).key, accept: "application/json, text/event-stream", timeout_ms: 300_000 }) catch { api.Fault { code, error } => return failed_reply(code, error) }
+    let status = r.status
+    api.Reply { status, body: body_text(mut r) ?? "" }
 }
 
 /// The type of a file that does not say what it is, by the end of its name.
@@ -99,7 +89,7 @@ priv fn parse_file(d: Desk, path: str, content_type: str, options: str) -> api.R
 }
 
 /// `fcb mcp`. `max_bytes` 0 means answers of any size.
-priv fn cmd_mcp(max_bytes: u64) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+priv fn cmd_mcp(max_bytes: u64) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
     let cfg = cloud_cfg()
     let (cloud, note) = cloud_for_tools(cfg)
     if note.len() > 0 { std.sys.Stdio.eprintln("fcb mcp: $note") }
@@ -109,7 +99,7 @@ priv fn cmd_mcp(max_bytes: u64) -> u8 needs { Web, http.HostLookup, std.sys.Stdi
     code
 }
 
-priv fn serve_tools(d: Desk, cloud: fcb.mcp.Cloud, max_bytes: u64) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+priv fn serve_tools(d: Desk, cloud: fcb.mcp.Cloud, max_bytes: u64) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
     scope {
         let clock = fork { d.keep_time() }
         let code = provide { ForTools(d, cloud) } { fcb.mcp.serve(fcb.mcp.ServeOptions { version: VERSION, max_bytes }) }

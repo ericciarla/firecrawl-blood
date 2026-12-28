@@ -47,13 +47,21 @@ pub fn bearer(authorization: str) -> str {
     authorization[7..].trim().clone()
 }
 
+/// Whether a Sec-Fetch-Site header says that a page of another site sent the request.
+pub fn from_elsewhere(fetch_site: str) -> bool {
+    let site = std.text.lower(fetch_site.trim())
+    site.len() > 0 && site != "none" && site != "same-origin"
+}
+
+/// Whether a Content-Type is one that a web page cannot send to another site without asking it first.
+pub fn is_json_type(content_type: str) -> bool { std.text.lower(content_type).trim().starts_with("application/json") }
+
 /// Why a request is refused, if it is.
 pub fn Gate.refusal(g: Gate, c: Caller) -> Option<Reply> {
     if !local_caller(c.host, "", g.hosts) {
         return .Some(fault_reply(Fault { code: "HOST_NOT_ALLOWED", error: "This server only answers requests addressed to this machine: the Host header names another. Start it with --allowed-host NAME to accept that name." }))
     }
-    let site = std.text.lower(c.fetch_site.trim())
-    if !local_caller("", c.origin, g.hosts) || (site.len() > 0 && site != "none" && site != "same-origin" && c.origin.len() == 0) {
+    if !local_caller("", c.origin, g.hosts) || (from_elsewhere(c.fetch_site) && c.origin.len() == 0) {
         return .Some(fault_reply(Fault { code: "CROSS_SITE_REQUEST", error: "This server does not answer web pages: the request comes from another site. Call it from a program, or start it with --allowed-host NAME to accept that site." }))
     }
     if g.token.len() > 0 && !std.crypto.ct_eq(bearer(c.authorization), g.token) {

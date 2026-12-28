@@ -1,0 +1,136 @@
+/// Signing in to Firecrawl in the browser, as `firecrawl login` does, and the file both keep it in.
+namespace fcb
+
+/// A saved login. Empty when there is none.
+pub struct Saved {
+    pub key: str = ""
+    pub base: str = ""
+}
+
+/// The program's way to Firecrawl's cloud, apart from its way to sites.
+pub shareable service Uplink {
+    /// Does not follow redirects.
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError };
+    /// The login on this machine.
+    fn saved() -> Saved;
+}
+
+/// The login is read from the file at `path` each time, so that signing in helps a server that is
+/// running already. An API on this machine or its network is reached even when sites there are not
+/// (`shut`): whoever set FIRECRAWL_API_URL chose it.
+pub layer ToCloud(path: str, shut: bool): Uplink needs { Web, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        if !shut || !is_private_url(req.url) { return Web.send(req, false)? }
+        provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } { http.Client.execute(req)? }
+    }
+    fn saved() -> Saved {
+        if path.len() == 0 { return Saved {} }
+        let b = std.sys.Fs.read_regular_bounded(path, 65_536) catch { std.sys.IoError { .. } => return Saved {} }
+        let v = std.json.Value.parse(std.text.from_utf8_lossy(b.view_of())) catch { std.json.Bad { .. } => return Saved {} }
+        Saved { key: text_at(v, "apiKey").trim().clone(), base: text_at(v, "apiUrl").trim().clone() }
+    }
+}
+
+/// Where the Firecrawl CLI keeps its login, or "" without a home folder.
+pub fn login_path() -> str needs { std.sys.Env } {
+    let given = env_or("FIRECRAWL_CLI_CREDENTIALS", "")
+    if given.len() > 0 { return given }
+    let home = env_or("HOME", env_or("USERPROFILE", ""))
+    if home.len() == 0 { return "" }
+    let folder = match std.os.target() { .MacOs => "Library/Application Support", .Windows => "AppData/Roaming", _ => ".config" }
+    "$home/$folder/firecrawl-cli/credentials.json"
+}
+
+/// One attempt to sign in. Only the request that redeems it holds `verifier`.
+priv struct Session {
+    session: str
+    verifier: str
+}
+
+priv fn url_safe(b: [u8]) -> str { std.enc.base64_str(b, .UrlNoPad) }
+
+priv fn challenge_of(verifier: str) -> str { let h = std.crypto.sha256(verifier); url_safe(h[..]) }
+
+/// The page on which the person signs in. What follows the "#" stays in the browser.
+priv fn Session.link(s: Session, web: str) -> str { "$web/cli-auth?code_challenge=${challenge_of(s.verifier)}#session_id=${s.session}" }
+
+priv enum Poll {
+    Done { login: Saved, team: str }
+    /// Not finished, or the server is busy.
+    Waiting
+    Refused { why: str }
+}
+
+priv fn Session.poll(s: Session, web: str) -> Poll needs { Uplink } {
+    let o = api.Fields {}
+    o.text("session_id", s.session)
+    o.text("code_verifier", s.verifier)
+    let req = http.ClientRequest.post("$web/api/auth/cli/status").with_json_body(o.object()).with_timeout(http.ClientTimeout { total_ms: 10_000 }).with_max_response_bytes(1_048_576)
+    let r = Uplink.send(req) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Waiting }
+    let status = r.status
+    if status == 429 || status >= 500 { return .Waiting }
+    if status < 200 || status >= 300 { return .Refused { why: "the server answered $status" } }
+    let v = std.json.Value.parse(body_text(mut r) ?? "") catch { std.json.Bad { .. } => return .Waiting }
+    let key = text_at(v, "apiKey")
+    if text_at(v, "status") != "complete" || key.len() == 0 { return .Waiting }
+    .Done { login: Saved { key, base: text_at(v, "apiUrl") }, team: text_at(v, "teamName") }
+}
+
+priv const POLL_MS: i64 = 2000
+priv const LOGIN_MS: u64 = 600_000
+
+/// Writes the login where only this user can read it: the file is made anew, never opened up.
+priv fn save_login(path: str, l: Saved) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = path[..(path.rfind("/") ?? 0)].clone()
+    if folder.len() > 0 { std.sys.Fs.make_dir_all(folder)? }
+    let o = api.Fields {}
+    o.text("apiKey", l.key)
+    if l.base.len() > 0 { o.text("apiUrl", l.base) }
+    let next = "$path.${std.sys.Fs.temp_seed("login").1}.new"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), .CreateNew, 0x180)?
+    let wrote = try { std.sys.Fs.write_all(fd, "${o.object()}\n")?; "" } catch { std.sys.IoError { kind, .. } => kind.message() }
+    std.sys.Fs.close_quiet(move fd)
+    if wrote.len() == 0 { std.sys.Fs.rename(next, path)? } else { std.sys.Fs.remove(next)?; fail std.sys.io(.Other { code: 0 }, path) }
+}
+
+priv fn open_browser(url: str) -> bool needs { std.sys.Process } {
+    let (program, args): (str, Vec<str>) = match std.os.target() {
+        .MacOs => ("open", [url.clone()]),
+        .Windows => ("rundll32", ["url.dll,FileProtocolHandler", url.clone()]),
+        _ => ("xdg-open", [url.clone()]),
+    }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code } && code == 0
+}
+
+/// `fcb login [--no-browser]`.
+priv fn cmd_login(no_browser: bool) -> u8 needs { Uplink, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let path = login_path()
+    if path.len() == 0 { std.sys.Stdio.eprintln("There is no home folder to save the login in. Set FIRECRAWL_CLI_CREDENTIALS to a file."); return 1 }
+    let b = std.sys.Random.bytes(64) catch { std.os.Errno { .. } => { std.sys.Stdio.eprintln("This system gives no random numbers."); return 1 } }
+    let session = std.bytes.Bytes.new()
+    for i in 0u64..32u64 { session.push_hex(b[i].to_u64(), 2, .Lower) }
+    let s = Session { session: text_of(move session), verifier: url_safe(b[32..64]) }
+    let web = env_or("FIRECRAWL_WEB_URL", "https://www.firecrawl.dev")
+    while web.ends_with("/") { web = web[..(web.len() - 1)].clone() }
+    let link = s.link(web)
+    say("Sign in to Firecrawl:\n  $link\n")
+    say(if !no_browser && open_browser(link) { "Your browser should open now. Waiting for you to finish...\n" } else { "Open that link in your browser. Waiting for you to finish...\n" })
+    let until = deadline_in(LOGIN_MS)
+    loop {
+        match s.poll(web) {
+            .Done { login, team } => {
+                save_login(path, login) catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Signed in, but could not save the login in $path: ${kind.message()}"); return 1 } }
+                say(if team.len() > 0 { "Signed in to ${one_line(team)}. Login saved in $path.\n" } else { "Signed in. Login saved in $path.\n" })
+                return 0
+            }
+            .Refused { why } => { std.sys.Stdio.eprintln("The sign-in was refused: $why."); return 1 }
+            .Waiting => {}
+        }
+        if ms_until(until) == 0 { std.sys.Stdio.eprintln("The sign-in was not finished within ${LOGIN_MS / 60_000} minutes."); return 1 }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+}

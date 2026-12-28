@@ -275,7 +275,7 @@ priv fn document_json(url: str, spec: api.ScrapeSpec, got: api.Scraped) -> str {
 priv fn worth_another_try(code: str) -> bool { code != "BLOCKED_TARGET" && code != "BAD_REQUEST" }
 
 /// Scrapes `url` here, and through Firecrawl cloud when this machine was refused and `cloud` is on.
-pub fn scrape_page(url: str, spec: api.ScrapeSpec, cloud: CloudCfg) -> api.Scraped needs { Web, http.HostLookup } {
+pub fn scrape_page(url: str, spec: api.ScrapeSpec, cloud: CloudCfg) -> api.Scraped needs { Web, Uplink, http.HostLookup } {
     let l = scrape_local(url, spec, true, false)
     let blocked = match l.got {
         .Page(p) => p.blocked,

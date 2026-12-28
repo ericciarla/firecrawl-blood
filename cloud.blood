@@ -9,56 +9,53 @@ priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     if t.len() == 0 || t == "$${$name:-}" { fallback.clone() } else { t }
 }
 
+/// What may be asked of Firecrawl's cloud, and as whom.
 pub struct CloudCfg {
+    /// Whether everything may go there that this program cannot do, or only searches.
     pub on: bool = true
-    pub base: str = "https://api.firecrawl.dev"
+    pub search: bool = true
+    /// FIRECRAWL_API_URL and FIRECRAWL_API_KEY. Empty for those of the saved login, if there is one.
+    pub base: str = ""
     pub key: str = ""
 }
 
-/// FIRECRAWL_CLOUD read the way Local reads it: unset means the fallback is on, and a value
-/// that is not understood means off. FIRECRAWL_API_URL and FIRECRAWL_API_KEY as in Local.
-pub fn cloud_cfg() -> CloudCfg needs { std.sys.Env } {
+priv const CLOUD_BASE: str = "https://api.firecrawl.dev"
+
+/// FIRECRAWL_CLOUD read the way Local reads it: unset means on, and a value that is not understood
+/// means off, since whoever set it wanted less than everything.
+pub fn cloud_cfg() -> CloudCfg needs { std.sys.Env, std.sys.Stdio } {
     let raw = std.text.lower(env_or("FIRECRAWL_CLOUD", ""))
-    let on = raw.len() == 0 || raw == "on" || raw == "auto" || raw == "fallback" || raw == "true" || raw == "1"
-        || raw == "yes" || raw == "enabled" || raw == "enable"
-    let base = env_or("FIRECRAWL_API_URL", "https://api.firecrawl.dev")
-    while base.ends_with("/") { base = base[..(base.len() - 1)].clone() }
-    CloudCfg { on, base, key: env_or("FIRECRAWL_API_KEY", "") }
-}
-
-/// Endings that public DNS does not have, so a name with one can only be from this network.
-priv const PRIVATE_ENDINGS: [str; 9] = [".localhost", ".local", ".internal", ".home.arpa", ".lan", ".home", ".corp", ".intranet", ".private"]
-
-/// Whether only this machine or its network knows the host of `url`: a private address, a name that
-/// leads to one, or a name that public DNS cannot have. Such a URL is none of the cloud's business.
-pub fn is_private_url(url: str) -> bool needs { http.HostLookup } {
-    let u = std.url.parse(url) catch { std.Malformed { .. } => return true }
-    let host = api.host_name(u.host)
-    let bare = std.text.trim_matches(host, "[]")
-    if !(http.parse_ip(bare) is .None) { return http.is_private(bare) }
-    if !host.contains(".") { return true }
-    for end in PRIVATE_ENDINGS { if host.ends_with(end) { return true } }
-    let found = http.HostLookup.resolve(host) catch { e => return e is http.FetchError.PrivateAddress { .. } }
-    for a in found { if http.is_private(a) && !stands_for_public(a) { return true } }
-    false
-}
-
-/// Addresses that some networks answer for public names: 198.18.0.0/15 by proxies that hand out one
-/// for every name, 64:ff9b::/96 where IPv6 is translated to IPv4.
-priv fn stands_for_public(addr: str) -> bool {
-    match http.parse_ip(addr) {
-        Option.Some { value: http.Ip.V4 { addr } } => (addr >> 17) == 0x6309,
-        Option.Some { value: http.Ip.V6 { hi, lo } } => hi == 0x0064ff9b00000000 && (lo >> 32) == 0,
-        .None => false,
+    let (on, search) = match raw {
+        "" | "on" | "auto" | "fallback" | "true" | "1" | "yes" | "enabled" | "enable" => (true, true),
+        "search" | "search-only" => (false, true),
+        "off" | "false" | "0" | "none" | "no" | "disabled" | "disable" => (false, false),
+        _ => {
+            std.sys.Stdio.eprintln("FIRECRAWL_CLOUD=${one_line(raw)} is not a setting fcb knows (off, search or auto), so the cloud stays off.")
+            (false, false)
+        }
     }
+    CloudCfg { on, search, base: env_or("FIRECRAWL_API_URL", ""), key: env_or("FIRECRAWL_API_KEY", "") }
+}
+
+/// `cfg` with the saved login where it says nothing itself.
+pub fn signed_in(cfg: CloudCfg) -> CloudCfg needs { Uplink } {
+    let saved = if cfg.key.len() == 0 || cfg.base.len() == 0 { Uplink.saved() } else { Saved {} }
+    let its_base = without_slash(if saved.base.len() > 0 { saved.base.clone() } else { CLOUD_BASE.clone() })
+    let base = without_slash(if cfg.base.len() > 0 { cfg.base.clone() } else { its_base.clone() })
+    // A saved key goes nowhere but to the API that gave it.
+    let key = if cfg.key.len() > 0 { cfg.key.clone() } else if base == its_base { saved.key.clone() } else { "" }
+    CloudCfg { on: cfg.on, search: cfg.search, base, key }
+}
+
+priv fn without_slash(move s: str) -> str {
+    while s.ends_with("/") { s = s[..(s.len() - 1)].clone() }
+    s
 }
 
 priv fn text_at(v: std.json.Value, key: str) -> str {
     let .Some(m) = v.get_view(key) else { return "" }
     m.as_str() ?? ""
 }
-
-priv fn cloud_fault(error: str) -> api.Scraped { .Failed(api.Fault { code: "CLOUD_ERROR", error: error.clone() }) }
 
 /// The options of a scrape that the cloud is asked for: what this program could not get, in the
 /// formats it would have made. A caller's headers are for the site, so they stay here.
@@ -71,32 +68,147 @@ priv fn cloud_body(url: str, spec: api.ScrapeSpec) -> str {
     o.flag("onlyMainContent", spec.only_main_content)
     if spec.include_tags.len() > 0 { o.texts("includeTags", spec.include_tags) }
     if spec.exclude_tags.len() > 0 { o.texts("excludeTags", spec.exclude_tags) }
-    o.text("origin", "fcb@blood-$VERSION")
+    o.text("origin", ORIGIN)
     o.object()
 }
 
-/// POST /v2/scrape on Firecrawl cloud.
-pub fn cloud_scrape(url: str, spec: api.ScrapeSpec, cfg: CloudCfg) -> api.Scraped needs { Web } {
-    let origin = "fcb@blood-$VERSION"
-    let req = http.ClientRequest.post("${cfg.base}/v2/scrape")
-        .with_json_body(cloud_body(url, spec))
-        .with_timeout(http.ClientTimeout { total_ms: 120_000 })
-        .with_max_response_bytes(MAX_BODY)
+/// One request to the cloud. `key` is empty for a caller without an account.
+priv struct CloudCall {
+    method: http.Method = .Post
+    /// With its query.
+    target: str
+    content_type: str = "application/json"
+    body: Vec<u8> = []
+    key: str = ""
+    origin: str = ""
+    accept: str = "*/*"
+    timeout_ms: u64 = 120_000
+}
+
+/// Sends a request to the cloud at `base`, unless it names an address that is none of its business.
+/// This is the only way there.
+priv fn send_to_cloud(base: str, move c: CloudCall) -> http.ClientResponse needs { Uplink, http.HostLookup } fails { api.Fault } {
+    let why_not = kept_here(c.target, c.content_type, c.body.view_of())
+    if why_not.len() > 0 { fail api.Fault { code: "BLOCKED_TARGET", error: why_not } }
+    let req = http.ClientRequest.new(c.method, "$base${c.target}")
+        .with_timeout(http.ClientTimeout { total_ms: c.timeout_ms })
+        .with_max_response_bytes(CLOUD_ANSWER_MAX)
+    let has_body = c.body.len() > 0 || c.method is .Post
+    if has_body { req = req.with_bytes_body(move c.body) }
     let signed = try {
-        let r1 = req.with_header("x-origin", origin)?.with_header("User-Agent", "fcb/$VERSION")?
-        if cfg.key.len() > 0 { r1.with_bearer(cfg.key)? } else { r1 }
+        let r = req.with_header("x-origin", if c.origin.len() > 0 { c.origin.clone() } else { ORIGIN })?.with_header("User-Agent", "fcb/$VERSION")?.with_header("Accept", c.accept)?
+        if has_body && c.content_type.len() > 0 { r = r.with_header("Content-Type", c.content_type)? }
+        if c.key.len() > 0 { r.with_bearer(c.key)? } else { r }
     } catch {
-        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return cloud_fault("could not build the Firecrawl cloud request"),
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail api.Fault { code: "BAD_REQUEST", error: "FIRECRAWL_API_KEY or a header has a character that a header cannot hold." },
     }
-    let resp = Web.send(signed, false) catch {
-        e => return cloud_fault("could not reach Firecrawl cloud: ${std.text.show(e)}"),
+    Uplink.send(signed) catch { e => fail api.Fault { code: "CLOUD_ERROR", error: "could not reach Firecrawl cloud: ${std.text.show(e)}" } }
+}
+
+/// Whether a status can mean that a caller without an account wanted too much.
+priv fn refuses(status: u16) -> bool { status == 401 || status == 402 || status == 403 || status == 429 }
+
+/// Why a request for `path` may not be passed on, if it may not.
+priv fn no_passage(path: str, cfg: CloudCfg) -> Option<api.Fault> {
+    let plain = std.text.replace(std.text.replace(std.text.lower(path), "%2e", "."), "\\", "/")
+    for part in plain.split("/") {
+        if part == "." || part == ".." { return .Some(api.Fault { code: "BAD_REQUEST", error: "The path may not contain '.' or '..' segments." }) }
     }
-    let status = resp.status.to_u64()
-    let v = std.json.Value.parse(body_text(mut resp) ?? "") catch {
-        std.json.Bad { .. } => return cloud_fault("Firecrawl cloud returned $status"),
+    if cfg.on || (cfg.search && (path == "/v2/search" || path.starts_with("/v2/search/"))) { return .None }
+    .Some(api.Fault { code: "CLOUD_ONLY", error: "$path runs on Firecrawl cloud, and FIRECRAWL_CLOUD is set so that it is not passed on. Unset it, or set it to auto, to pass these requests on." })
+}
+
+/// The first 100 visible ASCII characters of `s`.
+priv fn visible_only(s: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() { if c > 32 && c < 127 && n < 100 { out.push_char(c); n += 1 } }
+    out
+}
+
+/// What the cloud said to a caller without an account, with what to do about it here. It writes
+/// for people who call it themselves. Refusals with another reason stay as they are.
+priv fn with_sign_in(status: u16, move body: Vec<u8>) -> Vec<u8> {
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(body.view_of())) catch { std.json.Bad { .. } => return body }
+    let std.json.Value.Object { keys, values } = v else { return body }
+    let error = text_at(v, "error")
+    let low = std.text.lower(error)
+    let about = status == 401 || !(v.get_view("signup_url") is .None) || !(v.get_view("signupUrl") is .None)
+    for w in ["keyless", "api key", "unauthorized", "authenticate with"] { if low.contains(w) { about = true } }
+    if !about || error.len() == 0 { return body }
+    let said = error[..(low.find("then authenticate with") ?? error.len())].trim().clone()
+    if low.contains("alexandria") && low.contains("api key") { said = "Data providers need a free Firecrawl account." }
+    let o = api.Fields {}
+    for i in 0..keys.len() {
+        if keys[i] == "error" { o.text("error", "$said${if said.contains("http") { "\n\nOr run" } else { " Run" }} `fcb login`, which signs you in with your browser and saves the key.") } else { o.raw(keys[i], values[i].encode()) }
     }
-    if status < 200 || status >= 300 { return cloud_fault("Firecrawl cloud returned $status: ${text_at(v, "error")}") }
-    let .Some(data) = v.get_view("data") else { return cloud_fault("Firecrawl cloud sent no data") }
+    std.bytes.of_str(o.object())
+}
+
+priv const ORIGIN: str = "fcb@blood-${VERSION}"
+priv const CLOUD_ANSWER_MAX: u64 = 268_435_456
+pub const SIGN_IN_HINT: str = "Run `fcb login`, or set FIRECRAWL_API_KEY."
+
+/// POSTs JSON to the cloud and gives back what it answered, or its refusal in words that help here.
+priv fn post_cloud(cfg: CloudCfg, target: str, body: str, timeout_ms: u64) -> std.json.Value needs { Uplink, http.HostLookup } fails { api.Fault } {
+    let resp = send_to_cloud(cfg.base, CloudCall { target: target.clone(), body: std.bytes.of_str(body), key: cfg.key.clone(), timeout_ms })?
+    let status = resp.status
+    let v = std.json.Value.parse(body_text(mut resp) ?? "") catch { std.json.Bad { .. } => std.json.Value.Null }
+    if status >= 200 && status < 300 && v.is_object() { return v }
+    let said = text_at(v, "error")
+    let reason = one_line(said[..(said.find("\n") ?? said.len())])
+    let error = if cfg.key.len() == 0 && refuses(status) {
+        let link = if text_at(v, "signupUrl").len() > 0 { text_at(v, "signupUrl") } else { text_at(v, "signup_url") }
+        "Firecrawl cloud needs a sign-in for this (${if reason.len() > 0 { reason } else { "$status" }}). $SIGN_IN_HINT${if link.len() > 0 { " Or sign up at ${one_line(link)}" } else { "" }}"
+    } else if status == 401 {
+        "Firecrawl rejected the key ($reason). It may have been rotated or revoked. Run `fcb login` again, or update FIRECRAWL_API_KEY."
+    } else { "Firecrawl cloud returned $status${if reason.len() > 0 { ": $reason" } else { "" }}" }
+    fail api.Fault { code: "CLOUD_ERROR", error }
+}
+
+/// POST /v2/scrape on Firecrawl cloud.
+pub fn cloud_scrape(url: str, spec: api.ScrapeSpec, cfg: CloudCfg) -> api.Scraped needs { Uplink, http.HostLookup } {
+    let v = post_cloud(signed_in(cfg), "/v2/scrape", cloud_body(url, spec), 120_000) catch { api.Fault { code, error } => return .Failed(api.Fault { code, error }) }
+    let .Some(data) = v.get_view("data") else { return .Failed(api.Fault { code: "CLOUD_ERROR", error: "Firecrawl cloud sent no data" }) }
     let notes: Vec<str> = if spec.headers.len() > 0 { ["Your request headers were not sent to Firecrawl cloud, which fetched this page."] } else { [] }
     .Document { json: api.annotated(data.encode(), "firecrawl-cloud", notes) }
+}
+
+/// Runs a command that only the cloud can: `target` and `body` as its API takes them. Answers the
+/// whole reply as JSON, marked with where it came from.
+priv fn ask_cloud(cfg: CloudCfg, what: str, needs_account: bool, target: str, move body: api.Fields, timeout_ms: u64) -> str needs { Uplink, http.HostLookup } fails { api.Fault } {
+    if !(no_passage(target, cfg) is .None) { fail api.Fault { code: "CLOUD_ONLY", error: "$what on Firecrawl cloud, and FIRECRAWL_CLOUD is set so that this is not passed on." } }
+    let as_whom = signed_in(cfg)
+    if needs_account && as_whom.key.len() == 0 { fail api.Fault { code: "UNAUTHORIZED", error: "$what on Firecrawl cloud and needs a free account. $SIGN_IN_HINT The same call works after that." } }
+    body.text("origin", ORIGIN)
+    api.annotated(post_cloud(as_whom, target, body.object(), timeout_ms)?.encode(), "firecrawl-cloud", [])
+}
+
+pub fn cloud_search(cfg: CloudCfg, query: str, limit: u64) -> str needs { Uplink, http.HostLookup } fails { api.Fault } {
+    let o = api.Fields {}
+    o.text("query", query)
+    o.number("limit", std.num.min(std.num.max(limit, 1), 50))
+    ask_cloud(cfg, "Web search runs", false, "/v2/search", move o, 60_000)?
+}
+
+/// One call to a data provider, or to the catalogue of them. `options` is JSON.
+priv fn cloud_data(cfg: CloudCfg, what: str, needs_account: bool, provider: str, capability: str, options: str) -> str needs { Uplink, http.HostLookup } fails { api.Fault } {
+    let call = api.Fields {}
+    call.text("provider", provider)
+    call.text("capability", capability)
+    call.raw("options", options)
+    let o = api.Fields {}
+    o.raw("alexandria", "[${call.object()}]")
+    ask_cloud(cfg, what, needs_account, "/v2/scrape", move o, 190_000)?
+}
+
+pub fn cloud_find_tools(cfg: CloudCfg, query: str, limit: u64) -> str needs { Uplink, http.HostLookup } fails { api.Fault } {
+    let o = api.Fields {}
+    o.text("query", query)
+    o.number("limit", limit)
+    cloud_data(cfg, "The catalogue of data providers is", false, "firecrawl", "find-tools", o.object())?
+}
+
+pub fn cloud_provider(cfg: CloudCfg, provider: str, capability: str, options: str) -> str needs { Uplink, http.HostLookup } fails { api.Fault } {
+    cloud_data(cfg, "Data providers run", true, provider, capability, options)?
 }

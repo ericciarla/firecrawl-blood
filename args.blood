@@ -3,7 +3,10 @@ namespace fcb
 
 pub struct Args {
     cmd: str = ""
+    help: bool = false
     targets: Vec<str> = []
+    /// The flags that were given, by their long names.
+    flags: Vec<str> = []
     markdown: bool = false
     formats: Vec<str> = []
     include_tags: Vec<str> = []
@@ -30,13 +33,16 @@ pub struct Args {
     token: str = ""
     user_agent: str = ""
     max_chars: u64 = 40_000
+    /// JSON for a data provider.
+    options: str = "{}"
+    no_browser: bool = false
     bad: str = ""
 }
 
 priv const MS_MAX: u64 = 3_600_000
 priv const COUNT_MAX: u64 = 100_000_000
 
-priv fn Args.reject(mut a: Args, why: str) { if a.bad.len() == 0 { a.bad = why.clone() } }
+pub fn Args.reject(mut a: Args, why: str) { if a.bad.len() == 0 { a.bad = why.clone() } }
 
 /// A numeric flag, cut to `max`; anything that is not a number is reported.
 priv fn Args.number(mut a: Args, flag: str, text: str, max: u64) -> u64 {
@@ -45,6 +51,11 @@ priv fn Args.number(mut a: Args, flag: str, text: str, max: u64) -> u64 {
         std.Malformed { .. } => { a.reject("$flag $text: not a number"); return 0 }
     }
     std.num.min(n, max)
+}
+
+priv fn has_control(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b < 32 || b == 127 { return true } }
+    false
 }
 
 /// Flags that take a value.
@@ -76,7 +87,15 @@ priv fn Args.valued(mut a: Args, flag: str, v: str) -> bool {
             a.port = n.to_u16()
         }
         "--token" => a.token = v.clone(),
-        "--user-agent" => a.user_agent = v.clone(),
+        "--user-agent" => {
+            if has_control(v) { a.reject("--user-agent: control characters cannot be sent") }
+            a.user_agent = v.trim().clone()
+        }
+        "--options" => {
+            let o = std.json.Value.parse(v) catch { std.json.Bad { .. } => std.json.Value.Null }
+            if !o.is_object() { a.reject("--options: give a JSON object, such as '{\"symbol\":\"AAPL\"}'") }
+            a.options = v.clone()
+        }
         "--allowed-host" => {
             let name = api.host_name(v)
             if name.len() == 0 || v.contains("/") || v.contains("*") { a.reject("--allowed-host $v: give one host name, such as host.docker.internal") }
@@ -97,6 +116,7 @@ priv fn Args.plain(mut a: Args, flag: str) -> bool {
         "--allow-private" => a.allow_private = true,
         "--entire-domain" => a.entire_domain = true,
         "--ignore-robots" => a.ignore_robots = true,
+        "--no-browser" => a.no_browser = true,
         "--json" => {}
         _ => return false,
     }
@@ -109,14 +129,16 @@ priv fn parse_args(argv: Vec<str>) -> Args {
     while i < argv.len() {
         let x = argv[i].clone()
         i += 1
-        if (x == "--version" || x == "-V" || x == "--help" || x == "-h") && a.cmd.len() == 0 { a.cmd = x; continue }
+        if x == "--help" || x == "-h" { a.help = true; continue }
+        if (x == "--version" || x == "-V") && a.cmd.len() == 0 { a.cmd = x; continue }
         if !x.starts_with("-") || x == "-" {
             if a.cmd.len() == 0 { a.cmd = x } else { a.targets.push(x) }
             continue
         }
-        if a.plain(x) { continue }
+        if a.plain(x) { a.flags.push(long_name(x)); continue }
         let eq = if x.starts_with("--") { x.find("=") ?? x.len() } else { x.len() }
         let flag = x[..eq].clone()
+        a.flags.push(long_name(flag))
         if eq < x.len() { if !a.valued(flag, x[(eq + 1)..].clone()) { a.reject("unknown flag $flag") }; continue }
         let trial = Args {}
         if !trial.valued(flag, "1") { a.reject("unknown flag $flag"); continue }
@@ -126,6 +148,39 @@ priv fn parse_args(argv: Vec<str>) -> Args {
     }
     a
 }
+
+priv fn long_name(flag: str) -> str {
+    match flag {
+        "-f" => "--format", "-H" => "--header", "-l" => "--limit", "-c" => "--concurrency", "-o" => "--out", "-p" => "--port", "--full" => "--full-page",
+        _ => flag.clone(),
+    }
+}
+
+priv const PAGE_FLAGS: [str; 9] = ["--format", "--markdown", "--full-page", "--include-tags", "--exclude-tags", "--header", "--timeout", "--public-only", "--user-agent"]
+priv const SITE_FLAGS: [str; 9] = ["--limit", "--max-depth", "--entire-domain", "--include", "--exclude", "--delay", "--concurrency", "--out", "--ignore-robots"]
+
+priv fn one_of(list: [str], s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+priv fn takes(cmd: str, flag: str) -> bool {
+    if flag == "--json" { return true }
+    match cmd {
+        "scrape" => one_of(PAGE_FLAGS[..], flag) || flag == "--concurrency",
+        "crawl" => one_of(PAGE_FLAGS[..], flag) || one_of(SITE_FLAGS[..], flag),
+        "map" => one_of(["--limit", "--search", "--entire-domain", "--ignore-robots", "--timeout", "--public-only", "--user-agent"][..], flag),
+        "serve" => one_of(["--host", "--port", "--token", "--allowed-host", "--allow-private", "--user-agent"][..], flag),
+        "mcp" => one_of(["--public-only", "--max-chars", "--user-agent"][..], flag),
+        "search" | "find-tools" => flag == "--limit",
+        "data" => flag == "--options",
+        "login" => flag == "--no-browser",
+        _ => true,
+    }
+}
+
+/// The flags that were given and do nothing for this command.
+pub fn Args.idle_flags(a: Args) -> Vec<str> { [f.clone() for f in a.flags if !takes(a.cmd, f)] }
 
 /// How to scrape a page, as the API's options.
 pub fn Args.page_options(a: Args) -> api.Fields {
@@ -160,4 +215,4 @@ pub fn Args.site_options(a: Args) -> api.Fields {
     o
 }
 
-pub fn Args.serve_config(a: Args) -> ServeCfg { ServeCfg { port: a.port, gate: api.Gate { token: a.token.clone(), hosts: a.allowed_hosts.clone() } } }
+pub fn Args.serve_config(a: Args) -> ServeCfg { ServeCfg { host: a.host.clone(), port: a.port, gate: api.Gate { token: a.token.clone(), hosts: a.allowed_hosts.clone() } } }
