@@ -94,7 +94,6 @@ priv fn fault_fields(e: PageFault) -> Fields {
     o.text("url", e.url)
     o.text("code", e.code)
     o.text("error", e.error)
-    o.text("timestamp", time_text(e.at_ms))
     o
 }
 
@@ -120,7 +119,7 @@ priv fn Jobs.status(mut j: Jobs, id: str, path: str, host: str, skip: u64, limit
     let o = Fields {}
     o.flag("success", true)
     o.text("status", state_name(job.state))
-    o.number("total", if job.state == State.Scraping { std.num.max(total, job.docs.len()) } else { job.docs.len() })
+    o.number("total", if job.state == State.Scraping { std.num.max(total, job.docs.len()) } else { std.num.max(job.crawl.final_count(), job.docs.len()) })
     o.number("completed", job.docs.len())
     o.number("creditsUsed", 0)
     o.number("expiresInSeconds", ttl / 1000)
@@ -157,6 +156,7 @@ priv fn Jobs.errors(mut j: Jobs, id: str, now_ms: u64) -> Reply {
         let o = Fields {}
         o.text("id", "$id-$i")
         o.join(fault_fields(job.crawl.errors[i]))
+        o.text("timestamp", time_text(job.crawl.errors[i].at_ms))
         faults.push(o.object())
     }
     let o = Fields {}

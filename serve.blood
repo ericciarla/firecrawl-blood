@@ -55,8 +55,7 @@ priv fn Desk.errands(d: Desk) needs { Web, http.HostLookup, std.sys.Clock } {
         let e = d.work.recv() catch { std.sync.ChannelClosed { .. } => break }
         let found = d.jobs.with { mut j => j.page_spec(e.job) }
         let .Some(spec) = found else { continue }
-        // A batch follows redirects; a crawl asks about each one.
-        let (landed, page) = run_task(e.task, spec, !e.task.follow)
+        let (landed, page) = run_task(e.task, spec, false)
         let json = match page {
             .Some(l) => document_json(e.task.url, spec, l.got),
             .None => "",
@@ -119,7 +118,7 @@ priv fn request_of(req: http.Request, body: str) -> api.Request {
 
 /// Answers one API call, running what it asks for.
 priv fn Desk.answer(d: Desk, r: api.Request) -> api.Reply needs { Web, http.HostLookup, std.sys.Clock } {
-    match api.read(d.config, r) {
+    match read_call(d.config, r) {
         .Reply(reply) => reply,
         .Scrape { url, spec } => api.scrape_reply(url, spec, scrape_page(url, spec, d.cloud)),
         .Map { crawl, search, warnings } => api.map_reply(run_map(move crawl, search), warnings),

@@ -50,16 +50,16 @@ priv fn site() -> Vec<(str, str)> {
         ("/robots.txt", "User-agent: *\nDisallow: /secret\n"),
         ("/", "/a /b/ /secret/x /gone https://other.com/ https://docs.e.com/d /logo.png"),
         ("/a", "/b /c /a#top"),
-        ("/b", ""),
+        ("/b/", ""),
         ("/c", "/"),
         ("https://docs.e.com/d", ""),
         ("https://other.com/", ""),
     ]
 }
 
-test "a crawl visits each page once, in order, and keeps out of what robots.txt forbids" {
+test "a crawl visits each page once, in order, by the address it was first linked with, and keeps out of what robots.txt forbids" {
     let c = Crawl.new(CrawlSpec { url: "e.com" }, test_key())?
-    assert drive(mut c, site(), 1) == ["/", "/a", "/b", "/c"]
+    assert drive(mut c, site(), 1) == ["/", "/a", "/b/", "/c"]
     assert c.blocked == ["https://e.com/secret/x"]
     assert c.errors.len() == 1 && c.errors[0].url == "https://e.com/gone"
     assert c.is_done() && c.counts().0 == 4
@@ -80,7 +80,7 @@ test "depth, subdomains and other sites" {
     let flat = Crawl.new(CrawlSpec { url: "https://e.com/", max_depth: 0 }, test_key())?
     assert drive(mut flat, site(), 1) == ["/"]
     let one = Crawl.new(CrawlSpec { url: "https://e.com/", max_depth: 1 }, test_key())?
-    assert drive(mut one, site(), 1) == ["/", "/a", "/b"]
+    assert drive(mut one, site(), 1) == ["/", "/a", "/b/"]
     let sub = Crawl.new(CrawlSpec { url: "https://e.com/", subdomains: true }, test_key())?
     assert drive(mut sub, site(), 1).contains("https://docs.e.com/d")
     let all = Crawl.new(CrawlSpec { url: "https://e.com/", external: true }, test_key())?

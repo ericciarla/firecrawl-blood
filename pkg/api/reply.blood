@@ -51,7 +51,7 @@ pub fn document(asked: str, spec: ScrapeSpec, p: Page) -> str {
     m.text("engine", p.engine)
     m.number("creditsUsed", 0)
     o.raw("metadata", m.object())
-    o.text("source", p.source)
+    if p.source.len() > 0 { o.text("source", p.source) }
     o.object()
 }
 

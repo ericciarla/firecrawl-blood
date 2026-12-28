@@ -1,12 +1,12 @@
 namespace fcb.api
 
 test "a document has what was filled in, and the members the API writes itself" {
-    let p = Page { url: "https://e.com/b", content_type: "text/html", markdown: .Some("# Hi \"there\"\n"), links: .Some(["https://e.com/c"]), warnings: ["First."] }
+    let p = Page { url: "https://e.com/b", content_type: "text/html", source: "local", markdown: .Some("# Hi \"there\"\n"), links: .Some(["https://e.com/c"]), warnings: ["First."] }
     p.metadata.text("title", "Hi")
     p.extra.text("screenshot", "data:")
     let spec = ScrapeSpec { warnings: ["Second."] }
     assert document("https://e.com/a", spec, p) == "{\"markdown\":\"# Hi \\\"there\\\"\\n\",\"links\":[\"https://e.com/c\"],\"screenshot\":\"data:\",\"warning\":\"First. Second.\",\"metadata\":{\"title\":\"Hi\",\"sourceURL\":\"https://e.com/a\",\"url\":\"https://e.com/b\",\"statusCode\":200,\"contentType\":\"text/html\",\"engine\":\"local-fetch\",\"creditsUsed\":0},\"source\":\"local\"}"
-    assert document("https://e.com/a", ScrapeSpec {}, Page {}) == "{\"metadata\":{\"sourceURL\":\"https://e.com/a\",\"url\":\"https://e.com/a\",\"statusCode\":200,\"engine\":\"local-fetch\",\"creditsUsed\":0},\"source\":\"local\"}"
+    assert document("https://e.com/a", ScrapeSpec {}, Page {}) == "{\"metadata\":{\"sourceURL\":\"https://e.com/a\",\"url\":\"https://e.com/a\",\"statusCode\":200,\"engine\":\"local-fetch\",\"creditsUsed\":0}}"
 }
 
 test "a document that is JSON already keeps its own warning" {

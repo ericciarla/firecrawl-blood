@@ -1,4 +1,4 @@
-/// HTML to Markdown and metadata: the page is read once into a flat tree, and everything is written
+/// HTML to Markdown, clean HTML and metadata: the page is read once into a flat tree, and everything is written
 /// from that.
 namespace fcb
 
@@ -6,6 +6,8 @@ pub struct Page {
     pub title: str = ""
     pub description: str = ""
     pub markdown: str = ""
+    /// The cleaned HTML, when it was asked for.
+    pub html: str = ""
     pub links: Vec<str> = []
     /// What the page says about itself, as the API writes it.
     pub metadata: api.Fields = api.Fields {}
@@ -199,6 +201,11 @@ priv fn raw_end(h: [u8], t: u64, len: u64, from: u64) -> u64 {
 pub struct Conversion {
     pub main_only: bool = true
     pub links: LinkUse = .None
+    /// Whether the cleaned HTML is wanted too.
+    pub html: bool = false
+    /// The only elements to take, and those to leave out in any case.
+    pub include: Vec<Selectors> = []
+    pub exclude: Vec<Selectors> = []
 }
 
 /// Text shorter than this may be all there is of a page whose content is in noscript elements.
@@ -206,39 +213,46 @@ priv const THIN: u64 = 400
 
 /// Converts an HTML document to Markdown, resolving links against `base`, and reads its metadata.
 /// `links` also collects every link on the page, furniture included.
-pub fn convert(html: str, base: str, main_only: bool, links: LinkUse) -> Page {
+pub fn convert(html: str, base: str, how: Conversion) -> Page {
     let h: [u8] = html
     let t = read_page(html, false)
-    let w = write_main(html, t, base, main_only)
+    let site = page_site(h, t, base)
+    let picks = picks_of(h, t, how)
+    let w = write_main(html, t, site, how.main_only, picks)
     let title = title_of(h, t)
     let (metadata, description) = read_head(h, t, title)
-    let page = Page { title, description, metadata, links: links_of(h, t, base, links) }
     // Forums and the like put the whole page there for visitors without JavaScript.
     if w.out.len() < THIN && t.noscript > THIN {
         let plain = read_page(html, true)
-        let again = write_main(html, plain, base, main_only)
+        let from_plain = picks_of(h, plain, how)
+        let again = write_main(html, plain, site, how.main_only, from_plain)
         if again.out.len() > w.out.len() * 2 + THIN {
             w = again
-            page.links = links_of(h, plain, base, links)
+            t = plain
+            picks = from_plain
         }
     }
-    page.cut = t.cut || w.cut
+    let page = Page { title, description, metadata, links: links_of(h, t, site, how.links), cut: t.cut || w.cut }
+    if how.html {
+        let place = Place { main_only: how.main_only, class_rules: w.place.class_rules, peek: h.len + 100_000 }
+        let (clean, cut) = write_html(html, t, site, place, picks)
+        page.html = clean
+        page.cut = page.cut || cut
+    }
     let md = w.out
-    if main_only { md = strip_edges(move md) }
+    if how.main_only && picks.include.len() == 0 { md = strip_edges(move md) }
     page.markdown = text_of(move md)
     page
 }
 
 /// Writes a page. Local's rule for one whose class names mislead: when the class and id rules
 /// dropped most of a long page's text, it is written again without them.
-priv fn write_main(html: str, t: Tree, base: str, main_only: bool) -> Writer {
-    let h: [u8] = html
-    let site = page_site(h, t, base)
-    let peek = h.len + 100_000
-    let w = write_page(html, t, site, Place { main_only, peek })
+priv fn write_main(html: str, t: Tree, site: Site, main_only: bool, picks: Picks) -> Writer {
+    let peek = html.len() + 100_000
+    let w = write_page(html, t, site, Place { main_only, peek }, picks)
     let kept = w.out.len()
-    if w.dropped + kept < 2000 || kept * 100 >= (w.dropped + kept) * 35 { return w }
-    let again = write_page(html, t, site, Place { main_only, peek, class_rules: false })
+    if picks.include.len() > 0 || w.dropped + kept < 2000 || kept * 100 >= (w.dropped + kept) * 35 { return w }
+    let again = write_page(html, t, site, Place { main_only, peek, class_rules: false }, picks)
     if again.out.len() > kept { again } else { w }
 }
 
@@ -248,4 +262,4 @@ priv fn title_of(h: [u8], t: Tree) -> str {
     collapse_ws(value(h, Span { s: x.at.to_u64(), e: x.after.to_u64(), on: true }))
 }
 
-pub fn to_markdown(html: str, base: str, main_only: bool) -> Page { convert(html, base, main_only, .Follow) }
+pub fn to_markdown(html: str, base: str, main_only: bool) -> Page { convert(html, base, Conversion { main_only, links: .Follow }) }

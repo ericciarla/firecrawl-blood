@@ -102,7 +102,7 @@ test "results that do not fit in memory end the job and say so" {
     // The finished job made room first.
     assert call(mut j, "GET", "/v2/batch/scrape/$old", "", "", 0).0.status == 404
     let (r, _) = call(mut j, "GET", "/v2/batch/scrape/$id", "", "", 0)
-    assert r.body.contains("\"status\":\"failed\",\"total\":3,\"completed\":3") && r.body.contains("Stopped early")
+    assert r.body.contains("\"status\":\"failed\",\"total\":9,\"completed\":3") && r.body.contains("Stopped early")
 }
 
 test "errors and what robots.txt forbade" {

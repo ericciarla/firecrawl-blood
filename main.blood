@@ -28,8 +28,8 @@ priv fn say(s: str) needs { std.sys.Stdio } {
 }
 
 /// Reads one call the way the server does, so that both take the same options.
-priv fn read_call(c: api.Config, path: str, o: api.Fields) -> api.Call {
-    api.read(c, api.Request { method: "POST", path: path.clone(), body: o.object() })
+priv fn call_of(c: api.Config, path: str, o: api.Fields) -> api.Call {
+    read_call(c, api.Request { method: "POST", path: path.clone(), body: o.object() })
 }
 
 /// The reply of a call that was refused, with the URL it was about.
@@ -55,7 +55,7 @@ priv struct Printed {
 priv fn scrape_one(url: str, a: Args, c: api.Config, cloud: CloudCfg) -> Printed needs { Web, http.HostLookup } {
     let o = a.page_options()
     o.text("url", url)
-    match read_call(c, "/v2/scrape", o) {
+    match call_of(c, "/v2/scrape", o) {
         .Scrape { url: target, spec } => {
             let r = api.scrape_reply(target, spec, scrape_page(target, spec, cloud))
             if r.status != 200 { return Printed { ok: false, json: refusal(r, url), error: error_in(r.body) } }
@@ -103,7 +103,7 @@ priv fn cmd_scrape(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, s
 priv fn cmd_map(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Random } {
     let o = a.site_options()
     o.text("url", a.targets[0])
-    match move read_call(api_config(), "/v2/map", o) {
+    match move call_of(api_config(), "/v2/map", o) {
         .Map { crawl, search, warnings } => {
             let out = api.Fields {}
             out.flag("success", true)
@@ -122,7 +122,7 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, st
     let o = a.site_options()
     o.text("url", a.targets[0])
     o.raw("scrapeOptions", a.page_options().object())
-    match move read_call(api_config(), "/v2/crawl", o) {
+    match move call_of(api_config(), "/v2/crawl", o) {
         .Job(call) => {
             let api.JobCall.Start { crawl, warnings, .. } = move call else { return 1 }
             for w in warnings { std.sys.Stdio.eprintln("warning: $w") }

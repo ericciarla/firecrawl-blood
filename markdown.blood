@@ -61,7 +61,7 @@ priv struct Writer {
     out: std.bytes.Bytes
     site: Site
     place: Place
-    /// Bytes the Markdown may have: far more than any real page needs.
+    /// Bytes the Markdown may have.
     room: u64
     cut: bool = false
     gap: u8 = 0
@@ -410,18 +410,18 @@ priv fn longest_ticks(t: [u8]) -> u64 {
 }
 
 /// Takes in the element `i` and returns the node to go on with: the one after it when the element
-/// is left out.
-priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64) -> u64 {
+/// is left out. One that was `chosen` by the caller is not, whatever the rules say.
+priv fn on_element(mut c: Writer, h: [u8], t: Tree, i: u64, chosen: bool) -> u64 {
     let x = t.nodes[i]
     let tag = x.tag
     let next = x.end.to_u64()
     let after = x.after.to_u64()
     if c.pre { return in_code_block(mut c, h, t, i) }
-    if x.what & W_SKIP != 0 && tag != K_BUTTON { return next }
+    if x.what & W_SKIP != 0 && tag != K_BUTTON && !(chosen && x.what & W_RAW == 0) { return next }
     let at = if after > x.attrs.to_u64() + 1 { parse_attrs(h, x.attrs.to_u64(), after - 1) } else { Attrs {} }
-    if is_hidden(h, t, i, at) || is_chrome(c.place, h, tag, at) { return next }
-    if tag == K_BUTTON && !button_reads(mut c.place, h, t, i, c.heading) { return next }
-    if is_furniture(c.place, h, t, i, at) {
+    if !chosen && (is_hidden(h, t, i, at) || is_chrome(c.place, h, tag, at)) { return next }
+    if tag == K_BUTTON && !chosen && !button_reads(mut c.place, h, t, i, c.heading) { return next }
+    if !chosen && is_furniture(c.place, h, t, i, at) {
         for j in i..next { let y = t.nodes[j]; if y.tag == 0 { c.dropped += std.bytes.trim_ascii_start(h[y.at.to_u64()..y.after.to_u64()]).len } }
         return next
     }
@@ -667,15 +667,16 @@ priv fn end_element(mut c: Writer, h: [u8], t: Tree, x: Live) {
     }
 }
 
-/// Writes a page. `place` says which rules apply.
-priv fn write_page(html: str, t: Tree, site: Site, place: Place) -> Writer {
+/// Writes a page. `place` says which rules apply, and `picks` what the caller wants of it.
+priv fn write_page(html: str, t: Tree, site: Site, place: Place, picks: Picks) -> Writer {
     let h: [u8] = html
     let c = Writer {
         out: std.bytes.Bytes.with_capacity(std.num.min(h.len / 16 + 1024, 1 << 20)), site: site.clone(), place,
-        room: h.len * 8 + 1_048_576, prefix: std.bytes.Bytes.new(), href: std.bytes.Bytes.new(), code: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(),
+        room: room_for(h), prefix: std.bytes.Bytes.new(), href: std.bytes.Bytes.new(), code: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(),
     }
     let n = t.nodes.len()
     let i: u64 = 1
+    let inside: u64 = 0
     while i < n {
         while c.live.len() > 0 && c.live[c.live.len() - 1].end.to_u64() <= i {
             let x = c.live[c.live.len() - 1]
@@ -684,7 +685,18 @@ priv fn write_page(html: str, t: Tree, site: Site, place: Place) -> Writer {
         }
         if c.out.len() > c.room { c.cut = true; break }
         let x = t.nodes[i]
-        if x.tag == 0 { on_text(mut c, h, x.at.to_u64(), x.after.to_u64(), i.to_u32()); i += 1 } else { i = on_element(mut c, h, t, i) }
+        if is_out(picks, i) { i = x.end.to_u64(); continue }
+        let chosen = is_chosen(picks, i)
+        if picks.include.len() > 0 && i >= inside {
+            if !chosen {
+                if x.tag == K_MAIN || x.tag == K_ARTICLE { c.place.in_main += 1; ends(mut c, x.end, .Main, 0) }
+                i += 1
+                continue
+            }
+            inside = x.end.to_u64()
+            raise(mut c, BLANK_LINE)
+        }
+        if x.tag == 0 { on_text(mut c, h, x.at.to_u64(), x.after.to_u64(), i.to_u32()); i += 1 } else { i = on_element(mut c, h, t, i, chosen) }
     }
     while c.live.len() > 0 {
         let x = c.live[c.live.len() - 1]

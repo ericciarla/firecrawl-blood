@@ -81,7 +81,9 @@ pub struct Page {
     pub content_type: str = ""
     /// Which part of the host made it: "local-fetch", "local-pdf", "local-document"...
     pub engine: str = "local-fetch"
-    pub source: str = "local"
+    /// Written with the document unless it is empty: "local" for a scrape that could also have gone
+    /// to Firecrawl's cloud.
+    pub source: str = ""
     pub markdown: Option<str> = .None
     pub html: Option<str> = .None
     pub raw_html: Option<str> = .None

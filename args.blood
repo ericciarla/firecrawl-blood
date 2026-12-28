@@ -50,8 +50,8 @@ priv fn Args.number(mut a: Args, flag: str, text: str, max: u64) -> u64 {
 priv fn Args.valued(mut a: Args, flag: str, v: str) -> bool {
     match flag {
         "--format" | "-f" => for f in v.split(",") { if f.trim().len() > 0 { a.formats.push(f.trim().clone()) } },
-        "--include-tags" => for t in v.split(",") { if t.trim().len() > 0 { a.include_tags.push(t.trim().clone()) } },
-        "--exclude-tags" => for t in v.split(",") { if t.trim().len() > 0 { a.exclude_tags.push(t.trim().clone()) } },
+        "--include-tags" => a.include_tags.push(v.clone()),
+        "--exclude-tags" => a.exclude_tags.push(v.clone()),
         "--header" | "-H" => {
             let colon = v.find(":") ?? v.len()
             if colon == 0 || colon == v.len() { a.reject("$flag $v: write it as 'Name: value'") } else { a.headers.push((v[..colon].trim().clone(), v[(colon + 1)..].trim().clone())) }

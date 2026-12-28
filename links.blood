@@ -140,17 +140,20 @@ priv fn leads_away(c: Site, href: [u8]) -> bool {
 }
 
 /// The links of a page in their order, wherever they are on it.
-priv fn links_of(h: [u8], t: Tree, base: str, links: LinkUse) -> Vec<str> {
+priv fn links_of(h: [u8], t: Tree, site: Site, links: LinkUse) -> Vec<str> {
     let out: Vec<str> = []
     if links == LinkUse.None { return out }
-    let site = page_site(h, t, base)
+    let room = room_for(h)
     let listed = links == LinkUse.List
     for x in t.nodes {
         if x.tag != K_A || x.what & W_FOREIGN != 0 { continue }
         let href = node_attr(h, x, K_HREF)
         if listed && href.e > href.s && h[href.s] == '#' { continue }
         let u = std.bytes.Bytes.new()
-        if push_abs_attr(mut u, site, h, href, listed) { out.push(text_of(move u)) }
+        if !push_abs_attr(mut u, site, h, href, listed) { continue }
+        if u.len() > room { break }
+        room -= u.len()
+        out.push(text_of(move u))
     }
     out
 }

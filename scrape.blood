@@ -161,6 +161,7 @@ priv fn failed(code: str, error: str) -> Landing { Landing { got: .Failed(api.Fa
 /// Scrapes `url` on this machine. `follow` goes where redirects lead; without it the first one ends
 /// the scrape, as `Landing.moved`. `want_links` is for a crawl, whatever the formats.
 pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bool) -> Landing needs { Web } {
+    let how = conversion_of(spec, want_links) catch { b => return Landing { got: .Failed(selector_fault(b)) } }
     let deadline = deadline_in(spec.timeout_ms)
     let at = url.clone()
     let refreshes: u64 = 0
@@ -197,7 +198,7 @@ pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bo
                 continue
             }
         }
-        return scrape_html(move text, at, status, ctype, spec, want_links)
+        return scrape_html(move text, at, status, ctype, spec, how)
     }
 }
 
@@ -215,17 +216,52 @@ priv fn each_once(links: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn scrape_html(move text: str, at: str, status: u16, ctype: str, spec: api.ScrapeSpec, want_links: bool) -> Landing {
-    let listing = spec.wants("links")
-    let c = convert(text, at, spec.only_main_content, if listing { .List } else if want_links { .Follow } else { .None })
+/// What `spec` asks to be made of a page.
+priv fn conversion_of(spec: api.ScrapeSpec, want_links: bool) -> Conversion fails { BadSelector } {
+    Conversion {
+        main_only: spec.only_main_content,
+        links: if spec.wants("links") { .List } else if want_links { .Follow } else { .None },
+        html: spec.wants("html"),
+        include: read_selectors(spec.include_tags)?,
+        exclude: read_selectors(spec.exclude_tags)?,
+    }
+}
+
+priv fn selector_fault(b: BadSelector) -> api.Fault { api.Fault { code: "BAD_REQUEST", error: "Cannot use the selector '${b.selector}': ${b.why}." } }
+
+/// Reads a call, and refuses one with selectors that cannot be used before anything is fetched.
+pub fn read_call(c: api.Config, r: api.Request) -> api.Call {
+    let call = api.read(c, r)
+    let bad: Option<api.Fault> = match call {
+        .Scrape { spec, .. } => bad_selector(spec),
+        .Job(.Start { crawl, .. }) => bad_selector(crawl.page_spec()),
+        _ => .None,
+    }
+    if bad is .Some(f) { .Reply(api.fault_reply(f)) } else { call }
+}
+
+priv fn bad_selector(spec: api.ScrapeSpec) -> Option<api.Fault> {
+    let _ = conversion_of(spec, false) catch { BadSelector { selector, why } => return .Some(selector_fault(BadSelector { selector, why })) }
+    .None
+}
+
+priv fn scrape_html(move text: str, at: str, status: u16, ctype: str, spec: api.ScrapeSpec, how: Conversion) -> Landing {
+    let listing = how.links == LinkUse.List
+    let c = convert(text, at, how)
     let p = api.Page { url: at.clone(), status, content_type: ctype.clone(), metadata: c.metadata }
     if listing { p.links = .Some(each_once(c.links)) }
-    if looks_blocked(status, c.markdown) {
+    // Of a page that lacks what was asked for, the rest says why.
+    let missing = how.include.len() > 0 && c.markdown.len() == 0
+    let whole = if missing { to_markdown(text, at, true).markdown } else { "" }
+    let seen = if missing { whole } else { c.markdown }
+    if looks_blocked(status, seen) {
         p.blocked = true
         p.warnings.push("This site did not serve the page to this machine (status $status), so the content is missing or is a bot check.")
-    } else if status >= 200 && status < 400 && needs_browser(text, c.markdown) { p.warnings.push(JS_WARNING.clone()) }
+    } else if status >= 200 && status < 400 && (how.include.len() == 0 || missing) && needs_browser(text, seen) { p.warnings.push(JS_WARNING.clone()) }
+    if missing { p.warnings.push("Nothing with text on this page matches 'includeTags'.") }
     if c.cut { p.warnings.push("This page is too large to be converted whole, so its end is missing.") }
     if spec.wants("rawHtml") { p.raw_html = .Some(move text) }
+    if how.html { p.html = .Some(c.html) }
     if spec.wants("markdown") { p.markdown = .Some(c.markdown) }
     Landing { got: .Page(p), links: c.links, title: c.title }
 }
@@ -246,7 +282,7 @@ pub fn scrape_page(url: str, spec: api.ScrapeSpec, cloud: CloudCfg) -> api.Scrap
         .Failed(f) => worth_another_try(f.code),
         .Document { .. } => false,
     }
-    if !blocked || is_private_url(url) { return l.got }
+    if !blocked || is_private_url(url) { return made_here(move l.got, "") }
     let refusal = ""
     if cloud.on {
         match cloud_scrape(url, spec, cloud) {
@@ -255,11 +291,20 @@ pub fn scrape_page(url: str, spec: api.ScrapeSpec, cloud: CloudCfg) -> api.Scrap
         }
     }
     match move l.got {
+        .Page(p) => made_here(.Page(p), if cloud.on { refusal } else { "Firecrawl cloud can fetch pages like this when FIRECRAWL_CLOUD is auto." }),
+        .Failed(f) => .Failed(api.Fault { code: f.code, error: if refusal.len() > 0 { "${f.error} $refusal" } else { f.error } }),
+        other => other,
+    }
+}
+
+/// Marks a page as this machine's, with one more warning unless that is empty.
+priv fn made_here(move s: api.Scraped, warning: str) -> api.Scraped {
+    match move s {
         .Page(p) => {
-            p.warnings.push(if cloud.on { refusal } else { "Firecrawl cloud can fetch pages like this when FIRECRAWL_CLOUD is auto." })
+            p.source = "local"
+            if warning.len() > 0 { p.warnings.push(warning.clone()) }
             .Page(p)
         }
-        .Failed(f) => .Failed(api.Fault { code: f.code, error: if refusal.len() > 0 { "${f.error} $refusal" } else { f.error } }),
         other => other,
     }
 }

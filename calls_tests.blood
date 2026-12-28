@@ -44,3 +44,12 @@ priv fn map_site(url: str, limit: u64, search: str) -> Vec<str> needs { Web, htt
     let c = api.Crawl.map(api.MapSpec { url: url.clone(), limit }, test_key()) catch { api.Fault { .. } => return [] }
     run_map(move c, search)
 }
+
+/// What the API answers to a scrape, as a caller sees it.
+priv fn ask_scrape(body: str) -> api.Reply needs { Web, http.HostLookup } {
+    match read_call(api.Config { seed: [1u8; 32] }, api.Request { method: "POST", path: "/v2/scrape", body: body.clone() }) {
+        .Scrape { url, spec } => api.scrape_reply(url, spec, scrape_page(url, spec, CloudCfg { on: false })),
+        .Reply(r) => r,
+        _ => api.Reply { status: 0 },
+    }
+}

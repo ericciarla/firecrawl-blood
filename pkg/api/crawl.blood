@@ -209,6 +209,9 @@ pub fn Crawl.counts(c: Crawl) -> (u64, u64) {
     (if c.stage == Stage.Done { c.kept } else { total }, c.kept)
 }
 
+/// All pages it was asked for, when they were known beforehand, or else those that came back.
+pub fn Crawl.final_count(c: Crawl) -> u64 { if c.kind == Kind.Batch { c.stops.len() } else { c.kept } }
+
 pub fn Crawl.is_done(c: Crawl) -> bool { c.stage == Stage.Done }
 
 /// Ends the job: `next` answers `Done`, and what is still on its way is ignored.
@@ -266,8 +269,9 @@ priv fn Crawl.offer(mut c: Crawl, link: str, depth: u64) {
     if !add_new(mut c.raw, link) || !c.scope.allows(link) { return }
     let k = canonical(link)
     if k.len() == 0 || !add_new(mut c.visited, c.visit_key(k)) { return }
-    // The link as written, and as it will be asked for, without its final slash.
-    if robots_allowed(c.robots, robots_target(link)) && robots_allowed(c.robots, robots_target(k)) { c.stops.push(Stop { url: k, depth }) } else { c.blocked.push(k) }
+    let url = link[..(link.find("#") ?? link.len())].clone()
+    // Without its final slash too: that is what a host may try next.
+    if robots_allowed(c.robots, robots_target(url)) && robots_allowed(c.robots, robots_target(k)) { c.stops.push(Stop { url, depth }) } else { c.blocked.push(url) }
 }
 
 /// What to do now. Call it until it stops answering `Fetch`.

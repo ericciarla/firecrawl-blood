@@ -29,9 +29,21 @@ priv fn sitemap_text(mut r: http.ClientResponse) -> str {
     if b.len() == 0 { "" } else { charset.text(move b, ctype) }
 }
 
-/// Fetches what one task of a crawl, a batch or a map asks for. In a crawl a page that is not there
-/// is an error; a batch gives back what the site answered.
-pub fn run_task(t: api.Task, spec: api.ScrapeSpec, crawling: bool) -> (api.Landed, Option<Landing>) needs { Web, http.HostLookup } {
+/// Scrapes a page. When the site has none at an address that ends in a slash, the same without it
+/// may be one.
+priv fn scrape_stop(t: api.Task, spec: api.ScrapeSpec) -> Landing needs { Web } {
+    let l = scrape_local(t.url, spec, t.follow, t.want_links)
+    let status = match l.got { .Page(p) => p.status, _ => 0u16 }
+    let bare = api.canonical(t.url)
+    if status != 404 || bare == t.url || t.url.contains("#") { return l }
+    let other = scrape_local(bare, spec, t.follow, t.want_links)
+    let found = match other.got { .Page(p) => p.status < 400, _ => false }
+    if found { other } else { l }
+}
+
+/// Fetches what one task of a crawl, a batch or a map asks for. With `strict`, a page that is not
+/// there is an error; otherwise it is what the site answered.
+pub fn run_task(t: api.Task, spec: api.ScrapeSpec, strict: bool) -> (api.Landed, Option<Landing>) needs { Web, http.HostLookup } {
     match t.purpose {
         .Robots => {
             let r = fetch(t.url, t.timeout_ms) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return (.Robots(api.Robots {}), .None) }
@@ -39,10 +51,10 @@ pub fn run_task(t: api.Task, spec: api.ScrapeSpec, crawling: bool) -> (api.Lande
         }
         .Sitemap => (.Sitemap(api.read_sitemap(fetch_sitemap(t.url, t.site, t.timeout_ms))), .None),
         .Page => {
-            let l = scrape_local(t.url, spec, t.follow, t.want_links)
+            let l = scrape_stop(t, spec)
             if l.moved.len() > 0 { return (.Moved { to: l.moved }, .None) }
             let fault = match l.got {
-                .Page(p) => if crawling && p.status >= 400 { api.Fault { code: "HTTP_ERROR", error: "HTTP ${p.status}" } } else { api.Fault { code: "", error: "" } },
+                .Page(p) => if strict && p.status >= 400 { api.Fault { code: "HTTP_ERROR", error: "HTTP ${p.status}" } } else { api.Fault { code: "", error: "" } },
                 .Failed(f) => api.Fault { code: f.code.clone(), error: f.error.clone() },
                 .Document { .. } => api.Fault { code: "", error: "" },
             }
@@ -96,10 +108,10 @@ priv fn page_made(t: api.Task, spec: api.ScrapeSpec, move l: Landing, as_json: b
     out
 }
 
-priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spec: api.ScrapeSpec, crawling: bool, as_json: bool) needs { Web, http.HostLookup, std.sys.Clock } {
+priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spec: api.ScrapeSpec, strict: bool, as_json: bool) needs { Web, http.HostLookup, std.sys.Clock } {
     loop {
         let t = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
-        let (landed, page) = run_task(t, spec, crawling)
+        let (landed, page) = run_task(t, spec, strict)
         let made: Vec<CrawlPage> = []
         if move page is .Some(l) { made.push(page_made(t, spec, move l, as_json)) }
         m.with { mut r => if r.crawl.landed(t, landed, now_ms()) { r.pages.append_move(std.mem.take(mut made)) } }
@@ -109,7 +121,7 @@ priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spe
 
 /// Runs a crawl or a batch to its end, each page fetched and converted by a thread of its own. Pages
 /// come back in the order they were queued.
-pub fn run_crawl(move crawl: api.Crawl, crawling: bool, as_json: bool) -> CrawlOutcome needs { Web, http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
+pub fn run_crawl(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOutcome needs { Web, http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
     let width = crawl.width()
     let spec = crawl.page_spec()
     let ch: std.sync.Channel<api.Task> = std.sync.Channel.unbounded()
@@ -117,7 +129,7 @@ pub fn run_crawl(move crawl: api.Crawl, crawling: bool, as_json: bool) -> CrawlO
     pump(m, ch)
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..width { workers.push(fork { crawl_worker(m, ch, spec, crawling, as_json) }) }
+        for _ in 0..width { workers.push(fork { crawl_worker(m, ch, spec, strict, as_json) }) }
         for w in move workers { std.tasks.Task.join_ok(move w) }
     }
     ch.release()
