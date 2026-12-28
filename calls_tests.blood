@@ -1,0 +1,46 @@
+/// One-line calls for the tests: a scrape, a crawl and a map with the options as arguments.
+namespace fcb
+
+priv struct CrawlOpts {
+    limit: u64 = 100
+    max_depth: u64 = 1000000
+    concurrency: u64 = 8
+}
+
+priv struct ScrapedPage {
+    markdown: str = ""
+    data_json: str = ""
+    warning: str = ""
+    error: str = ""
+}
+
+priv fn scope_prefix(path: str) -> str { api.scope_prefix(path) }
+
+priv fn test_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]) }
+
+priv fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -> ScrapedPage needs { Web, http.HostLookup } {
+    let spec = api.ScrapeSpec { only_main_content: main_only, timeout_ms }
+    let r = api.scrape_reply(url, spec, scrape_page(url, spec, cloud))
+    let v = std.json.Value.parse(r.body) catch { std.json.Bad { .. } => return ScrapedPage {} }
+    let .Some(d) = v.get_view("data") else { return ScrapedPage { error: text_at(v, "error") } }
+    ScrapedPage { markdown: text_at(d, "markdown"), data_json: d.encode(), warning: text_at(d, "warning") }
+}
+
+/// A clock for crawls without a delay, which never look at it.
+priv layer Still: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn crawl_site(url: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.HostLookup, std.tasks.Tasks } {
+    let spec = api.CrawlSpec { url: url.clone(), limit: o.limit, max_depth: o.max_depth, concurrency: o.concurrency }
+    let c = api.Crawl.new(move spec, test_key()) catch { api.Fault { .. } => return CrawlOutcome {} }
+    provide { Still } { run_crawl(move c, true, false) }
+}
+
+priv fn map_site(url: str, limit: u64, search: str) -> Vec<str> needs { Web, http.HostLookup } {
+    let c = api.Crawl.map(api.MapSpec { url: url.clone(), limit }, test_key()) catch { api.Fault { .. } => return [] }
+    run_map(move c, search)
+}

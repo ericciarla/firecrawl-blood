@@ -1,0 +1,192 @@
+/// robots.txt: what it asks of this crawler, and whether a path is allowed (RFC 9309).
+namespace fcb.api
+
+priv struct Rules {
+    allow: Vec<str> = []
+    disallow: Vec<str> = []
+    delay_ms: u64 = 0
+}
+
+/// What a robots.txt asks of fcb, plus its Sitemap lines.
+pub struct Robots {
+    /// The group that names fcb, or else the one for `*`.
+    rules: Rules = Rules {}
+    /// Groups for Firecrawl's other crawlers, when none names fcb. Being let in as FirecrawlAgent
+    /// is not ours to use, so these can forbid more than `rules` and never allow more.
+    kin: Rules = Rules {}
+    pub sitemaps: Vec<str> = []
+    /// The Crawl-delay asked of us, at most 30 s; 0 when there is none.
+    pub delay_ms: u64 = 0
+}
+
+/// The names fcb answers to: its own, and Firecrawl Local's, whose page its User-Agent links to.
+priv fn our_name(agent: str) -> bool {
+    let name = agent[..(agent.find("/") ?? agent.len())]
+    name == "firecrawlblood" || name == "firecrawllocal"
+}
+
+priv fn add_rule(mut to: Rules, key: str, rule: str) {
+    if key == "crawl-delay" { to.delay_ms = delay_of(rule) } else if key == "allow" { to.allow.push(rule.clone()) } else if rule.len() > 0 { to.disallow.push(rule.clone()) }
+}
+
+priv const DELAY_MAX_MS: u64 = 30_000
+
+/// Seconds, perhaps with a fraction, as milliseconds.
+priv fn delay_of(text: str) -> u64 {
+    let s = std.num.parse_f64(text.trim()) catch { std.Malformed { .. } => return 0 }
+    std.num.min((s * 1000.0).to_u64(), DELAY_MAX_MS)
+}
+
+/// The most of a robots.txt that is read (RFC 9309 asks for at least 500 KiB).
+priv const ROBOTS_MAX: u64 = 524288
+priv fn unreserved(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+/// Characters that a URL never carries as they are: links arrive with them encoded.
+priv fn url_coded(b: u8) -> bool {
+    b == '"' || b == '<' || b == '>' || b == '^' || b == '`' || b == '{' || b == '|' || b == '}' || b == 39
+}
+
+priv fn hex_val(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10 }
+    99
+}
+
+/// One spelling for a path or a rule (RFC 9309 §2.2.2): `%7E` becomes `~`, `é` and `%c3%a9` become
+/// `%C3%A9`. `*` stays as it is in a rule, where it is a wildcard; elsewhere it is a character.
+pub fn robots_form(s: str, rule: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let v = b.to_u64()
+        let coded = false
+        if b == '%' && i + 2 < s.len() {
+            let h = hex_val(s.byte(i + 1))
+            let l = hex_val(s.byte(i + 2))
+            if h < 16 && l < 16 { v = h * 16 + l; coded = true }
+        }
+        i += if coded { 3 } else { 1 }
+        if (coded && !unreserved(v.to_u8())) || v <= 32 || v >= 128 || (v < 128 && url_coded(v.to_u8())) || v == 36 || (!rule && v == 42) {
+            out.push_byte('%')
+            out.push_hex(v, 2, .Upper)
+        } else { out.push_byte(v.to_u8()) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A rule in that spelling. Only a `$` at its very end is an anchor.
+priv fn rule_form(r: str) -> str {
+    if !r.ends_with("$") { return robots_form(r, true) }
+    "${robots_form(r[..(r.len() - 1)].clone(), true)}$$"
+}
+
+/// Blanks people paste around a rule: the ASCII ones, and no-break and wide spaces.
+priv const BLANKS: str = " \t\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{202f}\u{205f}\u{3000}"
+
+/// The key in lower case and the value of a line. `Disallow /p` is read as `Disallow: /p`.
+priv fn robots_line(raw: str) -> (str, str) {
+    let line = std.text.trim_matches(raw[..(raw.find("#") ?? raw.len())].clone(), BLANKS)
+    let end: u64 = 0
+    while end < line.len() && line.byte(end) != ':' && line.byte(end) != ' ' && line.byte(end) != '\t' { end += 1 }
+    let at = end
+    while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
+    if at < line.len() && line.byte(at) == ':' { at += 1 }
+    let val = line[at..].clone().trim_matches(BLANKS)
+    (std.text.lower(line[..end]), val)
+}
+
+pub fn parse_robots(text: str) -> Robots {
+    let star = Rules {}
+    let ours = Rules {}
+    let kin = Rules {}
+    let sitemaps: Vec<str> = []
+    let have_ours = false
+    // A file that names no crawler is for all of them, as Local reads it.
+    let agents: Vec<str> = ["*"]
+    let named = false
+    let in_rules = false
+    let body = if text.starts_with("\u{feff}") { text[3..].clone() } else { text.clone() }
+    body = body.replace("\r", "\n")
+    if body.len() > ROBOTS_MAX {
+        // Whole lines only: half a rule can forbid far more than the rule did.
+        body = body[..body.floor_char_boundary(ROBOTS_MAX)].clone()
+        body = body[..(body.rfind("\n") ?? 0)].clone()
+    }
+    for raw in body.split("\n") {
+        let (key, val) = robots_line(raw)
+        if key == "sitemap" { sitemaps.push(val); continue }
+        if key == "user-agent" {
+            if !named { named = true; star = Rules {}; agents = [] }
+            if in_rules { agents = []; in_rules = false }
+            let agent = std.text.lower(val)
+            if our_name(agent) { have_ours = true }
+            agents.push(agent)
+            continue
+        }
+        let pace = key == "crawl-delay"
+        if key != "allow" && key != "disallow" && !pace { continue }
+        // A Crawl-delay among User-agent lines does not end the list of agents.
+        if !pace {
+            in_rules = true
+            val = rule_form(val)
+        }
+        for a in agents {
+            if our_name(a) { add_rule(mut ours, key, val) } else if a.starts_with("firecrawl") { add_rule(mut kin, key, val) }
+            if a == "*" { add_rule(mut star, key, val) }
+        }
+    }
+    if have_ours { return Robots { delay_ms: ours.delay_ms, rules: ours, sitemaps } }
+    Robots { delay_ms: std.num.max(star.delay_ms, kin.delay_ms), rules: star, kin, sitemaps }
+}
+
+/// Whether `path` matches a robots pattern (prefix, with * wildcards and a trailing $). Walks both
+/// once per star and copies nothing: a robots.txt may hold thousands of rules for every link.
+priv fn robots_match(pattern: str, path: str) -> bool {
+    let anchored = pattern.ends_with("$")
+    let m = if anchored { pattern.len() - 1 } else { pattern.len() }
+    let n = path.len()
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: u64 = m
+    let mark: u64 = 0
+    loop {
+        if p == m && (!anchored || t == n) { return true }
+        if p < m && pattern.byte(p) == '*' {
+            star = p
+            mark = t
+            p += 1
+        } else if p < m && t < n && pattern.byte(p) == path.byte(t) {
+            p += 1
+            t += 1
+        } else if star < m && mark < n {
+            mark += 1
+            t = mark
+            p = star + 1
+        } else { return false }
+    }
+}
+
+/// `target` is the path with its query.
+pub fn robots_allowed(r: Robots, target: str) -> bool {
+    if r.rules.disallow.len() == 0 && r.kin.disallow.len() == 0 { return true }
+    let path = robots_form(target, false)
+    rules_allow(r.rules, path) && rules_allow(r.kin, path)
+}
+
+/// The longest matching rule wins; Allow wins a tie.
+priv fn rules_allow(r: Rules, path: str) -> bool {
+    let best_allow: u64 = 0
+    let best_deny: u64 = 0
+    let denied = false
+    for p in r.allow {
+        if robots_match(p, path) && p.len() >= best_allow { best_allow = p.len() }
+    }
+    for p in r.disallow {
+        if robots_match(p, path) && p.len() > best_deny { best_deny = p.len(); denied = true }
+    }
+    !denied || best_allow >= best_deny
+}

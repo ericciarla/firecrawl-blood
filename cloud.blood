@@ -2,13 +2,6 @@
 /// through the Firecrawl API, keyless unless FIRECRAWL_API_KEY is set.
 namespace fcb
 
-pub struct CloudResult {
-    pub ok: bool = false
-    pub data_json: str = ""
-    pub markdown: str = ""
-    pub error: str = ""
-}
-
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     let v = std.os.env(name) catch { NotFound { .. } => return fallback.clone() }
     let t = v.trim().clone()
@@ -39,7 +32,7 @@ priv const PRIVATE_ENDINGS: [str; 9] = [".localhost", ".local", ".internal", ".h
 /// leads to one, or a name that public DNS cannot have. Such a URL is none of the cloud's business.
 pub fn is_private_url(url: str) -> bool needs { http.HostLookup } {
     let u = std.url.parse(url) catch { std.Malformed { .. } => return true }
-    let host = host_name(u.host)
+    let host = api.host_name(u.host)
     let bare = std.text.trim_matches(host, "[]")
     if !(http.parse_ip(bare) is .None) { return http.is_private(bare) }
     if !host.contains(".") { return true }
@@ -59,62 +52,50 @@ priv fn stands_for_public(addr: str) -> bool {
     }
 }
 
-/// `obj` (a JSON object) with a "source" member added.
-pub fn with_source(obj: str, source: str) -> str {
-    let t = obj.trim()
-    if !t.ends_with("}") { return t.clone() }
-    let head = t[..(t.len() - 1)].trim().clone()
-    let out = head.clone()
-    if !head.ends_with("{") { out.push(",") }
-    out.push("\"source\":\"")
-    out.push(source)
-    out.push("\"}")
-    out
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    let .Some(m) = v.get_view(key) else { return "" }
+    m.as_str() ?? ""
 }
 
-priv fn json_field_str(v: std.json.Value, key: str) -> str {
-    let f = v.get(key) catch { NotFound { .. } => return "" }
-    f.as_str() ?? ""
+priv fn cloud_fault(error: str) -> api.Scraped { .Failed(api.Fault { code: "CLOUD_ERROR", error: error.clone() }) }
+
+/// The options of a scrape that the cloud is asked for: what this program could not get, in the
+/// formats it would have made. A caller's headers are for the site, so they stay here.
+priv fn cloud_body(url: str, spec: api.ScrapeSpec) -> str {
+    let o = api.Fields {}
+    o.text("url", url)
+    let formats: Vec<str> = []
+    for f in spec.formats { formats.push(f.name.clone()) }
+    o.texts("formats", formats)
+    o.flag("onlyMainContent", spec.only_main_content)
+    if spec.include_tags.len() > 0 { o.texts("includeTags", spec.include_tags) }
+    if spec.exclude_tags.len() > 0 { o.texts("excludeTags", spec.exclude_tags) }
+    o.text("origin", "fcb@blood-$VERSION")
+    o.object()
 }
 
 /// POST /v2/scrape on Firecrawl cloud.
-pub fn cloud_scrape(url: str, main_only: bool, cfg: CloudCfg) -> CloudResult needs { Web } {
-    let base = cfg.base.clone()
+pub fn cloud_scrape(url: str, spec: api.ScrapeSpec, cfg: CloudCfg) -> api.Scraped needs { Web } {
     let origin = "fcb@blood-$VERSION"
-    let body = "{\"url\":"
-    body.push(std.json.encode(url))
-    body.push(",\"formats\":[\"markdown\"],\"onlyMainContent\":")
-    body.push(if main_only { "true" } else { "false" })
-    body.push(",\"origin\":")
-    body.push(std.json.encode(origin))
-    body.push("}")
-    let key = cfg.key.clone()
-    let req = http.ClientRequest.post("$base/v2/scrape")
-        .with_json_body(body)
+    let req = http.ClientRequest.post("${cfg.base}/v2/scrape")
+        .with_json_body(cloud_body(url, spec))
         .with_timeout(http.ClientTimeout { total_ms: 120_000 })
         .with_max_response_bytes(MAX_BODY)
     let signed = try {
         let r1 = req.with_header("x-origin", origin)?.with_header("User-Agent", "fcb/$VERSION")?
-        if key.len() > 0 { r1.with_bearer(key)? } else { r1 }
+        if cfg.key.len() > 0 { r1.with_bearer(cfg.key)? } else { r1 }
     } catch {
-        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return CloudResult { error: "could not build the Firecrawl cloud request" },
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return cloud_fault("could not build the Firecrawl cloud request"),
     }
     let resp = Web.send(signed, false) catch {
-        e => return CloudResult { error: "could not reach Firecrawl cloud: ${std.text.show(e)}" },
+        e => return cloud_fault("could not reach Firecrawl cloud: ${std.text.show(e)}"),
     }
     let status = resp.status.to_u64()
-    let text = body_text(mut resp) ?? ""
-    let v = std.json.Value.parse(text) catch {
-        std.json.Bad { .. } => return CloudResult { error: "Firecrawl cloud returned $status" },
+    let v = std.json.Value.parse(body_text(mut resp) ?? "") catch {
+        std.json.Bad { .. } => return cloud_fault("Firecrawl cloud returned $status"),
     }
-    if status < 200 || status >= 300 {
-        let msg = json_field_str(v, "error")
-        return CloudResult { error: "Firecrawl cloud returned $status: $msg" }
-    }
-    let data = v.get("data") catch { NotFound { .. } => return CloudResult { error: "Firecrawl cloud sent no data" } }
-    CloudResult {
-        ok: true,
-        data_json: with_source(data.encode(), "firecrawl-cloud"),
-        markdown: json_field_str(data, "markdown"),
-    }
+    if status < 200 || status >= 300 { return cloud_fault("Firecrawl cloud returned $status: ${text_at(v, "error")}") }
+    let .Some(data) = v.get_view("data") else { return cloud_fault("Firecrawl cloud sent no data") }
+    let notes: Vec<str> = if spec.headers.len() > 0 { ["Your request headers were not sent to Firecrawl cloud, which fetched this page."] } else { [] }
+    .Document { json: api.annotated(data.encode(), "firecrawl-cloud", notes) }
 }

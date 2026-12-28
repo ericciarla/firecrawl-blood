@@ -1,0 +1,241 @@
+/// The crawls and batches of one server, kept in memory.
+namespace fcb.api
+
+@derive(Copy, Eq)
+priv enum State { Scraping, Completed, Failed, Cancelled }
+
+priv struct Job {
+    id: str
+    crawl: Crawl
+    path: str
+    target: str
+    state: State = .Scraping
+    docs: Vec<str> = []
+    held: u64 = 0
+    created_ms: u64
+    /// When it ended or was last asked about: it is dropped `ttl_ms` later.
+    touched_ms: u64
+    warnings: Vec<str> = []
+}
+
+pub struct Jobs {
+    config: Config
+    made: u64 = 0
+    held: u64 = 0
+    /// Oldest first.
+    jobs: Vec<Job> = []
+}
+
+pub fn Jobs.new(move config: Config) -> Jobs { Jobs { config } }
+
+/// A version 4 UUID that nobody without the seed can guess.
+priv fn Jobs.new_id(mut j: Jobs) -> str {
+    j.made += 1
+    let text = std.bytes.Bytes.new()
+    text.push_u64(j.made)
+    let h = std.crypto.hmac_sha256(j.config.seed, text.view_of())
+    h[6] = (h[6] & 0x0f) | 0x40
+    h[8] = (h[8] & 0x3f) | 0x80
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        out.push_hex(h[i].to_u64(), 2, .Lower)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Answers a call about a job. When it started one, also its id: run it with `next` and `landed`.
+pub fn Jobs.handle(mut j: Jobs, move call: JobCall, now_ms: u64) -> (Reply, Option<str>) {
+    j.expire(now_ms)
+    match move call {
+        .Start { crawl, path, host, target, invalid, warnings } => {
+            let id = j.new_id()
+            let o = Fields {}
+            o.flag("success", true)
+            o.text("id", id)
+            o.text("url", "http://$host$path/$id")
+            if invalid.len() > 0 { o.texts("invalidURLs", invalid) }
+            if warnings.len() > 0 { o.text("warning", sentences(warnings, [])) }
+            j.jobs.push(Job { id: id.clone(), crawl, path, target, created_ms: now_ms, touched_ms: now_ms, warnings })
+            (Reply { body: o.object() }, .Some(id))
+        }
+        .Status { id, path, host, skip, limit } => (j.status(id, path, host, skip, limit, now_ms), .None),
+        .Errors { id } => (j.errors(id, now_ms), .None),
+        .Cancel { id } => (j.cancel(id, now_ms), .None),
+        .Active => (j.active(), .None),
+    }
+}
+
+priv fn Jobs.find(j: Jobs, id: str) -> Option<u64> {
+    for i in 0..j.jobs.len() { if j.jobs[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Jobs.expire(mut j: Jobs, now_ms: u64) {
+    let i: u64 = 0
+    while i < j.jobs.len() { if now_ms.saturating_sub(j.jobs[i].touched_ms) >= j.config.ttl_ms { j.drop_job(i) } else { i += 1 } }
+}
+
+priv fn Jobs.drop_job(mut j: Jobs, at: u64) {
+    let gone = j.jobs.remove(at) catch { NotFound { .. } => return }
+    j.held = j.held.saturating_sub(gone.held)
+}
+
+priv fn job_missing() -> Reply { fault_reply(Fault { code: "JOB_NOT_FOUND", error: "Job not found." }) }
+
+priv fn state_name(s: State) -> str {
+    match s { .Scraping => "scraping", .Completed => "completed", .Failed => "failed", .Cancelled => "cancelled" }
+}
+
+priv fn time_text(ms: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: std.num.min(ms, 9_000_000_000_000).to_i64() * 1_000_000 }) }
+
+priv fn fault_fields(e: PageFault) -> Fields {
+    let o = Fields {}
+    o.text("url", e.url)
+    o.text("code", e.code)
+    o.text("error", e.error)
+    o.text("timestamp", time_text(e.at_ms))
+    o
+}
+
+priv fn list_of(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(items[i])
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn Jobs.status(mut j: Jobs, id: str, path: str, host: str, skip: u64, limit: u64, now_ms: u64) -> Reply {
+    let at = j.find(id) ?? return job_missing()
+    j.jobs[at].touched_ms = now_ms
+    let ttl = j.config.ttl_ms
+    let room = j.config.page_bytes
+    let job: view Job = j.jobs[at]
+    if job.path != path { return job_missing() }
+    let (total, _) = job.crawl.counts()
+    let o = Fields {}
+    o.flag("success", true)
+    o.text("status", state_name(job.state))
+    o.number("total", if job.state == State.Scraping { std.num.max(total, job.docs.len()) } else { job.docs.len() })
+    o.number("completed", job.docs.len())
+    o.number("creditsUsed", 0)
+    o.number("expiresInSeconds", ttl / 1000)
+    o.text("expiresAt", time_text(now_ms + ttl))
+    let faults: Vec<str> = []
+    for e in job.crawl.errors { faults.push(fault_fields(e).object()) }
+    o.raw("errors", list_of(faults))
+    let notes = job.warnings.clone()
+    if job.crawl.blocked.len() > 0 && job.docs.len() == 0 && job.state == State.Completed { notes.push("The site's robots.txt does not allow this crawl, so there are no pages. ignoreRobotsTxt crawls it anyway.") }
+    if notes.len() > 0 { o.text("warning", sentences(notes, [])) }
+    let from = std.num.min(skip, job.docs.len())
+    let to = from
+    let bytes: u64 = 0
+    // Always one, however large.
+    while to < job.docs.len() && to - from < limit && (to == from || bytes + job.docs[to].len() <= room) { bytes += job.docs[to].len(); to += 1 }
+    if to < job.docs.len() && limit > 0 { o.text("next", "http://$host$path/$id?skip=$to${if limit == std.u64.MAX { "" } else { "&limit=$limit" }}") }
+    let data = std.bytes.Bytes.with_capacity(bytes + to - from + 2)
+    data.push_byte('[')
+    for i in from..to {
+        if i > from { data.push_byte(',') }
+        data.push_str(job.docs[i])
+    }
+    data.push_byte(']')
+    o.raw("data", std.bytes.Bytes.into_str_lossy(move data))
+    Reply { body: o.object() }
+}
+
+priv fn Jobs.errors(mut j: Jobs, id: str, now_ms: u64) -> Reply {
+    let at = j.find(id) ?? return job_missing()
+    j.jobs[at].touched_ms = now_ms
+    let job: view Job = j.jobs[at]
+    let faults: Vec<str> = []
+    for i in 0..job.crawl.errors.len() {
+        let o = Fields {}
+        o.text("id", "$id-$i")
+        o.join(fault_fields(job.crawl.errors[i]))
+        faults.push(o.object())
+    }
+    let o = Fields {}
+    o.flag("success", true)
+    o.raw("errors", list_of(faults))
+    o.texts("robotsBlocked", job.crawl.blocked)
+    Reply { body: o.object() }
+}
+
+priv fn Jobs.cancel(mut j: Jobs, id: str, now_ms: u64) -> Reply {
+    let at = j.find(id) ?? return job_missing()
+    j.jobs[at].touched_ms = now_ms
+    if j.jobs[at].state == State.Scraping {
+        j.jobs[at].state = .Cancelled
+        j.jobs[at].crawl.stop()
+    }
+    let o = Fields {}
+    o.flag("success", true)
+    o.text("status", state_name(j.jobs[at].state))
+    Reply { body: o.object() }
+}
+
+/// The crawls that are running.
+priv fn Jobs.active(j: Jobs) -> Reply {
+    let list: Vec<str> = []
+    for job in j.jobs {
+        if job.state != State.Scraping || job.path != "/v2/crawl" { continue }
+        let o = Fields {}
+        o.text("id", job.id)
+        o.text("teamId", "local")
+        o.text("url", job.target)
+        o.text("created_at", time_text(job.created_ms))
+        list.push(o.object())
+    }
+    let o = Fields {}
+    o.flag("success", true)
+    o.raw("crawls", list_of(list))
+    Reply { body: o.object() }
+}
+
+/// What job `id` wants done now. A job that was cancelled or dropped is `Done`.
+pub fn Jobs.next(mut j: Jobs, id: str, now_ms: u64) -> Step {
+    let at = j.find(id) ?? return .Done
+    let step = j.jobs[at].crawl.next(now_ms)
+    if step is .Done && j.jobs[at].state == State.Scraping {
+        j.jobs[at].state = .Completed
+        j.jobs[at].touched_ms = now_ms
+    }
+    step
+}
+
+/// How the pages of a job are to be scraped.
+pub fn Jobs.page_spec(j: Jobs, id: str) -> Option<ScrapeSpec> {
+    let at = j.find(id) ?? return .None
+    .Some(j.jobs[at].crawl.page_spec())
+}
+
+/// Takes a result; `doc` is the page as JSON, from `document`, and empty for anything else. Answers
+/// whether it was kept.
+pub fn Jobs.landed(mut j: Jobs, id: str, task: Task, move got: Landed, move doc: str, now_ms: u64) -> bool {
+    let at = j.find(id) ?? return false
+    if !j.jobs[at].crawl.landed(task, move got, now_ms) { return false }
+    let size = doc.len()
+    j.jobs[at].docs.push(doc)
+    j.jobs[at].held += size
+    j.held += size
+    if j.held > j.config.held_bytes { j.make_room(id) }
+    true
+}
+
+/// Drops finished jobs, oldest first, and stops job `id` when that is not enough.
+priv fn Jobs.make_room(mut j: Jobs, id: str) {
+    let i: u64 = 0
+    while i < j.jobs.len() && j.held > j.config.held_bytes {
+        if j.jobs[i].id != id && j.jobs[i].state != State.Scraping { j.drop_job(i) } else { i += 1 }
+    }
+    if j.held <= j.config.held_bytes { return }
+    let at = j.find(id) ?? return
+    j.jobs[at].state = .Failed
+    j.jobs[at].crawl.stop()
+    j.jobs[at].warnings.push("Stopped early: this server keeps at most ${j.config.held_bytes / 1_048_576} MB of results in memory.")
+}

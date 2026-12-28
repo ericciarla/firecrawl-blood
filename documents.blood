@@ -1,0 +1,38 @@
+/// PDFs and Office files, through the converter packages.
+namespace fcb
+
+/// What a response is, from its bytes, its type and the extension of its URL.
+priv fn document_kind(body: [u8], mime: str, url: str) -> doc.Kind {
+    let path = std.url.parse(url) catch { std.Malformed { .. } => return .Web }
+    doc.sniff(body, mime, doc.extension(path.path))
+}
+
+/// Bytes in, Markdown out. `None` for a kind that no package converts.
+priv fn convert_document(_kind: doc.Kind, _body: [u8], _limits: doc.Limits) -> Option<doc.Converted> { .None }
+
+priv fn code_of(r: doc.Reason) -> str {
+    match r {
+        .TooLarge => "RESPONSE_TOO_LARGE",
+        .TooSlow => "SCRAPE_TIMEOUT",
+        .WrongType | .Damaged | .Encrypted | .Unsupported => "DOCUMENT_PARSE_FAILED",
+    }
+}
+
+priv fn scrape_document(kind: doc.Kind, move body: Vec<u8>, at: str, status: u16, ctype: str, spec: api.ScrapeSpec, deadline_ns: u64) -> api.Scraped {
+    let .Some(got) = convert_document(kind, body, doc.Limits { deadline_ns }) else {
+        return .Failed(api.Fault { code: "UNSUPPORTED_CONTENT_TYPE", error: "fcb does not parse '${mime_of(ctype)}' on this machine." })
+    }
+    match move got {
+        .Refused { reason, message } => .Failed(api.Fault { code: code_of(reason), error: message }),
+        .Done(d) => {
+            let p = api.Page { url: at.clone(), status, content_type: ctype.clone(), engine: if kind == doc.Kind.Pdf { "local-pdf" } else { "local-document" } }
+            if d.title.len() > 0 { p.metadata.text("title", d.title) }
+            for (name, value) in d.metadata { if name != "title" && name != "numPages" && !api.reserved(name) { p.metadata.text(name, value) } }
+            if d.pages > 0 { p.metadata.number("numPages", d.pages) }
+            if d.needs_ocr.len() > 0 { p.warnings.push("${d.needs_ocr.len()} page(s) of this PDF are scanned images; the local engine has no OCR, so their text is missing.") }
+            if d.warning.len() > 0 { p.warnings.push(d.warning) }
+            if spec.wants("markdown") { p.markdown = .Some(d.markdown) }
+            .Page(p)
+        }
+    }
+}

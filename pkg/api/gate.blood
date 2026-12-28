@@ -1,0 +1,63 @@
+/// Who may call a server: a token, and no web pages.
+namespace fcb.api
+
+pub struct Gate {
+    /// When not empty, every request must carry it as a bearer token.
+    pub token: str = ""
+    /// Host names that mean this machine, besides localhost and the loopback addresses. As
+    /// `host_name` gives them.
+    pub hosts: Vec<str> = []
+}
+
+/// The headers that tell who is calling. Empty when a request does not have one.
+pub struct Caller {
+    pub host: str = ""
+    pub origin: str = ""
+    /// Sec-Fetch-Site.
+    pub fetch_site: str = ""
+    pub authorization: str = ""
+}
+
+/// The host of `name:port` or `[address]:port` in lower case, without a final dot.
+pub fn host_name(authority: str) -> str {
+    let a = std.text.lower(authority)
+    let from = if a.starts_with("[") { a.find("]") ?? 0 } else { 0 }
+    let name = a[..(a.find_from(":", from) ?? a.len())].clone()
+    if name.ends_with(".") { name[..(name.len() - 1)].clone() } else { name }
+}
+
+priv fn ours(authority: str, hosts: Vec<str>) -> bool {
+    let name = host_name(authority)
+    name == "localhost" || name == "127.0.0.1" || name == "[::1]" || hosts.contains(name)
+}
+
+/// Whether a request looks like it came from a program and not from a web page in someone's
+/// browser: a page sends its own Origin, and one that rebound its name to this machine sends its
+/// Host.
+pub fn local_caller(host: str, origin: str, hosts: Vec<str>) -> bool {
+    let from = std.text.lower(origin)
+    let page = if from.starts_with("http://") { from[7..].clone() } else if from.starts_with("https://") { from[8..].clone() } else { from.clone() }
+    // HTTP/1.0 programs may send no Host; browsers always do.
+    (host.len() == 0 || ours(host, hosts)) && (from.len() == 0 || ours(page, hosts))
+}
+
+/// The token of an Authorization header, or "".
+pub fn bearer(authorization: str) -> str {
+    if authorization.len() < 7 || std.text.lower(authorization[..authorization.floor_char_boundary(7)]) != "bearer " { return "" }
+    authorization[7..].trim().clone()
+}
+
+/// Why a request is refused, if it is.
+pub fn Gate.refusal(g: Gate, c: Caller) -> Option<Reply> {
+    if !local_caller(c.host, "", g.hosts) {
+        return .Some(fault_reply(Fault { code: "HOST_NOT_ALLOWED", error: "This server only answers requests addressed to this machine: the Host header names another. Start it with --allowed-host NAME to accept that name." }))
+    }
+    let site = std.text.lower(c.fetch_site.trim())
+    if !local_caller("", c.origin, g.hosts) || (site.len() > 0 && site != "none" && site != "same-origin" && c.origin.len() == 0) {
+        return .Some(fault_reply(Fault { code: "CROSS_SITE_REQUEST", error: "This server does not answer web pages: the request comes from another site. Call it from a program, or start it with --allowed-host NAME to accept that site." }))
+    }
+    if g.token.len() > 0 && !std.crypto.ct_eq(bearer(c.authorization), g.token) {
+        return .Some(fault_reply(Fault { code: "UNAUTHORIZED", error: "Missing or wrong token. Send 'Authorization: Bearer <token>'." }))
+    }
+    .None
+}

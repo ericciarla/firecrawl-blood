@@ -37,12 +37,12 @@ try:
             try: socket.create_connection(("127.0.0.1", at), 1).close(); break
             except OSError: time.sleep(0.1)
     q = {"url": "about:blank"}
-    check("serve: a program on this machine is served", ask("/v2/scrape", q)[0] == 502 and ask("/v2/scrape", q, Host=f"localhost:{port}")[0] == 502)
+    check("serve: a program on this machine is served", ask("/v2/scrape", q)[0] == 400 and ask("/v2/scrape", q, Host=f"localhost:{port}")[0] == 400)
     check("serve: a web page's request is refused", ask("/v2/scrape", q, Origin="https://evil.example")[0] == 403 and ask("/v2/scrape", {"url": "x"}, Origin="null")[0] == 403)
     check("serve: a rebound name is refused", ask("/v2/scrape", q, Host="evil.example")[0] == 403 and ask("/v2/scrape", q, Host="127.0.0.1.evil.example")[0] == 403)
-    D = f"host.docker.internal:{port2}"; check("serve: --allowed-host lets a container's name in, and nothing else", [ask("/v2/scrape", q, port2, Host=h)[0] for h in (D, "fcb.example", "localhost", "evil.example")] == [502, 502, 502, 403] and ask("/v2/scrape", q, Host=D)[0] == 403 and ask("/v2/scrape", q, port2, Host=D, Origin="https://evil.example")[0] == 403)
+    D = f"host.docker.internal:{port2}"; check("serve: --allowed-host lets a container's name in, and nothing else", [ask("/v2/scrape", q, port2, Host=h)[0] for h in (D, "fcb.example", "localhost", "evil.example")] == [400, 400, 400, 403] and ask("/v2/scrape", q, Host=D)[0] == 403 and ask("/v2/scrape", q, port2, Host=D, Origin="https://evil.example")[0] == 403)
     C = canary.port; tried = ["127.0.0.1", "localhost", "2130706433", "0177.0.0.1", "0x7f.1", "127.1", "127.0.0.1.", "0.0.0.0", "[::1]", "[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "u:p@127.0.0.1", "%31%32%37.0.0.1", "\uff11\uff12\uff17.0.0.1", "127\u30020.0.1", "LOCALHOST"]
-    got = {h: ask("/v2/scrape", {"url": f"http://{h}:{C}/"})[0] for h in tried}; check(f"serve: {len(tried)} spellings of this machine are refused", canary.log == [] and set(got.values()) == {502}, (got, canary.log))
+    got = {h: ask("/v2/scrape", {"url": f"http://{h}:{C}/"})[0] for h in tried}; check(f"serve: {len(tried)} spellings of this machine are refused", canary.log == [] and set(got.values()) <= {400, 403}, (got, canary.log))
     r = random.Random(3); base = [b'{"url":"about:blank","onlyMainContent":true}', b'{"url":"about:blank","waitFor":10}']; codes = set()
     for i in range(400):
         b = bytearray(base[i % 2])
@@ -50,7 +50,7 @@ try:
             k = r.randrange(len(b)); b[k:k + r.randint(0, 6)] = r.choice([b"", b"\xff", b"\"", b"{", b"}", b"[", b"9" * 30, b"-1", b"null", b"\\u0000", b"\\ud800"])
             if not b: b = bytearray(b"x")
         codes.add(ask("/v1/scrape" if i % 2 == 0 else "/v2/scrape", bytes(b))[0])
-    check("serve: 400 damaged requests are answered", srv.poll() is None and codes <= {200, 400, 502}, (srv.poll(), codes))
+    check("serve: 400 damaged requests are answered", srv.poll() is None and codes <= {200, 400}, (srv.poll(), codes))
     again = []
     for _ in range(5):
         srv.kill(); srv.wait(); srv = subprocess.Popen([FCB, "serve", "--port", str(port)], env=ENV, stderr=subprocess.PIPE, text=True)

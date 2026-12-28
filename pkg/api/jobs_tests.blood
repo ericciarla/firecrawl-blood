@@ -1,0 +1,120 @@
+namespace fcb.api
+
+priv fn jobs() -> Jobs { Jobs.new(Config { seed: [1u8; 32], ttl_ms: 1000, page_bytes: 50, held_bytes: 200 }) }
+
+priv fn call(mut j: Jobs, method: str, path: str, query: str, body: str, now_ms: u64) -> (Reply, str) {
+    let r = Request { method: method.clone(), path: path.clone(), query: query.clone(), body: body.clone(), host: "h:1" }
+    match read(Config { seed: [1u8; 32] }, r) {
+        .Job(c) => { let (p, id) = j.handle(c.clone(), now_ms); (p, id ?? "") }
+        .Reply(p) => (p.clone(), ""),
+        _ => (Reply { status: 0 }, ""),
+    }
+}
+
+/// Lands every page of job `id` as `doc`.
+priv fn finish(mut j: Jobs, id: str, doc: str, now_ms: u64) {
+    loop {
+        let .Fetch(t) = j.next(id, now_ms) else { break }
+        let _ = j.landed(id, t, .Page { url: t.url.clone(), links: [] }, doc.clone(), now_ms)
+    }
+}
+
+priv fn batch(n: u64) -> str {
+    let urls = "\"https://e.com/0\""
+    for i in 1..n { urls.push(",\"https://e.com/$i\"") }
+    "{\"urls\":[$urls]}"
+}
+
+test "a job from start to end" {
+    let j = jobs()
+    let (started, id) = call(mut j, "POST", "/v2/batch/scrape", "", "{\"urls\":[\"https://e.com/a\",\"ftp://x\"],\"waitFor\":5}", 0)
+    assert started.status == 200 && id.len() == 36 && id.byte(14) == '4'
+    assert started.body == "{\"success\":true,\"id\":\"$id\",\"url\":\"http://h:1/v2/batch/scrape/$id\",\"invalidURLs\":[\"ftp://x\"],\"warning\":\"These options are not supported by this server and were ignored: waitFor.\"}"
+    let (running, _) = call(mut j, "GET", "/v2/batch/scrape/$id", "", "", 10)
+    assert running.body.starts_with("{\"success\":true,\"status\":\"scraping\",\"total\":1,\"completed\":0,\"creditsUsed\":0,\"expiresInSeconds\":1,\"expiresAt\":\"1970-01-01T00:00:01.01Z")
+    finish(mut j, id, "{\"markdown\":\"a\"}", 20)
+    let (done, _) = call(mut j, "GET", "/v2/batch/scrape/$id", "", "", 30)
+    assert done.body.contains("\"status\":\"completed\",\"total\":1,\"completed\":1,")
+    assert done.body.ends_with("\"data\":[{\"markdown\":\"a\"}]}")
+    // A crawl's address does not show a batch.
+    assert call(mut j, "GET", "/v2/crawl/$id", "", "", 30).0.status == 404
+}
+
+test "ids differ from each other and from another server's" {
+    let j = jobs()
+    let (_, a) = call(mut j, "POST", "/v2/batch/scrape", "", batch(1), 0)
+    let (_, b) = call(mut j, "POST", "/v2/batch/scrape", "", batch(1), 0)
+    let other = Jobs.new(Config { seed: [2u8; 32] })
+    let (_, c) = call(mut other, "POST", "/v2/batch/scrape", "", batch(1), 0)
+    assert a != b && a != c
+}
+
+test "large results come in pages that fit together" {
+    let j = jobs()
+    let (_, id) = call(mut j, "POST", "/v2/batch/scrape", "", batch(5), 0)
+    finish(mut j, id, "{\"markdown\":\"twenty\"}", 0)
+    let (one, _) = call(mut j, "GET", "/v2/batch/scrape/$id", "", "", 0)
+    assert one.body.contains("\"next\":\"http://h:1/v2/batch/scrape/$id?skip=2\"")
+    let (two, _) = call(mut j, "GET", "/v2/batch/scrape/$id", "skip=2", "", 0)
+    assert two.body.contains("?skip=4\"")
+    let (three, _) = call(mut j, "GET", "/v2/batch/scrape/$id", "skip=4", "", 0)
+    assert !three.body.contains("\"next\"") && three.body.ends_with("\"data\":[{\"markdown\":\"twenty\"}]}")
+    let (few, _) = call(mut j, "GET", "/v2/batch/scrape/$id", "skip=1&limit=1", "", 0)
+    assert few.body.contains("?skip=2&limit=1\"")
+    assert call(mut j, "GET", "/v2/batch/scrape/$id", "skip=99", "", 0).0.body.ends_with("\"data\":[]}")
+    assert call(mut j, "GET", "/v2/batch/scrape/$id", "skip=x", "", 0).0.status == 400
+    assert !call(mut j, "GET", "/v2/batch/scrape/$id", "limit=0", "", 0).0.body.contains("\"next\"")
+}
+
+test "a cancelled job stops, and cancelling a finished one changes nothing" {
+    let j = jobs()
+    let (_, id) = call(mut j, "POST", "/v2/crawl", "", "{\"url\":\"e.com\"}", 0)
+    let .Fetch(t) = j.next(id, 0) else { assert false; return }
+    assert call(mut j, "GET", "/v2/crawl/active", "", "", 0).0.body.contains(id)
+    assert call(mut j, "DELETE", "/v2/crawl/$id", "", "", 0).0.body == "{\"success\":true,\"status\":\"cancelled\"}"
+    assert j.next(id, 0) is .Done
+    assert !j.landed(id, t, .Robots(Robots {}), "", 0)
+    assert call(mut j, "GET", "/v2/crawl/$id", "", "", 0).0.body.contains("\"status\":\"cancelled\"")
+    assert call(mut j, "GET", "/v2/crawl/active", "", "", 0).0.body == "{\"success\":true,\"crawls\":[]}"
+    let (_, b) = call(mut j, "POST", "/v2/batch/scrape", "", batch(1), 0)
+    finish(mut j, b, "{}", 0)
+    assert call(mut j, "DELETE", "/v2/batch/scrape/$b", "", "", 0).0.body == "{\"success\":true,\"status\":\"completed\"}"
+    assert call(mut j, "DELETE", "/v2/crawl/nope", "", "", 0).0.status == 404
+}
+
+test "a job is dropped when nobody has asked for it for a while" {
+    let j = jobs()
+    let (_, id) = call(mut j, "POST", "/v2/batch/scrape", "", batch(1), 0)
+    assert call(mut j, "GET", "/v2/batch/scrape/$id", "", "", 999).0.status == 200
+    assert call(mut j, "GET", "/v2/batch/scrape/$id", "", "", 1998).0.status == 200
+    let gone = call(mut j, "GET", "/v2/batch/scrape/$id", "", "", 2998).0
+    assert gone.status == 404 && gone.body.contains("JOB_NOT_FOUND")
+    assert j.next(id, 2998) is .Done && j.held == 0
+}
+
+test "results that do not fit in memory end the job and say so" {
+    let j = jobs()
+    let doc = "{\"markdown\":\"${"x".repeat(80)}\"}"
+    let (_, old) = call(mut j, "POST", "/v2/batch/scrape", "", batch(1), 0)
+    finish(mut j, old, doc, 0)
+    let (_, id) = call(mut j, "POST", "/v2/batch/scrape", "", batch(9), 0)
+    finish(mut j, id, doc, 0)
+    // The finished job made room first.
+    assert call(mut j, "GET", "/v2/batch/scrape/$old", "", "", 0).0.status == 404
+    let (r, _) = call(mut j, "GET", "/v2/batch/scrape/$id", "", "", 0)
+    assert r.body.contains("\"status\":\"failed\",\"total\":3,\"completed\":3") && r.body.contains("Stopped early")
+}
+
+test "errors and what robots.txt forbade" {
+    let j = jobs()
+    let (_, id) = call(mut j, "POST", "/v2/crawl", "", "{\"url\":\"e.com\",\"sitemap\":\"skip\"}", 0)
+    let .Fetch(r) = j.next(id, 0) else { assert false; return }
+    let _ = j.landed(id, r, .Robots(parse_robots("User-agent: *\nDisallow: /\n")), "", 0)
+    assert j.next(id, 0) is .Done
+    assert call(mut j, "GET", "/v2/crawl/$id/errors", "", "", 0).0.body == "{\"success\":true,\"errors\":[],\"robotsBlocked\":[\"https://e.com/\"]}"
+    assert call(mut j, "GET", "/v2/crawl/$id", "", "", 0).0.body.contains("robots.txt does not allow")
+    let (_, b) = call(mut j, "POST", "/v2/batch/scrape", "", batch(1), 0)
+    let .Fetch(t) = j.next(b, 0) else { assert false; return }
+    let _ = j.landed(b, t, .Failed(Fault { code: "FETCH_FAILED", error: "no" }), "", 0)
+    assert call(mut j, "GET", "/v2/batch/scrape/$b/errors", "", "", 0).0.body.contains("\"errors\":[{\"id\":\"$b-0\",\"url\":\"https://e.com/0\",\"code\":\"FETCH_FAILED\",\"error\":\"no\",\"timestamp\":\"1970-01-01T")
+}

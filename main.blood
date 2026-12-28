@@ -4,144 +4,94 @@ namespace fcb
 priv const HELP: str = "fcb ${VERSION}: Firecrawl Local's scrape, crawl and map, rebuilt in Blood.
 
 usage:
-  fcb scrape <url>... [--markdown] [--full-page] [--timeout MS] [--public-only]
-  fcb crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--concurrency N]
-                  [--out DIR] [--ignore-robots] [--full-page] [--public-only]
-  fcb map <url> [--limit N] [--search TEXT] [--public-only]
-  fcb serve [--port 3002] [--allow-private] [--allowed-host NAME]...
-                  POST /v2/scrape on 127.0.0.1
+  fcb scrape <url>... [--format markdown,html,rawHtml,links] [--markdown] [--full-page]
+                  [--include-tags TAGS] [--exclude-tags TAGS] [--header 'Name: value']...
+                  [--timeout MS] [--concurrency 16]
+  fcb crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--include REGEX]...
+                  [--exclude REGEX]... [--delay SECONDS] [--concurrency N] [--out DIR]
+                  [--ignore-robots] and the page options of scrape
+  fcb map <url>   [--limit N] [--search TEXT]
+  fcb serve       [--host 127.0.0.1] [--port 3002] [--token TOKEN] [--allow-private]
+                  [--allowed-host NAME]...
+                  the Firecrawl v2 API, for its SDKs
+
+scrape, crawl and map reach this machine and its network unless --public-only is given;
+serve does not unless --allow-private is. --user-agent TEXT replaces fcb's own.
 
 Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried
 through Firecrawl cloud, as Firecrawl Local does. FIRECRAWL_CLOUD=off turns that off;
 FIRECRAWL_API_KEY uses your account instead of the keyless tier. Private addresses are never sent.
 "
 
-priv struct Args {
-    cmd: str = ""
-    targets: Vec<str> = []
-    markdown: bool = false
-    full: bool = false
-    public_only: bool = false
-    allow_private: bool = false
-    allowed_hosts: Vec<str> = []
-    timeout_ms: u64 = 30_000
-    limit: u64 = 0
-    max_depth: u64 = 1000000
-    entire_domain: bool = false
-    concurrency: u64 = 8
-    out: str = ""
-    ignore_robots: bool = false
-    search: str = ""
-    repeat: u64 = 1
-    port: u16 = 3002
-    bad: str = ""
-}
-
-/// A numeric flag, cut to `max`; anything that is not a number is reported.
-priv fn num_flag(mut a: Args, flag: str, text: str, max: u64) -> u64 {
-    let n = std.num.parse_u64(text) catch {
-        std.Overflow { .. } => return max,
-        std.Malformed { .. } => { if a.bad.len() == 0 { a.bad = "$flag $text: not a number" }; return 0 }
-    }
-    std.num.min(n, max)
-}
-
-priv fn port_flag(mut a: Args, text: str) -> u16 {
-    let n = num_flag(mut a, "--port", text, 65536)
-    if n > 65535 && a.bad.len() == 0 { a.bad = "--port $text: ports end at 65535" }
-    n.to_u16()
-}
-
-priv fn host_flag(mut a: Args, text: str) {
-    let name = host_name(text)
-    if (name.len() == 0 || text.contains("/") || text.contains("*")) && a.bad.len() == 0 { a.bad = "--allowed-host $text: give one host name, such as host.docker.internal" }
-    a.allowed_hosts.push(name)
-}
-
-priv const MS_MAX: u64 = 3_600_000
-priv const COUNT_MAX: u64 = 100_000_000
-
-priv fn parse_args(argv: Vec<str>) -> Args {
-    let a = Args {}
-    let i: u64 = 0
-    while i < argv.len() {
-        let x = argv[i].clone()
-        let has_next = i + 1 < argv.len()
-        let next = if has_next { argv[i + 1].clone() } else { "" }
-        if (x == "--version" || x == "-V" || x == "--help" || x == "-h") && a.cmd.len() == 0 { a.cmd = x }
-        else if x == "--markdown" { a.markdown = true }
-        else if x == "--full-page" || x == "--full" { a.full = true }
-        else if x == "--public-only" { a.public_only = true }
-        else if x == "--allow-private" { a.allow_private = true }
-        else if x == "--entire-domain" { a.entire_domain = true }
-        else if x == "--ignore-robots" { a.ignore_robots = true }
-        else if x == "--json" { }
-        else if (x == "--timeout") && has_next { a.timeout_ms = num_flag(mut a, x, next, MS_MAX); i += 1 }
-        else if (x == "--limit" || x == "-l") && has_next { a.limit = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
-        else if x == "--max-depth" && has_next { a.max_depth = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
-        else if (x == "--concurrency" || x == "-c") && has_next { a.concurrency = num_flag(mut a, x, next, 64); i += 1 }
-        else if (x == "--out" || x == "-o") && has_next { a.out = next; i += 1 }
-        else if x == "--search" && has_next { a.search = next; i += 1 }
-        else if (x == "--port" || x == "-p") && has_next { a.port = port_flag(mut a, next); i += 1 }
-        else if x == "--allowed-host" && has_next { host_flag(mut a, next); i += 1 }
-        else if x == "--repeat" && has_next { a.repeat = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
-        else if x.starts_with("-") && x != "-" { if a.bad.len() == 0 { a.bad = "unknown flag $x" } }
-        else if a.cmd.len() == 0 { a.cmd = x }
-        else { a.targets.push(x) }
-        i += 1
-    }
-    a
-}
-
 priv fn say(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(s) ?? ()
 }
 
-pub fn envelope(s: Scraped) -> str {
-    if s.ok {
-        let out = "{\"success\":true,\"data\":"
-        if s.warning.len() > 0 {
-            let d = s.data_json.trim()
-            out.push(d[..(d.len() - 1)])
-            out.push(",\"blocked\":true,\"warning\":")
-            out.push(std.json.encode(s.warning))
-            out.push("}")
-        } else {
-            out.push(s.data_json)
-        }
-        out.push("}")
-        return out
-    }
-    let out = "{\"success\":false,\"url\":"
-    out.push(std.json.encode(s.url))
-    out.push(",\"code\":")
-    out.push(std.json.encode(s.code))
-    out.push(",\"error\":")
-    out.push(std.json.encode(s.error))
-    out.push("}")
-    out
+/// Reads one call the way the server does, so that both take the same options.
+priv fn read_call(c: api.Config, path: str, o: api.Fields) -> api.Call {
+    api.read(c, api.Request { method: "POST", path: path.clone(), body: o.object() })
 }
 
-priv fn cmd_scrape(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Env } {
+/// The reply of a call that was refused, with the URL it was about.
+priv fn refusal(reply: api.Reply, url: str) -> str {
+    let v = std.json.Value.parse(reply.body) catch { std.json.Bad { .. } => return reply.body.clone() }
+    let o = api.Fields {}
+    o.flag("success", false)
+    o.text("url", url)
+    o.text("code", text_at(v, "code"))
+    o.text("error", text_at(v, "error"))
+    o.object()
+}
+
+/// What `fcb scrape` prints for one URL.
+priv struct Printed {
+    ok: bool
+    json: str = ""
+    markdown: str = ""
+    warning: str = ""
+    error: str = ""
+}
+
+priv fn scrape_one(url: str, a: Args, c: api.Config, cloud: CloudCfg) -> Printed needs { Web, http.HostLookup } {
+    let o = a.page_options()
+    o.text("url", url)
+    match read_call(c, "/v2/scrape", o) {
+        .Scrape { url: target, spec } => {
+            let r = api.scrape_reply(target, spec, scrape_page(target, spec, cloud))
+            if r.status != 200 { return Printed { ok: false, json: refusal(r, url), error: error_in(r.body) } }
+            if !a.markdown { return Printed { ok: true, json: r.body } }
+            let v = std.json.Value.parse(r.body) catch { std.json.Bad { .. } => std.json.Value.Null }
+            let .Some(d) = v.get_view("data") else { return Printed { ok: false } }
+            Printed { ok: true, markdown: text_at(d, "markdown"), warning: text_at(d, "warning") }
+        }
+        .Reply(r) => Printed { ok: false, json: refusal(r, url), error: error_in(r.body) },
+        _ => Printed { ok: false },
+    }
+}
+
+priv fn error_in(body: str) -> str {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return body.clone() }
+    text_at(v, "error")
+}
+
+priv fn cmd_scrape(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     let cloud = cloud_cfg()
+    let c = api_config()
+    let done = std.tasks.par_map_dynamic(a.targets, std.num.min(std.num.max(a.concurrency ?? 16, 1), 64)) { u => scrape_one(u, a, c, cloud) }
     let failed = false
-    let parts: Vec<str> = []
-    for u in a.targets {
-        let s = scrape_url(u, !a.full, a.timeout_ms, cloud)
-        if !s.ok { failed = true }
+    for p in done {
+        if !p.ok { failed = true }
         if a.markdown {
-            if s.warning.len() > 0 { std.sys.Stdio.eprintln("warning: ${s.warning}") }
-            if s.ok { say(s.markdown); say("\n\n") } else { std.sys.Stdio.eprintln(s.error) }
-        } else {
-            parts.push(envelope(s))
+            if p.warning.len() > 0 { std.sys.Stdio.eprintln("warning: ${p.warning}") }
+            if p.ok { say(p.markdown); say("\n\n") } else { std.sys.Stdio.eprintln(p.error) }
         }
     }
     if !a.markdown {
-        if parts.len() == 1 { say(parts[0]) } else {
+        if done.len() == 1 { say(done[0].json) } else {
             say("[")
-            for k in 0..parts.len() {
+            for k in 0..done.len() {
                 if k > 0 { say(",") }
-                say(parts[k])
+                say(done[k].json)
             }
             say("]")
         }
@@ -150,54 +100,73 @@ priv fn cmd_scrape(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, s
     if failed { 1 } else { 0 }
 }
 
-priv fn cmd_map(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio } {
-    let limit = if a.limit == 0 { 5000 } else { a.limit }
-    let links = map_site(a.targets[0], limit, a.search)
-    say("{\"success\":true,\"links\":[")
-    for k in 0..links.len() {
-        if k > 0 { say(",") }
-        say(std.json.encode(links[k]))
+priv fn cmd_map(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Random } {
+    let o = a.site_options()
+    o.text("url", a.targets[0])
+    match move read_call(api_config(), "/v2/map", o) {
+        .Map { crawl, search, warnings } => {
+            let out = api.Fields {}
+            out.flag("success", true)
+            out.texts("links", run_map(move crawl, search))
+            for w in warnings { std.sys.Stdio.eprintln("warning: $w") }
+            say(out.object())
+            say("\n")
+            0
+        }
+        .Reply(r) => { std.sys.Stdio.eprintln(error_in(r.body)); 1 }
+        _ => 1,
     }
-    say("]}\n")
+}
+
+priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let o = a.site_options()
+    o.text("url", a.targets[0])
+    o.raw("scrapeOptions", a.page_options().object())
+    match move read_call(api_config(), "/v2/crawl", o) {
+        .Job(call) => {
+            let api.JobCall.Start { crawl, warnings, .. } = move call else { return 1 }
+            for w in warnings { std.sys.Stdio.eprintln("warning: $w") }
+            let t0 = std.sys.Clock.now()
+            let res = run_crawl(move crawl, true, a.out.len() == 0)
+            let ms = (std.sys.Clock.now() - t0) / 1_000_000
+            let cs = (ms % 1000) / 10
+            let secs = if cs < 10 { "${ms / 1000}.0$cs" } else { "${ms / 1000}.$cs" }
+            if a.out.len() > 0 { return save_pages(res, a.out, secs) }
+            print_crawl(res, secs)
+            0
+        }
+        .Reply(r) => { std.sys.Stdio.eprintln(error_in(r.body)); 1 }
+        _ => 1,
+    }
+}
+
+priv fn save_pages(res: CrawlOutcome, dir: str, secs: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    std.sys.Fs.make_dir_all(dir) catch { e => { std.sys.Stdio.eprintln("$dir: ${std.text.show(e)}"); return 1 } }
+    let slots: Vec<u64> = []
+    for k in 0..res.pages.len() { slots.push(k) }
+    let index = std.tasks.par_map_dynamic(slots, 16) { k =>
+        let p = res.pages[k]
+        let name = file_name_for(p.url, k)
+        let body = "---\nurl: ${std.json.encode(one_line(p.url))}\ntitle: ${std.json.encode(one_line(p.title))}\n---\n\n${p.markdown}\n"
+        let failed = ""
+        std.sys.Fs.write_atomic("$dir/$name", std.bytes.of_str(body)) catch { e => failed = "$name: ${std.text.show(e)}" }
+        if failed.len() > 0 { "!$failed" } else { "$name\t${one_line(p.url)}\t${one_line(p.title)}" }
+    }
+    for line in index { if line.starts_with("!") { std.sys.Stdio.eprintln(line[1..]); return 1 } }
+    std.sys.Stdio.eprintln("${res.pages.len()} pages in ${secs}s, ${res.errors.len()} errors, ${res.robots_blocked.len()} skipped by robots.txt, saved to $dir")
+    for line in index { say(line); say("\n") }
     0
 }
 
-priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let o = CrawlOpts {
-        limit: if a.limit == 0 { 100 } else { a.limit },
-        max_depth: a.max_depth,
-        entire_domain: a.entire_domain,
-        concurrency: std.num.min(std.num.max(a.concurrency, 1), 64),
-        ignore_robots: a.ignore_robots,
-        main_only: !a.full,
-        want_json: a.out.len() == 0,
-    }
-    let t0 = std.sys.Clock.now()
-    let res = crawl_site(a.targets[0], o)
-    let ms = (std.sys.Clock.now() - t0) / 1_000_000
-    let cs = (ms % 1000) / 10
-    let secs = if cs < 10 { "${ms / 1000}.0$cs" } else { "${ms / 1000}.$cs" }
-    if a.out.len() > 0 {
-        std.sys.Fs.make_dir_all(a.out) catch { e => { std.sys.Stdio.eprintln("${a.out}: ${std.text.show(e)}"); return 1 } }
-        let slots: Vec<u64> = []
-        for k in 0..res.pages.len() { slots.push(k) }
-        let index = std.tasks.par_map_dynamic(slots, 16) { k =>
-            let p = res.pages[k]
-            let name = file_name_for(p.url, k)
-            let body = "---\nurl: ${std.json.encode(one_line(p.url))}\ntitle: ${std.json.encode(one_line(p.title))}\n---\n\n${p.markdown}\n"
-            let failed = ""
-            std.sys.Fs.write_atomic("${a.out}/$name", std.bytes.of_str(body)) catch { e => failed = "$name: ${std.text.show(e)}" }
-            if failed.len() > 0 { "!$failed" } else { "$name\t${one_line(p.url)}\t${one_line(p.title)}" }
-        }
-        for line in index { if line.starts_with("!") { std.sys.Stdio.eprintln(line[1..]); return 1 } }
-        std.sys.Stdio.eprintln("${res.pages.len()} pages in ${secs}s, ${res.errors.len()} errors, ${res.robots_blocked.len()} skipped by robots.txt, saved to ${a.out}")
-        for line in index { say(line); say("\n") }
-        return 0
-    }
+priv fn print_crawl(res: CrawlOutcome, secs: str) needs { std.sys.Stdio } {
     say("{\"success\":true,\"status\":\"completed\",\"total\":${res.pages.len()},\"completed\":${res.pages.len()},\"creditsUsed\":0,\"elapsedSeconds\":${secs},\"errors\":[")
     for k in 0..res.errors.len() {
         if k > 0 { say(",") }
-        say(std.json.encode(res.errors[k]))
+        let e = api.Fields {}
+        e.text("url", res.errors[k].url)
+        e.text("code", res.errors[k].code)
+        e.text("error", res.errors[k].error)
+        say(e.object())
     }
     say("],\"robotsBlocked\":[")
     for k in 0..res.robots_blocked.len() {
@@ -207,10 +176,9 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, st
     say("],\"data\":[")
     for k in 0..res.pages.len() {
         if k > 0 { say(",") }
-        say(with_source(res.pages[k].json, "local"))
+        say(res.pages[k].json)
     }
     say("]}\n")
-    0
 }
 
 /// `fcb file <path> <base-url> [--full-page] [--repeat N]`: converts a saved page, for benchmarks.
@@ -225,7 +193,7 @@ priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return 0 }
     if a.cmd.len() == 0 || a.cmd == "help" || a.cmd == "--help" || a.cmd == "-h" { say(HELP); return 0 }
     if a.bad.len() > 0 { std.sys.Stdio.eprintln(a.bad); say(HELP); return 2 }
@@ -234,7 +202,7 @@ priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.
     if a.cmd == "crawl" { return cmd_crawl(a) }
     if a.cmd == "map" { return cmd_map(a) }
     if a.cmd == "file" { return cmd_file(a) }
-    if a.cmd == "serve" { return cmd_serve(a.port, a.allowed_hosts) }
+    if a.cmd == "serve" { return cmd_serve(a.serve_config()) }
     std.sys.Stdio.eprintln("unknown command ${a.cmd}")
     say(HELP)
     2

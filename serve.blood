@@ -1,81 +1,193 @@
-/// `fcb serve`: Firecrawl's v2 scrape endpoint on loopback, for SDKs and tools that speak the API.
+/// `fcb serve`: the Firecrawl v2 API, for SDKs and tools that speak it.
 namespace fcb
 
 /// Scrapes that may run at once, and requests that may wait for one.
 priv const SERVE_WORKERS: u64 = 32
 priv const SERVE_QUEUE: u64 = 1024
+/// The largest request that is read, and the largest answer that is sent.
+priv const REQUEST_MAX: u64 = 67_108_864
+priv const ANSWER_MAX: u64 = 536_870_912
 
-priv const R_SCRAPE: u32 = 0
-priv const R_HOME: u32 = 1
-priv const R_SCRAPE_V1: u32 = 2
+/// Routes from here on may have to wait for a site; the ones before are answered where they came in.
+priv const R_WORK: u32 = 100
 
-priv layer ApiRoutes: http.Exchange {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add_with_plan(.Post, "/v2/scrape", R_SCRAPE, http.BodyPlan.Worker {})?
-        b.add_with_plan(.Post, "/v1/scrape", R_SCRAPE_V1, http.BodyPlan.Worker {})?
-        b.add_with_plan(.Get, "/", R_HOME, http.BodyPlan.Discard)?
-    }
-
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id != R_HOME { return http.Outcome.Reply(http.Response.status(meta.match_status)) }
-        http.Outcome.Reply(http.Response.ok("fcb $VERSION: POST /v2/scrape {\"url\": \"https://example.com\"}\n"))
-    }
+/// What the threads of a server share.
+priv struct Desk {
+    config: api.Config
+    gate: api.Gate
+    cloud: CloudCfg
+    jobs: std.sync.Mutex<api.Jobs>
+    work: std.sync.Channel<Errand>
+    /// Jobs to look at again: at once, or after a crawl delay.
+    later: std.sync.Channel<Later>
 }
 
-/// Runs each scrape on a worker thread, so a slow site holds up nobody else.
-priv layer ScrapeApi(cloud: CloudCfg, allowed: Vec<str>): http.WorkerHandler needs { Web, http.HostLookup } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if !local_caller(req.header("Host") ?? "", req.header("Origin") ?? "", allowed) {
-            return http.Outcome.Reply(json_reply(403, "{\"success\":false,\"error\":\"only programs on this machine may use this server: the Host or Origin header names another site. Start it with --allowed-host NAME to accept that name\"}"))
+/// One task of a crawl or batch.
+priv struct Errand {
+    job: str
+    task: api.Task
+}
+
+priv struct Later {
+    job: str
+    at_ms: u64
+}
+
+/// Milliseconds since 1970, for the times in a job's status.
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// Hands out what job `id` wants done.
+priv fn Desk.pump(d: Desk, id: str) needs { std.sys.Clock } {
+    loop {
+        let now = wall_ms()
+        let step = d.jobs.with { mut j => j.next(id, now) }
+        match step {
+            .Fetch(task) => { let _ = d.work.try_send(Errand { job: id.clone(), task }) }
+            .Wait { ms } => { let _ = d.later.try_send(Later { job: id.clone(), at_ms: now + ms }); break }
+            .Busy | .Done => break,
         }
-        http.Outcome.Reply(answer(std.text.from_utf8_lossy(req.body_bytes()), cloud))
     }
 }
 
-/// Whether a request looks like it came from a program here and not from a web page in the user's
-/// browser: a page sends its own Origin, and one that rebound its name to 127.0.0.1 sends its Host.
-/// Names in `allowed` (from --allowed-host) count as this machine in both.
-pub fn local_caller(host: str, origin: str, allowed: Vec<str>) -> bool {
-    let from = std.text.lower(origin)
-    let page = if from.starts_with("http://") { from[7..].clone() } else if from.starts_with("https://") { from[8..].clone() } else { from.clone() }
-    // HTTP/1.0 programs may send no Host; browsers always do.
-    (host.len() == 0 || local_name(host, allowed)) && (from.len() == 0 || local_name(page, allowed))
-}
-
-priv fn local_name(authority: str, allowed: Vec<str>) -> bool {
-    let name = host_name(authority)
-    name == "localhost" || name == "127.0.0.1" || name == "[::1]" || allowed.contains(name)
-}
-
-/// The host of `name:port` or `[address]:port` in lower case, without a final dot.
-pub fn host_name(authority: str) -> str {
-    let a = std.text.lower(authority)
-    let from = if a.starts_with("[") { a.find("]") ?? 0 } else { 0 }
-    let name = a[..(a.find_from(":", from) ?? a.len())].clone()
-    if name.ends_with(".") { name[..(name.len() - 1)].clone() } else { name }
-}
-
-priv fn answer(text: str, cloud: CloudCfg) -> http.Response needs { Web, http.HostLookup } {
-    let v = std.json.Value.parse(text) catch {
-        std.json.Bad { .. } => return json_reply(400, "{\"success\":false,\"error\":\"body must be JSON\"}"),
+/// Runs the tasks of every crawl and batch.
+priv fn Desk.errands(d: Desk) needs { Web, http.HostLookup, std.sys.Clock } {
+    loop {
+        let e = d.work.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let found = d.jobs.with { mut j => j.page_spec(e.job) }
+        let .Some(spec) = found else { continue }
+        // A batch follows redirects; a crawl asks about each one.
+        let (landed, page) = run_task(e.task, spec, !e.task.follow)
+        let json = match page {
+            .Some(l) => document_json(e.task.url, spec, l.got),
+            .None => "",
+        }
+        let now = wall_ms()
+        d.jobs.with { mut j => let _ = j.landed(e.job, e.task, landed, json, now) }
+        d.pump(e.job)
     }
-    let url_v = v.get("url") catch { NotFound { .. } => std.json.Value.Null }
-    let url = url_v.as_str() ?? ""
-    if url.len() == 0 { return json_reply(400, "{\"success\":false,\"error\":\"url is required\"}") }
-    let main_v = v.get("onlyMainContent") catch { NotFound { .. } => std.json.Value.Null }
-    let s = scrape_url(url, main_v.as_bool() ?? true, 30_000, cloud)
-    json_reply(if s.ok { 200 } else { 502 }, envelope(s))
 }
 
-priv fn json_reply(status: u16, body: str) -> http.Response {
-    http.Response.text(status, body.clone()).with_content_type("application/json")
+/// Wakes jobs when their crawl delay is over. The threads for errands start with the first job.
+priv fn Desk.keep_time(d: Desk) needs { Web, http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
+    let first = d.later.recv() catch { std.sync.ChannelClosed { .. } => return }
+    let due: Vec<Later> = [first]
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..SERVE_WORKERS { workers.push(fork { d.errands() }) }
+        loop {
+            let now = wall_ms()
+            let wait: u64 = 3_600_000
+            let i: u64 = 0
+            while i < due.len() {
+                if due[i].at_ms <= now {
+                    let l = due.swap_remove(i) catch { NotFound { .. } => break }
+                    d.pump(l.job)
+                } else {
+                    wait = std.num.min(wait, due[i].at_ms - now)
+                    i += 1
+                }
+            }
+            match d.later.recv_timeout(wait * 1_000_000) {
+                .Ok(l) => due.push(l),
+                .Err(e) => if e is .Closed { break },
+            }
+        }
+        d.work.close()
+        for w in move workers { w.join_ok() }
+    }
+}
+
+priv fn Desk.refusal(d: Desk, req: http.Request) -> Option<http.Response> {
+    let r = d.gate.refusal(api.Caller {
+        host: req.header("Host") ?? "", origin: req.header("Origin") ?? "",
+        fetch_site: req.header("Sec-Fetch-Site") ?? "", authorization: req.header("Authorization") ?? "",
+    }) ?? return .None
+    .Some(sent(r))
+}
+
+priv fn sent(r: api.Reply) -> http.Response { http.Response.text(r.status, r.body.clone()).with_content_type("application/json") }
+
+priv fn request_of(req: http.Request, body: str) -> api.Request {
+    api.Request {
+        method: http.method_name(req.method()).clone(),
+        path: std.text.from_utf8_lossy(req.path()),
+        query: std.text.from_utf8_lossy(req.query()),
+        body: body.clone(),
+        host: req.header("Host") ?? "localhost",
+    }
+}
+
+/// Answers one API call, running what it asks for.
+priv fn Desk.answer(d: Desk, r: api.Request) -> api.Reply needs { Web, http.HostLookup, std.sys.Clock } {
+    match api.read(d.config, r) {
+        .Reply(reply) => reply,
+        .Scrape { url, spec } => api.scrape_reply(url, spec, scrape_page(url, spec, d.cloud)),
+        .Map { crawl, search, warnings } => api.map_reply(run_map(move crawl, search), warnings),
+        .Job(call) => {
+            let now = wall_ms()
+            let (reply, started) = d.jobs.with { mut j => j.handle(call, now) }
+            if started is .Some(id) { let _ = d.later.try_send(Later { job: id, at_ms: 0 }) }
+            reply
+        }
+        .Forward => api.not_served(r.path),
+    }
+}
+
+priv layer ApiRoutes(d: Desk): http.Exchange needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id: u32 = 0
+        for path in ["/", "/health", "/v2/crawl/active", "/v2/crawl/ongoing", "/v2/crawl/{id}", "/v2/crawl/{id}/errors", "/v2/batch/scrape/{id}", "/v2/batch/scrape/{id}/errors"] {
+            b.add_with_plan(.Get, path, id, http.BodyPlan.Discard)?
+            id += 1
+        }
+        for path in ["/v2/crawl/{id}", "/v2/batch/scrape/{id}"] {
+            b.add_with_plan(.Delete, path, id, http.BodyPlan.Discard)?
+            id += 1
+        }
+        id = R_WORK
+        for path in ["/v1/scrape", "/v2/scrape", "/v2/crawl", "/v2/map", "/v2/batch/scrape", "/v2/crawl/params-preview", "/*path"] {
+            b.add_with_plan(.Post, path, id, http.BodyPlan.Worker { max_bytes: .Some(REQUEST_MAX) })?
+            id += 1
+        }
+        for m in [http.Method.Get, http.Method.Put, http.Method.Patch, http.Method.Delete] {
+            b.add_with_plan(m, "/*path", id, http.BodyPlan.Worker { max_bytes: .Some(REQUEST_MAX) })?
+            id += 1
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if d.refusal(req) is .Some(no) { return http.Outcome.Reply(no) }
+        if meta.route_id >= R_WORK { return http.Outcome.Reply(http.Response.status(meta.match_status)) }
+        match api.read(d.config, request_of(req, "")) {
+            .Reply(reply) => http.Outcome.Reply(sent(reply)),
+            .Job(call) => {
+                let now = wall_ms()
+                let (reply, _) = d.jobs.with { mut j => j.handle(call, now) }
+                http.Outcome.Reply(sent(reply))
+            }
+            _ => http.Outcome.Reply(http.Response.status(404)),
+        }
+    }
+}
+
+/// Runs each call on a worker thread, so a slow site holds up nobody else.
+priv layer ApiWork(d: Desk): http.WorkerHandler needs { Web, http.HostLookup, std.sys.Clock } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if d.refusal(req) is .Some(no) { return http.Outcome.Reply(no) }
+        http.Outcome.Reply(sent(d.answer(request_of(req, std.text.from_utf8_lossy(req.body_bytes())))))
+    }
 }
 
 priv struct ServeError { message: str }
 
-/// Serves until killed. Loopback only, like Firecrawl Local's default.
-pub fn cmd_serve(port: u16, allowed: Vec<str>) -> u8 needs { Web, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    serve_api(port, cloud_cfg(), allowed) catch { ServeError { message } => { std.sys.Stdio.eprintln("serve: $message"); return 1 } }
+pub struct ServeCfg {
+    pub port: u16 = 3002
+    pub gate: api.Gate = api.Gate {}
+}
+
+/// Serves until killed.
+pub fn cmd_serve(o: ServeCfg) -> u8 needs { Web, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    serve_api(o) catch { ServeError { message } => { std.sys.Stdio.eprintln("serve: $message"); return 1 } }
     0
 }
 
@@ -84,7 +196,7 @@ pub fn cmd_serve(port: u16, allowed: Vec<str>) -> u8 needs { Web, http.HostLooku
 priv fn listen(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net, std.sys.Clock } fails { ServeError } {
     let tries: u64 = 20
     loop {
-        let e = try { return http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, max_conns: SERVE_QUEUE })? } catch { e => e }
+        let e = try { return http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, max_conns: SERVE_QUEUE, config: http.Config { max_body: REQUEST_MAX } })? } catch { e => e }
         let taken = e.kind is .Other { code } && code == std.os.EADDRINUSE
         if !taken || tries == 0 { fail ServeError { message: "could not listen on 127.0.0.1:$port: ${e.kind.message()}" } }
         tries -= 1
@@ -92,28 +204,53 @@ priv fn listen(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.s
     }
 }
 
-priv fn serve_api(port: u16, cloud: CloudCfg, allowed: Vec<str>) needs { Web, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
+/// What the API says and supports here.
+priv fn api_config() -> api.Config needs { std.sys.Random } {
+    let seed: [u8; 32] = [0u8; 32]
+    let b = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => [] }
+    for i in 0..b.len() { seed[i] = b[i] }
+    api.Config { version: VERSION, seed }
+}
+
+priv fn serve_api(o: ServeCfg) needs { Web, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
     let workers = std.num.min(SERVE_WORKERS, http.WorkerPool.max_workers())
-    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: SERVE_QUEUE }, workers }) catch {
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: SERVE_QUEUE }, workers, max_response_bytes: ANSWER_MAX }) catch {
         http.WorkerLimitExceeded { .. } => fail ServeError { message: "could not start $workers workers" },
     }
     defer pool.release()
-    let (srv, handle) = listen(port)?
+    let (srv, handle) = listen(o.port)?
     defer handle.release()
-    std.sys.Stdio.eprintln("fcb $VERSION serving the Firecrawl v2 scrape API on http://127.0.0.1:$port")
-    let fault = provide { http.SseHub.None, ScrapeApi(cloud, allowed) } {
+    let config = api_config()
+    let d = Desk {
+        config: config.clone(), gate: o.gate.clone(), cloud: cloud_cfg(),
+        jobs: std.sync.Mutex.new(api.Jobs.new(move config)), work: std.sync.Channel.unbounded(), later: std.sync.Channel.unbounded(),
+    }
+    std.sys.Stdio.eprintln("fcb $VERSION serving the Firecrawl v2 API on http://127.0.0.1:${o.port}")
+    let fault = run_desk(d, move srv, pool)
+    let Desk { jobs, work, later, .. } = move d
+    let _ = std.sync.Mutex.into_inner(move jobs)
+    work.release()
+    later.release()
+    if fault.len() > 0 { fail ServeError { message: "the server stopped: $fault" } }
+}
+
+/// Answers requests until the server stops, and says why it did.
+priv fn run_desk(d: Desk, move srv: http.BoundServer, pool: http.WorkerPool) -> str needs { Web, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    provide { http.SseHub.None, ApiWork(d) } {
         scope {
-            let jobs = fork { pool.run() }
-            defer pool.close()
+            let calls = fork { pool.run() }
+            let clock = fork { d.keep_time() }
+            defer { pool.close(); d.later.close() }
             let ended = provide { http.WorkerLane.FromPool(pool) } {
-                provide { ApiRoutes, http.Ticker.None, http.PipeLane.None } {
+                provide { ApiRoutes(d), http.Ticker.None, http.PipeLane.None } {
                     try { srv.run()?; "" } catch { std.sys.IoError { kind, .. } => "$kind", http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => "two routes conflict" }
                 }
             }
             pool.close()
-            jobs.join_ok()
+            d.later.close()
+            calls.join_ok()
+            clock.join_ok()
             ended
         }
     }
-    if fault.len() > 0 { fail ServeError { message: "the server stopped: $fault" } }
 }

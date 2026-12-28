@@ -1,4 +1,4 @@
-namespace fcb
+namespace fcb.api
 
 test "sites that share a public suffix are different sites" {
     for h in ["facebook.github.io", "a.pages.dev", "b.web.id", "c.sch.id", "d.vercel.app", "e.co.uk", "f.s3.amazonaws.com"] {
@@ -10,19 +10,6 @@ test "sites that share a public suffix are different sites" {
     assert site_domain("www.gov.uk") == site_domain("gov.uk")
     assert site_domain("localhost") == "localhost"
     assert site_domain("10.0.0.1") == "10.0.0.1"
-}
-
-test "map keeps to the start page's site where many share a suffix" {
-    let routes: Vec<http.StubRoute> = [
-        page_route("/robots.txt", "Sitemap: https://meta.github.io/theirs.xml\n"),
-        page_route("/theirs.xml", "<urlset><url><loc>https://facebook.github.io/from-theirs</loc></url><url><loc>https://meta.github.io/theirs</loc></url></urlset>"),
-        page_route("/sitemap.xml", "<urlset><url><loc>https://facebook.github.io/a</loc></url><url><loc>https://meta.github.io/b</loc></url></urlset>"),
-        page_route("/", "<main><p>Home</p><a href=\"/c\">c</a><a href=\"https://docs.facebook.github.io/d\">d</a><a href=\"https://meta.github.io/e\">e</a></main>"),
-    ]
-    provide { Names, http.Client.Stub(http.ClientStubConfig { routes, default_reply: .Some(.Ok { status: 404 }) }), Direct } {
-        let links = map_site("https://facebook.github.io/", 100, "")
-        assert links == ["https://facebook.github.io/from-theirs", "https://facebook.github.io/a", "https://facebook.github.io/", "https://facebook.github.io/c", "https://docs.facebook.github.io/d"]
-    }
 }
 
 /// A host and its registrable domain, `-` for none: the list's own tests, which are in the public domain,
@@ -108,4 +95,9 @@ test "the Public Suffix List's own cases" {
         let want = if c[1] == "-" { "" } else { std.url.parse("https://${c[1]}/")?.host }
         assert registrable(host) == want
     }
+}
+
+test "an address is a site of its own" {
+    assert site_domain("10.0.0.1") == "10.0.0.1"
+    assert site_domain("a.b.co.uk") == "b.co.uk"
 }
