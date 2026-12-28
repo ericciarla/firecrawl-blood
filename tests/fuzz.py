@@ -1,8 +1,9 @@
-"""Random broken pages, headers, robots.txt files and sitemaps: fcb must survive every one.
+"""Random broken pages, headers, robots.txt files, sitemaps, API requests and MCP messages: fcb
+must survive every one.
 
 usage: python3 tests/fuzz.py ./fcb [--seconds 60] [--from SEED], or --show SEED to see one page
 """
-import argparse, asyncio, gzip, os, random, re, subprocess, sys, threading, time, zlib
+import argparse, asyncio, gzip, json, os, random, re, socket, subprocess, sys, tempfile, threading, time, zlib
 
 ODD = ["é", "İ", "K", "ß", "ﬁ", "漢", "\U0001f600", "\u2028", "\ufeff", "\u00a0", "\u0301", "\0", "\x85", "\x1b", "\r", "\t", "\n", " ", "", "\ufffd", "ſ", "Ω", "\u200b"]
 RAW = [b"\xff", b"\xc3", b"\xe9", b"\xf0\x9f", b"\x80", b"\xed\xa0\x80", b"\xc0\xaf", b"\xfe\xff", b"\x1b$B"]
@@ -19,6 +20,14 @@ TEXT = ["word", "Hello there", "a|b", "`", "```", "~~~", "*", "**", "_", "[", "]
     "Accept all cookies", "enable javascript", "Verify you are human", "captcha", "long " * 40, "x" * 300]
 CHARSETS = ["utf-8", "UTF-8", "iso-8859-1", "shift_jis", "euc-jp", "gb2312", "big5", "euc-kr", "utf-16", "utf-16be", "iso-2022-jp", "windows-1251", "koi8-r", "x", ""]
 SELECTORS = ["main", ".x", "#a", "div > p", "a[href^='/']", "li:nth-child(2n+1)", "*", "p:not(.x)", "h1, h2", "[class~=nav]"]
+OPTIONS = """url urls formats onlyMainContent includeTags excludeTags headers waitFor timeout mobile skipTlsVerification location blockAds proxy maxAge minAge parsers actions storeInCache removeBase64Images jsonOptions
+limit maxDiscoveryDepth maxConcurrency includePaths excludePaths delay sitemap allowSubdomains allowExternalLinks crawlEntireDomain ignoreQueryParameters regexOnFullURL scrapeOptions webhook prompt search ignoreInvalidURLs
+query sources categories scrape_options arguments alexandria provider capability options name cursor id maxResults""".split()
+WORTHS = ["markdown", "html", "links", "rawHtml", "json", "screenshot", "file", "skip", "include", "only", "(", "[a-", "(a+)+$", "^/p/.*", "\\\\", "(?=x)", "\\p{L}", "x{99999}", "10.0.0.1", "http://169.254.169.254/", "%", "%zz", "%31%30", "\ud800"]
+NUMBERS = [0, 1, -1, 0.5, 1e308, -1e-308, 2 ** 53, 2 ** 63, 2 ** 64, 2 ** 64 - 1, -(2 ** 63), 10 ** 40, 1000, 60000]
+PATHS = ["/v2/scrape", "/v1/scrape", "/v2/crawl", "/v2/batch/scrape", "/v2/map", "/v2/search", "/v2/crawl/active", "/v2/crawl/%s", "/v2/crawl/%s/errors", "/v2/batch/scrape/%s", "/v2/batch/scrape/%s/errors", "/v2/parse", "/v2/monitor", "/health", "/", "/v2", "//", "/v2/crawl/", "/v2/crawl//errors"]
+MCP = ["initialize", "tools/list", "tools/call", "ping", "notifications/initialized", "notifications/cancelled", "resources/list", "prompts/list", ""]
+TOOLS = ["firecrawl_scrape", "firecrawl_map", "firecrawl_crawl", "firecrawl_check_crawl_status", "firecrawl_search", "firecrawl_parse", "firecrawl_find_tools", "x", ""]
 
 
 class Page:
@@ -150,6 +159,67 @@ class Page:
         s = "<urlset>" + "".join("<url><loc>%s</loc></url>" % l for l in locs) + "</urlset>"
         return self.coded(self.mix(s))
 
+    def worth(self, depth=0):
+        """Any JSON value, of a kind that an option may have or not."""
+        r = self.r
+        x = r.random()
+        if x < 0.35:
+            return r.choice([lambda: r.choice(WORTHS), lambda: r.choice(VALUES), lambda: "http://127.0.0.1:%d/p/%d" % (PORT, r.randint(0, 9999)), lambda: self.mix(r.choice(TEXT))])()
+        if x < 0.5:
+            return r.choice(NUMBERS)
+        if x < 0.6:
+            return r.choice([True, False, None])
+        if depth > 3:
+            return []
+        if x < 0.8:
+            return [self.worth(depth + 1) for _ in range(r.choice([0, 1, 2, 5]))]
+        return self.options(depth + 1)
+
+    def options(self, depth=0):
+        r = self.r
+        return {(r.choice(OPTIONS) if r.random() < 0.95 else self.mix("type")): self.worth(depth) for _ in range(r.choice([0, 1, 3, 6]))}
+
+    def body(self):
+        r = self.r
+        v = self.options()
+        if r.random() < 0.8:
+            url = "http://127.0.0.1:%d/p/%d" % (PORT, r.randint(0, 9999))
+            v = {"url": url, "urls": [url], "limit": r.choice([1, 2, 3]), "timeout": 2000, **v}
+        return self.damaged(json.dumps(v, ensure_ascii=r.random() < 0.5))
+
+    def damaged(self, text):
+        r = self.r
+        b = text.encode("utf-8", "surrogatepass")
+        if r.random() < 0.15:
+            i = r.randint(0, len(b))
+            b = r.choice([b[:i], b[:i] + r.choice(RAW) + b[i:], b[:i] + b[i + 1:], b"[" * 5000 + b])
+        return b
+
+    def call(self, ids):
+        """A request to the API, as bytes."""
+        r = self.r
+        path = r.choice(PATHS)
+        if "%s" in path:
+            path %= r.choice(ids or ["x"]) if r.random() < 0.8 else self.mix("0-1").replace("/", "")
+        path += r.choice(["", "", "", "?skip=1&limit=1", "?skip=-1", "?limit=99999999999999999999", "?skip=18446744073709551615&limit=1", "?", "/"])
+        method = "POST" if path[:4] in ("/v2/", "/v1/") and "-" not in path and "active" not in path else r.choice(["GET", "GET", "DELETE"])
+        if r.random() < 0.1:
+            method = r.choice(["GET", "POST", "PUT", "OPTIONS", "HEAD"])
+        body = self.body() if method in ("POST", "PUT") else b""
+        kind = r.choice(["application/json"] * 6 + ["text/plain", "application/json; charset=utf-8", "multipart/form-data; boundary=x", ""])
+        path = path.encode("utf-8").replace(b" ", b"").replace(b"\r", b"").replace(b"\n", b"")
+        return b"%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n" % (method.encode(), path, kind.encode(), len(body)) + body
+
+    def messages(self):
+        """What a client sends to the MCP server, as bytes."""
+        r = self.r
+        out = [json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x", "version": "1"}}}).encode()] if r.random() < 0.9 else []
+        for i in range(r.choice([1, 5, 20])):
+            m = {"jsonrpc": "2.0", "id": r.choice([i, str(i), None, 1.5, [], -1]), "method": r.choice(MCP[2:3] * 9 + MCP)}
+            m["params"] = {"name": r.choice(TOOLS), "arguments": {"url": "http://127.0.0.1:%d/p/%d" % (PORT, r.randint(0, 9999)), **self.options()}} if r.random() < 0.8 else self.worth()
+            out.append(self.damaged(json.dumps(m, ensure_ascii=r.random() < 0.5)))
+        return b"\n".join(out) + b"\n"
+
 
 async def serve(reader, writer):
     try:
@@ -213,9 +283,54 @@ def start():
 ENV = {**os.environ, "FIRECRAWL_CLOUD": "off", "FIRECRAWL_API_KEY": "", "NO_PROXY": "*"}
 
 
-def run(args, limit):
+class Server:
+    """`fcb serve`. With `cloud`, what it doesn't do itself goes to a Cloud that knows nothing."""
+
+    def __init__(self, fcb, cloud):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.err = tempfile.TemporaryFile()
+        env = {**ENV, "FIRECRAWL_CLOUD": "auto", "FIRECRAWL_API_KEY": "fc-x", "FIRECRAWL_API_URL": "http://127.0.0.1:%d" % PORT} if cloud else ENV
+        self.p = subprocess.Popen([fcb, "serve", "--port", str(self.port), "--allow-private"], env=env, stdout=subprocess.DEVNULL, stderr=self.err)
+        self.ids = []
+        for _ in range(100):
+            try:
+                self.ask(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                return
+            except OSError:
+                time.sleep(0.05)
+
+    def ask(self, request):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=20) as s:
+            s.sendall(request)
+            got = b""
+            while part := s.recv(65536):
+                got += part
+        return got
+
+    def try_out(self, seed):
+        """What went wrong with this request, or ""."""
+        p = Page("call %d" % seed)
+        try:
+            got = self.ask(p.call(self.ids))
+            made = re.search(rb'"id":"([0-9a-f-]{36})"', got)
+            if made:
+                self.ids = [*self.ids[-9:], made[1].decode()]
+        except TimeoutError:
+            return "no answer in 20 seconds"
+        except OSError:
+            pass
+        if self.p.poll() is None:
+            return ""
+        self.err.seek(0)
+        says = self.err.read().decode("utf-8", "replace")
+        return next((l for l in says.splitlines() if "trap" in l), "exit %s" % self.p.returncode)
+
+
+def run(args, limit, said=None):
     try:
-        r = subprocess.run(args, capture_output=True, timeout=limit, env=ENV)
+        r = subprocess.run(args, input=said, capture_output=True, timeout=limit, env=ENV)
         return r.returncode, r.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
         return "too slow", ""
@@ -223,6 +338,10 @@ def run(args, limit):
 
 def bad(code):
     return code not in (0, 1)
+
+
+def trap(code, err):
+    return "exit %s: %s" % (code, next((l for l in err.splitlines() if "trap" in l), ""))
 
 
 def scrape(fcb, seeds):
@@ -253,28 +372,42 @@ if __name__ == "__main__":
         sys.stdout.buffer.write(p.answer(p.coded(p.html())))
         sys.exit()
     start()
-    end, seed, sites, found = time.time() + o.seconds, o.first, o.first, 0
+    end, seed, sites, calls, found = time.time() + o.seconds, o.first, o.first, o.first, 0
     seen = set()
+
+    def report(what, where):
+        global found
+        if where not in seen:
+            seen.add(where)
+            found += 1
+            print("%s: %s" % (what, where), flush=True)
+
+    servers = [Server(o.fcb, False), Server(o.fcb, True)]
     while time.time() < end and found < 8:
         seeds = list(range(seed, seed + 200))
         seed += 200
         code, err = scrape(o.fcb, seeds)
         if bad(code):
             s, code2, err2 = culprit(o.fcb, seeds)
-            where = next((l for l in (err2 or err).splitlines() if "trap" in l), str(code))
-            if where not in seen:
-                seen.add(where)
-                found += 1
-                print("page %s: exit %s: %s" % (s, code2 or code, where), flush=True)
+            report("page %s" % s, trap(code2 or code, err2 or err))
         for _ in range(6):
             SITE["seed"] = sites
             code, err = run([o.fcb, *random.Random(sites).choice([["crawl", "http://127.0.0.1:%d/s/%d/" % (SITE["port"], sites), "--limit", "12", "--timeout", "3000"], ["map", "http://127.0.0.1:%d/s/%d/" % (SITE["port"], sites)]])], 60)
             if bad(code):
-                where = next((l for l in err.splitlines() if "trap" in l), str(code))
-                if where not in seen:
-                    seen.add(where)
-                    found += 1
-                    print("site %d: exit %s: %s" % (sites, code, where), flush=True)
+                report("site %d" % sites, trap(code, err))
             sites += 1
-    print("%d pages and %d sites, %d ways to break it" % (seed - o.first, sites - o.first, found))
+        for _ in range(100):
+            i = calls % 2
+            wrong = servers[i].try_out(calls)
+            if wrong:
+                report("call %d" % calls, wrong)
+                servers[i].p.kill()
+                servers[i] = Server(o.fcb, i == 1)
+            calls += 1
+        code, err = run([o.fcb, "mcp"], 60, Page("mcp %d" % seed).messages())
+        if bad(code):
+            report("mcp %d" % seed, trap(code, err))
+    for s in servers:
+        s.p.kill()
+    print("%d pages, %d sites and %d calls, %d ways to break it" % (seed - o.first, sites - o.first, calls - o.first, found))
     sys.exit(1 if found else 0)
