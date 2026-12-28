@@ -12,6 +12,7 @@ priv layer FakeCloud: Host needs { Asked } {
         fcb.api.Reply { body: ": hello\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\ndata: \"result\":{\"content\":[{\"type\":\"text\",\"text\":\"x\"}],\"structuredContent\":{\"id\":\"s1\",\"web\":[{\"url\":\"https://a.com\",\"markdown\":$long},{\"markdown\":\"short\"},{\"markdown\":$long}]}}}\n\n" }
     }
     fn parse(_path: str, _content_type: str, _options: str) -> fcb.api.Reply { fcb.api.Reply {} }
+    fn end(_code: u8) {}
     fn is_private(url: str) -> bool {
         Asked.note("lookup $url")
         for p in ["localhost", "192.168.", "10.0.", "[::1]", "intra.example"] { if url.contains(p) { return true } }

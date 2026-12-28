@@ -15,7 +15,7 @@ priv fn cloud_for_tools(cfg: CloudCfg) -> (fcb.mcp.Cloud, str) needs { std.sys.E
     (if cfg.key.len() > 0 { fcb.mcp.Cloud.Account } else { fcb.mcp.Cloud.Open }, "")
 }
 
-priv layer ForTools(cfg: CloudCfg, cloud: fcb.mcp.Cloud): fcb.mcp.Host needs { Web, http.HostLookup, std.sys.Fs, std.tasks.Tasks } {
+priv layer ForTools(cfg: CloudCfg, cloud: fcb.mcp.Cloud): fcb.mcp.Host needs { Web, http.HostLookup, std.sys.Fs, std.tasks.Tasks, std.sys.Process } {
     let crawls: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> = std.sync.Shared.new_mutex<Vec<(str, str)>>([])
 
     fn call(r: fcb.api.Request) -> fcb.api.Reply { standin(r, cfg, crawls) }
@@ -23,6 +23,7 @@ priv layer ForTools(cfg: CloudCfg, cloud: fcb.mcp.Cloud): fcb.mcp.Host needs { W
     fn cloud_tool(message: str) -> fcb.api.Reply { hosted(message, cfg) }
     fn parse(path: str, content_type: str, options: str) -> fcb.api.Reply { parse_file(path, content_type, options) }
     fn is_private(url: str) -> bool { is_private_url(url) }
+    fn end(code: u8) { std.sys.Process.exit(code) }
 }
 
 priv fn failed_reply(status: u16, code: str, error: str) -> fcb.api.Reply {
@@ -106,29 +107,16 @@ priv fn query_value(query: str, key: str) -> str {
 }
 
 /// `fcb mcp`. `max_bytes` 0 means answers of any size.
-priv fn cmd_mcp(max_bytes: u64) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn cmd_mcp(max_bytes: u64) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
     let cfg = cloud_cfg()
     let (cloud, note) = cloud_for_tools(cfg)
     if note.len() > 0 { std.sys.Stdio.eprintln("fcb mcp: $note") }
     provide { ForTools(cfg, cloud) } { fcb.mcp.serve(fcb.mcp.ServeOptions { version: VERSION, max_bytes }) }
 }
 
-/// This program's path: from the system, or from how it was started.
-priv fn own_path() -> str needs { std.sys.Fs, std.sys.Env } {
-    let real = std.sys.Fs.resolve("/proc/self/exe") ?? ""
-    if real.len() > 0 { return real }
-    let started = if std.os.argv0_bytes() is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "fcb" }
-    if started.contains("/") { return std.sys.Fs.resolve(started) ?? started }
-    for dir in std.path.split_paths(env_or("PATH", "")) {
-        let at = std.path.join(dir, started)
-        if std.sys.Fs.exists(at) ?? false { return at }
-    }
-    started
-}
-
 /// `fcb init`.
-priv fn cmd_init(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn cmd_init(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let rest: Vec<str> = []
     for i in 1..argv.len() { rest.push(argv[i].clone()) }
-    fcb.mcp.init(VERSION, own_path(), rest)
+    fcb.mcp.init(VERSION, std.sys.Process.self_path() ?? "fcb", rest)
 }

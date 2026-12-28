@@ -15,4 +15,7 @@ pub shareable service Host {
     fn parse(path: str, content_type: str, options: str) -> fcb.api.Reply;
     /// Whether only this machine or its network knows the host of `url`.
     fn is_private(url: str) -> bool;
+    /// Every answer is written: ends the program, so that no fetch that nobody waits for holds it up.
+    /// A host that returns gets the exit code from `serve`, once the last fetch is over.
+    fn end(code: u8);
 }

@@ -40,6 +40,8 @@ priv shareable service Calls {
     fn stopped(call: u64) -> bool;
     fn close(call: u64);
     fn count() -> u64;
+    /// How many calls the client still wants an answer to.
+    fn wanted() -> u64;
 }
 
 priv struct CallTable {
@@ -62,6 +64,7 @@ priv layer OpenCalls(): Calls {
     fn stopped(call: u64) -> bool { std.sync.Shared.with_mutex(table) { t => { for o in t.open { if o.call == call { return o.stopped } }; true } } }
     fn close(call: u64) { std.sync.Shared.with_mutex(table) { mut t => for i in 0..t.open.len() { if t.open[i].call == call { let _ = t.open.remove(i) ?? Open { call, id: "" }; return } } } }
     fn count() -> u64 { std.sync.Shared.with_mutex(table) { t => t.open.len() } }
+    fn wanted() -> u64 { std.sync.Shared.with_mutex(table) { t => { let n: u64 = 0; for o in t.open { if !o.stopped { n += 1 } }; n } } }
 }
 
 /// Reports to the client under `token`.
@@ -216,12 +219,13 @@ priv fn session(s: Server, out: std.sync.Channel<str>, work: std.sync.Channel<Wo
             }
         }
         let since = std.sys.Clock.now()
-        while Calls.count() > 0 && std.sys.Clock.now() - since < LAST_CALLS_NS { std.sys.Clock.sleep(std.time.millis(5)) }
+        while Calls.wanted() > 0 && std.sys.Clock.now() - since < LAST_CALLS_NS { std.sys.Clock.sleep(std.time.millis(5)) }
         Calls.stop_all()
         std.sync.Channel.close(work)
         std.sync.Channel.close(bell)
         std.sync.Channel.close(out)
         std.tasks.Task.join_ok(move writer)
+        Host.end(code)
         std.tasks.scope_token().cancel()
         for w in move workers { let _ = std.tasks.Task.join(move w) }
     }

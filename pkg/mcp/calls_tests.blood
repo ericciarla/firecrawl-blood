@@ -46,6 +46,7 @@ priv layer FakeApi: Host needs { Asked } {
         fcb.api.Reply { body: "{\"success\":true,\"data\":{\"markdown\":${std.json.encode("$content_type ${lines(5000)}")}}}" }
     }
     fn is_private(url: str) -> bool { url.contains("localhost") }
+    fn end(_code: u8) {}
 }
 
 priv fn fake_scrape(v: std.json.Value) -> fcb.api.Reply {
