@@ -96,3 +96,63 @@ test "without a key the answer says where fcb takes one" {
         assert !fine.contains("FIRECRAWL_API_KEY")
     }
 }
+
+/// A result the way the hosted server sends a long one: a preview, and `answer` in a file.
+priv fn as_file(answer: str, more: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":\"This text is only a preview\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"firecrawl://results/firecrawl_search-1.json\",\"mimeType\":\"application/json\",\"blob\":\"${std.enc.base64_str(std.bytes.of_str(answer).view_of(), .Standard)}\"}}$more],\"structuredContent\":{\"preview\":true,\"rows_shown\":0}}"
+}
+
+test "a long answer comes out of its file, and is cut like any other" {
+    let page = std.json.encode(lines(5000))
+    let v = fit_result(unpacked(std.json.Value.parse(as_file("{\"id\":\"s1\",\"web\":[{\"url\":\"https://a.com/é\",\"markdown\":$page}]}", ""))?), 40_000)
+    let s = v.get("structuredContent")?
+    assert s.get_view("preview") is .None && text_at(s, "id") == "s1"
+    let web = items_of(s.get("web")?)
+    assert text_at(web[0], "url") == "https://a.com/é" && text_at(web[0], "markdown").contains("... [cut here: ")
+    assert pretty(s).len() <= 40_000 && pretty(s).len() > 30_000
+    let content = items_of(v.get("content")?)
+    assert content.len() == 1 && text_at(content[0], "text") == s.encode()
+}
+
+test "a long text comes out of its file as text" {
+    let v = unpacked(std.json.Value.parse(as_file("{\"text\":\"one\\ntwo\"}", ""))?)
+    assert v.encode() == r#"{"content":[{"type":"text","text":"one\ntwo"}]}"#
+}
+
+test "images stay whole, and a file that cannot be read stays as it came" {
+    let image = "A".repeat(60_000)
+    let picture = ",{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$image\"}"
+    let v = fit_result(unpacked(std.json.Value.parse(as_file("{\"a\":${std.json.encode(lines(5000))}}", picture))?), 40_000)
+    let content = items_of(v.get("content")?)
+    assert content.len() == 2 && text_at(content[0], "text").contains("[cut here: ") && text_at(content[1], "data") == image
+    let plain = fit_result(std.json.Value.parse("{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(lines(5000))}}$picture]}")?, 40_000)
+    let blocks = items_of(plain.get("content")?)
+    assert blocks.len() == 2 && text_at(blocks[0], "text").contains("[cut here: ") && text_at(blocks[1], "data") == image
+    let odd = std.json.Value.parse(r#"{"content":[{"type":"text","text":"p"},{"type":"resource","resource":{"uri":"firecrawl://results/x.json","mimeType":"application/json","blob":"%%%"}}],"structuredContent":{"preview":true}}"#)?
+    assert unpacked(odd.clone()).encode() == odd.encode()
+    let other = std.json.Value.parse(r#"{"content":[{"type":"resource","resource":{"uri":"https://a.com/x.json","mimeType":"application/json","blob":"e30="}}]}"#)?
+    assert unpacked(other.clone()).encode() == other.encode()
+}
+
+test "a long answer keeps its addresses and the text of its pages, not their metadata" {
+    let address = "https://a.com/${"p".repeat(900)}"
+    let page = "{\"url\":\"$address\",\"markdown\":${std.json.encode(lines(2000))},\"metadata\":{\"jsonLd\":[\"${"x ".repeat(9000)}\"],\"title\":\"T\",\"sourceURL\":\"$address\"}}"
+    let v = fit_result(std.json.Value.parse("{\"structuredContent\":{\"warning\":\"First.\",\"web\":[$page,$page,$page]}}")?, 40_000)
+    let s = v.get("structuredContent")?
+    assert pretty(s).len() <= 40_000 && pretty(s).len() > 30_000
+    assert text_at(s, "warning").starts_with("First. This answer was too long")
+    for w in items_of(s.get("web")?) {
+        assert text_at(w, "url") == address && text_at(w, "markdown").len() > 9000
+        assert w.get("metadata")?.encode() == "{\"title\":\"T\",\"sourceURL\":\"$address\"}"
+    }
+}
+
+test "answers of the Cloud are not held to a schema" {
+    for cloud in [Cloud.Account, Cloud.Open] {
+        for t in items_of(std.json.Value.parse(tool_list(cloud))?.get("tools")?) {
+            let place = if tool_index(text_at(t, "name")) is .Some(i) { TOOLS[i].place } else { Place.Account }
+            assert (t.get_view("outputSchema") is .Some(_)) == (place == Place.Here)
+            assert t.get_view("outputSchema") is .None || t.get("outputSchema")?.get_view("additionalProperties") is .None
+        }
+    }
+}
