@@ -18,3 +18,14 @@ test "--browser takes what Local's does, and nothing else" {
     }
     assert wrong == []
 }
+
+test "--tls12 and --no-tls12 are for the commands that read sites, and the last one counts" {
+    let wrong: Vec<str> = []
+    for (cmd, fits) in [("scrape", true), ("crawl", true), ("map", true), ("serve", true), ("mcp", true), ("search", false), ("login", false), ("data", false)] {
+        let on = parse_args([cmd.clone(), "--tls12"])
+        let off = parse_args(["--tls12", cmd.clone(), "--no-tls12"])
+        if !on.tls12 || off.tls12 || (on.idle_flags().len() == 0) != fits { wrong.push(cmd.clone()) }
+    }
+    assert wrong == []
+    assert parse_args(["scrape"]).tls12 == TLS12_BY_DEFAULT
+}

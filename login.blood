@@ -7,7 +7,8 @@ pub struct Saved {
     pub base: str = ""
 }
 
-/// The program's way to Firecrawl's cloud, apart from its way to sites.
+/// The program's way to Firecrawl's cloud, apart from its way to sites. Requests that may hold the
+/// API key go over TLS 1.3 or not at all.
 pub shareable service Uplink {
     /// Does not follow redirects.
     fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError };
@@ -20,7 +21,7 @@ pub shareable service Uplink {
 /// (`shut`): whoever set FIRECRAWL_API_URL chose it.
 pub layer ToCloud(path: str, shut: bool): Uplink needs { Web, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
-        if !shut || !is_private_url(req.url) { return Web.send(req, false)? }
+        if !shut || !is_private_url(req.url) { return Web.send(req, true)? }
         provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } { http.Client.execute(req)? }
     }
     fn saved() -> Saved {

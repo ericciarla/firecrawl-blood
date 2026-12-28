@@ -31,6 +31,9 @@ on Firecrawl cloud:
 scrape, crawl, map and mcp reach this machine and its network unless --public-only is given;
 serve does not unless --allow-private is. --user-agent TEXT replaces fcb's own.
 
+--tls12 makes these five read sites without TLS 1.3 over TLS 1.2, and --no-tls12 keeps them from it.
+That client was written by hand and has not been audited.
+
 Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried through
 Firecrawl cloud, as Firecrawl Local does, and serve passes the parts of the API on that run there.
 FIRECRAWL_CLOUD=search keeps that to searches, and FIRECRAWL_CLOUD=off sends nothing. Your account
@@ -298,9 +301,9 @@ pub fn main() -> u8 {
         let built_in = std.os.target() is .MacOs && own_roots.len() == 0 && env_or("FCB_KEYCHAIN", "") != "1"
         let login = login_path()
         try {
-            provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, RootsIn(own_roots), http.Client.Reactor(cfg), Direct, Tls12Sites(open), OrOlder, Patient } {
+            provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, RootsIn(own_roots), http.Client.Reactor(cfg), Direct, Tls12Sites(open), OrOlder(a.tls12), Patient } {
                 if !built_in { return provide { ToCloud(login, !open) } { run_as(a) } }
-                provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter, OlderOrOuter(open), OrOlder, Patient, ToCloud(login, !open) } { run_as(a) }
+                provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter, OlderOrOuter(open), OrOlder(a.tls12), Patient, ToCloud(login, !open) } { run_as(a) }
             }
         } catch {
             e => { std.sys.Stdio.eprintln("cannot set up host lookups: ${std.text.show(e)}"); 1 }

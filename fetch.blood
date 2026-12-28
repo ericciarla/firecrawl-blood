@@ -140,6 +140,7 @@ pub fn fault_of(e: http.ClientError) -> api.Fault {
             http.RequestError.Timeout { .. } => api.Fault { code: "SCRAPE_TIMEOUT", error: "The scrape timed out." },
             http.RequestError.PrivateAddress { host, .. } => api.Fault { code: "BLOCKED_TARGET", error: "$host is an address this program does not go to: a private one while those are off, a link-local or a metadata one." },
             http.RequestError.InvalidUrl { .. } => api.Fault { code: "BAD_REQUEST", error: std.text.show(e) },
+            http.RequestError.Tls { detail, .. } if detail == NEEDS_12 => api.Fault { code: "FETCH_FAILED", error: "$detail." },
             http.RequestError.Tls { kind: http.TlsErrorKind.Handshake | http.TlsErrorKind.Closed, detail } if detail.starts_with("over TLS 1.2") => api.Fault { code: "FETCH_FAILED", error: "The site took neither a TLS 1.3 nor a TLS 1.2 connection: $detail." },
             _ => api.Fault { code: "FETCH_FAILED", error: std.text.show(e) },
         },
@@ -195,32 +196,29 @@ pub layer Guarded: http.HostLookup needs { http.HostLookup, std.sys.Clock, std.s
     }
 }
 
-/// The program's way out to the network. `follow` takes up to 10 redirects.
+/// The program's way out to the network. It does not follow redirects. `strict` keeps the request to
+/// TLS 1.3, whatever the site asks for.
 pub shareable service Web {
-    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError };
-}
-
-priv fn send_direct(req: http.ClientRequest, follow: bool) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
-    if follow { http.execute_with_redirects(req, http.RedirectConfig { allow_https_downgrade: true })? } else { http.Client.execute(req)? }
+    fn send(req: http.ClientRequest, strict: bool) -> http.ClientResponse fails { http.ClientError };
 }
 
 /// Sends through the ambient client.
 pub layer Direct: Web needs { http.Client } {
-    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } { send_direct(req, follow)? }
+    fn send(req: http.ClientRequest, _strict: bool) -> http.ClientResponse fails { http.ClientError } { http.Client.execute(req)? }
 }
 
 /// Tries once more, a moment later, when the connection itself failed: refused, reset, or its name
 /// not found. Such things are often over by then. What may have arrived is not sent twice unless
 /// that changes nothing.
 pub layer Patient: Web needs { Web, std.sys.Clock } {
-    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } {
+    fn send(req: http.ClientRequest, strict: bool) -> http.ClientResponse fails { http.ClientError } {
         let deadline = deadline_in(req.timeout.total_ms)
-        let e = try { return Web.send(req, follow)? } catch { e => e }
+        let e = try { return Web.send(req, strict)? } catch { e => e }
         if gave_up_waiting(e) || !e.is_retryable() || ms_until(deadline) <= AGAIN_AFTER_MS { fail e }
         std.sys.Clock.sleep(std.time.millis(AGAIN_AFTER_MS.to_i64()))
         let again = req.clone()
         again.timeout = within(ms_until(deadline))
-        Web.send(again, follow)?
+        Web.send(again, strict)?
     }
 }
 
@@ -237,20 +235,20 @@ priv fn gave_up_waiting(e: http.ClientError) -> bool {
 /// Sends as `agent` what would have gone out under this program's own name. A User-Agent among the
 /// headers of a scrape stays.
 pub layer CalledBy(agent: str): Web needs { Web } {
-    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } {
-        if (req.headers.get("User-Agent") ?? "") != UA { return Web.send(req, follow)? }
+    fn send(req: http.ClientRequest, strict: bool) -> http.ClientResponse fails { http.ClientError } {
+        if (req.headers.get("User-Agent") ?? "") != UA { return Web.send(req, strict)? }
         let r = req.clone()
         r.headers.set("User-Agent", agent) catch { err => fail refused(req.url, .InvalidHeader { err }) }
-        Web.send(r, follow)?
+        Web.send(r, strict)?
     }
 }
 
 /// Sends through the ambient client, then through the outer `Web` when a site's certificate comes
 /// from an authority this client does not know, such as a company proxy's.
 pub layer OrOuter: Web needs { http.Client, Web } {
-    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } {
-        send_direct(req, follow) catch {
-            http.ClientError.Request { kind: http.RequestError.Tls { kind: .UnknownCa, .. }, .. } => Web.send(req, follow)?,
+    fn send(req: http.ClientRequest, strict: bool) -> http.ClientResponse fails { http.ClientError } {
+        http.Client.execute(req) catch {
+            http.ClientError.Request { kind: http.RequestError.Tls { kind: .UnknownCa, .. }, .. } => Web.send(req, strict)?,
             e => fail e,
         }
     }

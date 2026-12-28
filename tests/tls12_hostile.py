@@ -3,7 +3,7 @@
 
 Loopback only. Needs `openssl` to make a certificate authority of its own, which SSL_CERT_FILE names.
 """
-import concurrent.futures, gzip, json, os, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time
+import concurrent.futures, gzip, json, os, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.request
 
 FCB = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./fcb")
 DIR = tempfile.mkdtemp()
@@ -63,10 +63,11 @@ def head(c):
 
 
 class Site:
-    """`talk(connection, request)` answers once the handshake is over; `raw(socket, n)` takes the n-th connection as it comes and may keep it."""
+    """`talk(connection, request)` answers once the handshake is over; `raw(socket, n)` takes the n-th connection as it comes and may keep it.
+    `ctx` may be a function of n. A site that `stays` takes more than one request on a connection."""
 
-    def __init__(self, talk=None, ctx=None, raw=None):
-        self.talk, self.ctx, self.raw = talk, ctx or context(), raw
+    def __init__(self, talk=None, ctx=None, raw=None, stays=False):
+        self.talk, self.ctx, self.raw, self.stays = talk, ctx or context(), raw, stays
         self.greeted, self.spoke, self.asked = 0, [], []
         self.s = socket.create_server(("127.0.0.1", 0), backlog=256)
         self.port = self.s.getsockname()[1]
@@ -83,11 +84,14 @@ class Site:
         try:
             if self.raw and self.raw(c, n):
                 return
-            with self.ctx.wrap_socket(c, server_side=True) as t:
+            ctx = self.ctx(n) if callable(self.ctx) else self.ctx
+            with ctx.wrap_socket(c, server_side=True) as t:
                 self.spoke.append(t.version())
-                request = head(t)
-                self.asked.append(request)
-                self.talk(t, request)
+                while request := head(t):
+                    self.asked.append(request)
+                    self.talk(t, request)
+                    if not self.stays:
+                        break
         except OSError:
             pass
         finally:
@@ -114,6 +118,8 @@ def says(*parts, goodbye=True):
 
 
 def run(*args, env={}, timeout=40):
+    if "--no-tls12" not in args:
+        args = (*args, "--tls12")
     try:
         return subprocess.run([FCB, *args], capture_output=True, encoding="utf-8", errors="replace", env=ENV | env, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -214,17 +220,24 @@ def record(kind, body, version=b"\x03\x03"):
 
 
 def meddling():
-    # Somebody in the middle breaks the first greeting of a site that can do TLS 1.3.
-    def break_first(c, n):
-        if n > 1:
-            return False
-        c.recv(65536)
-        c.sendall(record(21, b"\x02\x46"))
-        c.close()
-        return True
-    s = Site(says(page(HELLO)), context(newest=ssl.TLSVersion.TLSv1_3), raw=break_first)
+    # Somebody in the middle breaks greetings for TLS 1.3, which name it in an extension.
+    def meddler(times):
+        def raw(c, _n):
+            hello = c.recv(65536, socket.MSG_PEEK)
+            if b"\x00\x2b\x00" not in hello or not times:
+                return False
+            times.pop()
+            c.recv(65536)
+            c.sendall(record(21, b"\x02\x46"))
+            c.close()
+            return True
+        return raw
+    s = Site(says(page(HELLO)), context(newest=ssl.TLSVersion.TLSv1_3), raw=meddler([1]))
     a = scrape(s)
-    check("meddling: a site that can do TLS 1.3 is not talked down to 1.2", a["success"] is False and not s.asked, (a, s.spoke))
+    check("meddling: one broken greeting does not keep a site from TLS 1.3", text(a) == "hello there" and s.spoke == ["TLSv1.3"], (a, s.spoke))
+    s = Site(says(page(HELLO)), context(newest=ssl.TLSVersion.TLSv1_3), raw=meddler([1] * 1000))
+    a = scrape(s)
+    check("meddling: a site that can do TLS 1.3 is never talked down to 1.2", a["success"] is False and not s.asked and s.greeted < 25, (a, s.spoke, s.greeted))
 
     def always(reply):
         def raw(c, _n):
@@ -270,22 +283,75 @@ def crawls():
         path = request.split()[1].decode()
         body = HELLO + "".join(f'<a href="/p{i}">{i}</a>' for i in range(20)) if path[:2] in ("/", "/p") else "no"
         c.sendall(page(body, "", "200 OK" if path == "/" or path[:2] == "/p" else "404 Not Found"))
-    s = Site(talk)
-    r = json.loads(run("crawl", s.url + "/", "--limit", "15").stdout)
-    check("crawls: every page is read", r.get("total") == 15 and all("hello there" in p["markdown"] for p in r["data"]), str(r)[:300])
-    extra = s.greeted - len(s.asked)
-    check("crawls: the site is not asked for TLS 1.3 each time", extra <= 4, (s.greeted, len(s.asked)))
+    def crawl(name, **how):
+        s = Site(talk, **how)
+        r = json.loads(run("crawl", s.url + "/", "--limit", "20").stdout)
+        check(f"crawls: every page is read{name}", r.get("total") == 20 and all("hello there" in p["markdown"] for p in r["data"]), str(r)[:300])
+        return s
+    s = crawl("")
+    check("crawls: the site is not asked for TLS 1.3 each time", s.greeted - len(s.asked) <= 4, (s.greeted, len(s.asked)))
+    s = crawl(" over connections that stay", stays=True)
+    check("crawls: a connection that stays is used again", len(s.spoke) <= 10 and len(s.asked) >= 20, (s.greeted, len(s.spoke), len(s.asked)))
+    old, new = context(), context(newest=ssl.TLSVersion.TLSv1_3)
+    s = crawl(" when servers with TLS 1.3 and without it take turns", ctx=lambda n: (old, new)[n % 2])
+    s = crawl(" when it is all but one of them", ctx=lambda n: (old, new, new)[n % 3])
     moved = Site(lambda c, _r: c.sendall(page("", f"Location: {s.url}/p1\r\n", "302 Found")))
     a = scrape(moved)
     check("crawls: a redirect from one such site to another", "hello there" in text(a) and a["data"]["metadata"]["url"] == s.url + "/p1", a)
     a = scrape(s, "--public-only")
     check("crawls: --public-only still refuses", a.get("code") == "BLOCKED_TARGET", a)
+    s = Site(lambda c, r: c.sendall(page(HELLO) + b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong"), stays=True)
+    lines = run("scrape", s.url + "/1", s.url + "/2", s.url + "/3", "--concurrency", "1").stdout
+    check("crawls: what is left over is not the next answer", lines.count("hello there") == 3 and "wrong" not in lines, lines)
     s = Site(lambda c, r: c.sendall(page(HELLO)))
     scrape(s, "--header", "X-Mine: yes")
     check("crawls: the request is a browser's, with your header", b"X-Mine: yes" in s.asked[0] and b"Accept-Encoding: gzip" in s.asked[0] and s.asked[0].count(b"Host:") == 1 and s.asked[0].startswith(b"GET / HTTP/1.1\r\n"), s.asked)
     s = Site(lambda c, r: c.sendall(page(HELLO)), context(alpn=["h2"]))
     a = scrape(s)
     check("crawls: a site that only offers HTTP/2 ends in an answer or an error", a["success"] is not None, a)
+
+
+def served(url, *flags):
+    """What `fcb serve` answers for a scrape of `url`."""
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    p = subprocess.Popen([FCB, "serve", "--port", str(port), "--allow-private", *flags], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ask = urllib.request.Request(f"http://127.0.0.1:{port}/v2/scrape", json.dumps({"url": url}).encode(), {"Content-Type": "application/json"})
+    try:
+        for _ in range(100):
+            try:
+                return json.load(urllib.request.urlopen(ask, timeout=30))
+            except urllib.error.HTTPError as e:
+                return json.load(e)
+            except OSError:
+                time.sleep(0.1)
+        return {}
+    finally:
+        p.kill()
+        p.wait()
+
+
+def keys():
+    """A Firecrawl key goes out over TLS 1.3 or not at all."""
+    # Off, the switch keeps a site that would do TLS 1.2 from being asked.
+    s = Site(lambda c, _r: c.sendall(page(HELLO)))
+    a = scrape(s, "--no-tls12")
+    check("keys: --no-tls12 asks nothing over TLS 1.2", a["success"] is False and "--tls12" in a["error"] and not s.spoke and not s.asked, (a, s.spoke))
+    for switch, wanted in (("--tls12", True), ("--no-tls12", False)):
+        s = Site(lambda c, _r: c.sendall(page(HELLO)))
+        check(f"keys: serve {switch} reads it: {wanted}", served(s.url, switch).get("success") is wanted and bool(s.asked) is wanted, s.spoke)
+        s = Site(lambda c, _r: c.sendall(page(HELLO)))
+        calls = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}},
+                 {"method": "notifications/initialized"}, {"id": 2, "method": "tools/call", "params": {"name": "firecrawl_scrape", "arguments": {"url": s.url}}}]
+        said = subprocess.run([FCB, "mcp", switch], input="".join(json.dumps({"jsonrpc": "2.0"} | c) + "\n" for c in calls), capture_output=True, encoding="utf-8", env=ENV, timeout=40).stdout
+        check(f"keys: mcp {switch} reads it: {wanted}", ("hello there" in said) is wanted and '"id":2' in said.replace(" ", "") and bool(s.asked) is wanted, said[-300:])
+    for name, newest, wanted in (("only TLS 1.2", ssl.TLSVersion.TLSv1_2, False), ("TLS 1.3", ssl.TLSVersion.TLSv1_3, True)):
+        cloud = Site(lambda c, _r: c.sendall(page('{"success":true,"data":{"web":[],"markdown":"from the cloud"}}')), context(newest=newest))
+        env = {"FIRECRAWL_CLOUD": "auto", "FIRECRAWL_API_URL": cloud.url, "FIRECRAWL_API_KEY": "fc-secret"}
+        for args in (["search", "words"], ["find-tools", "words"], ["data", "a", "b"], ["scrape", "https://nosuchhost.example.com/"], ["login", "--no-browser"]):
+            run(*args, env=env, timeout=8 if args[0] == "login" else 40)
+        got = b"fc-secret" in b"".join(cloud.asked)
+        check(f"keys: a Cloud with {name} {'gets' if wanted else 'never gets'} it", got == wanted and bool(cloud.asked) == wanted, (cloud.greeted, cloud.asked[:1]))
 
 
 def crowd():
@@ -312,7 +378,7 @@ certificate("other", "ca", "DNS:elsewhere.example")
 certificate("past", "ca", "DNS:localhost", dates=("20240101000000Z", "20240201000000Z"))
 certificate("early", "ca", "DNS:localhost", dates=("20900101000000Z", "20910101000000Z"))
 with concurrent.futures.ThreadPoolExecutor(8) as pool:
-    for job in [pool.submit(f) for f in (answers, sizes, certificates, ciphers, meddling, deadlines, crawls, crowd)]:
+    for job in [pool.submit(f) for f in (answers, sizes, certificates, ciphers, meddling, deadlines, crawls, keys, crowd)]:
         job.result()
 shutil.rmtree(DIR, ignore_errors=True)
 print(f"{sum(results)} of {len(results)}")

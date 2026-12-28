@@ -13,7 +13,7 @@ fcb now does most of what Firecrawl Local does: the whole local part of the Fire
 - Scrapes return HTML, the page's own HTML and its links besides Markdown (`--format`), take the elements you name (`--include-tags`, `--exclude-tags`), send your headers (`--header`), and read several URLs side by side.
 - Much more metadata: every meta tag, the language, icon, author and canonical address, headings and JSON-LD.
 - `crawl --include` and `--exclude` filter addresses with regular expressions, and `--delay` sets the seconds between pages.
-- Sites that can't do TLS 1.3 are read over TLS 1.2.
+- A TLS 1.2 client for sites that can't do TLS 1.3, which `--tls12` and `--no-tls12` turn on and off. It is hand-written and has not been audited.
 - `SSL_CERT_FILE` names a file of certificates to trust instead of the system's, such as a company proxy's.
 - An option or a format that fcb can't honour is named in a warning. Before, it was ignored without a word.
 

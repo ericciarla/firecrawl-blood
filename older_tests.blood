@@ -4,7 +4,7 @@ namespace fcb
 priv fn tried(asks: Vec<http.ClientRequest>, newer: Option<http.RequestError>, older: Option<http.RequestError>) -> str needs { std.sys.Clock } {
     let asked: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex<str>(move asked)
-    provide { Says("3", newer, asked), SaysOlder("2", older, asked), OrOlder } {
+    provide { Says("3", newer, asked), SaysOlder("2", older, asked), OrOlder(true) } {
         for r in asks { std.sync.Shared.with_mutex<str, ()>(asked, |mut s: str| { s.push(" ") }); let _ = answer(r) }
     }
     std.sync.Shared.with_mutex<str, str>(asked, |mut s: str| -> str { s.clone() })
@@ -116,4 +116,29 @@ test "an answer over TLS 1.2 is read alike, however it is cut up" {
         }
     }
     assert wrong == []
+}
+
+test "with TLS 1.2 off nothing is sent over it, and the error says how to turn it on" {
+    let asked: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex<str>(move asked)
+    let no_13 = http.RequestError.Tls { kind: .Handshake, detail: "Error.Alert { code: 70, at: Phase.ServerHello }" }
+    let expired = http.RequestError.Tls { kind: .Expired, detail: "at: Phase.Certificate" }
+    provide { std.sys.Host } {
+        let of_old = provide { Says("3", .Some(no_13), asked), SaysOlder("2", .None, asked), OrOlder(false) } { try { Web.send(request("https://e.com/", 5000), false)? } }
+        let of_expired = provide { Says("3", .Some(expired), asked), SaysOlder("2", .None, asked), OrOlder(false) } { try { Web.send(request("https://e.com/", 5000), false)? } }
+        assert of_old is .Err(e) && fault_of(e).error == "The site did not take a TLS 1.3 connection. --tls12 tries TLS 1.2 as well."
+        assert of_expired is .Err(e) && !fault_of(e).error.contains("tls12")
+    }
+    assert std.sync.Shared.with_mutex<str, str>(asked, |mut s: str| -> str { s.clone() }) == "33"
+}
+
+test "what may hold a Firecrawl key stays with TLS 1.3" {
+    let asked: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex<str>(move asked)
+    let no_13 = http.RequestError.Tls { kind: .Handshake, detail: "Error.Alert { code: 70, at: Phase.ServerHello }" }
+    provide { std.sys.Host, Says("3", .Some(no_13), asked), SaysOlder("2", .None, asked), OrOlder(true) } {
+        let r = try { Web.send(request("https://api.e.com/", 5000), true)? }
+        assert r is .Err(_)
+    }
+    assert std.sync.Shared.with_mutex<str, str>(asked, |mut s: str| -> str { s.clone() }) == "3"
 }

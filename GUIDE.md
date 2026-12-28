@@ -122,7 +122,7 @@ A retry sends the full address (with its query), the formats and tags you asked 
 
 ## Limits
 
-- **TLS 1.2 is only for sites that refuse TLS 1.3**, with the ciphers that are still considered safe (ECDHE with AES-GCM or ChaCha20). Each page from such a site takes a connection of its own. Anything older fails locally, and the Cloud may help for `scrape` and `serve`.
+- **TLS 1.2 is only for sites that refuse TLS 1.3**, with the ciphers that are still considered safe (ECDHE with AES-GCM or ChaCha20). `--tls12` lets `scrape`, `crawl`, `map`, `serve` and `mcp` use it, and `--no-tls12` keeps them from it. **fcb's TLS 1.2 client is hand-written and has not been audited.** Somebody on your network can make any site look as if it refused TLS 1.3, and so have fcb use that client. What goes to Firecrawl Cloud, your API key included, never does. Anything older fails locally, and the Cloud may help for `scrape` and `serve`.
 - **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
 - **No JavaScript rendering, PDFs or Office files locally.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
 - **Charsets come from what the page declares:** a byte-order mark, the `Content-Type` header, or a `<meta>` tag near the top, as in browsers. A page that declares nothing is read as UTF-8, with no guessing. `fcb file` reads UTF-8 only.
