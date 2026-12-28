@@ -1,0 +1,71 @@
+namespace fcb.mcp
+
+/// What a session answers to `input`, one message per line.
+priv fn answers(input: str) -> Vec<str> needs { Host, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Stdio.Capture.feed_text(input)
+    assert serve(ServeOptions { version: "1.2.3" }) == 0
+    (std.sys.Stdio.Capture.stdout_text() ?? "").lines()
+}
+
+priv fn request(id: str, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}\n" }
+
+priv fn error_of(line: str) -> str { if parsed(line) is .Some(v) && v.get_view("error") is .Some(e) { "${if e.get_view("code") is .Some(c) { c.encode() } else { "" }} ${text_at(e, "message")}" } else { "" } }
+
+test "a session says hello, lists its tools and answers calls" {
+    provide { Log(), FakeApi, std.sys.Stdio.Capture, std.tasks.PoolTasks, StillClock } {
+        let got = answers("${request("0", "initialize", "{\"protocolVersion\":\"2025-06-18\"}")}{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\r\n\n${request("1", "tools/list", "{}")}${request("\"p\"", "ping", "{}")}${request("\"a\"", "tools/call", "{\"name\":\"firecrawl_scrape\",\"arguments\":{\"url\":\"a.com\"}}")}")
+        assert got.len() == 4
+        assert got[0].starts_with("{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"firecrawl\"")
+        assert got[1].starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{")
+        assert got[2] == "{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"result\":{}}"
+        assert got[3].starts_with("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\n  \\\"markdown\\\": \\\"Hello\\\"")
+    }
+}
+
+test "what is not a request gets the right error" {
+    provide { Log(), FakeApi, std.sys.Stdio.Capture, std.tasks.PoolTasks, StillClock } {
+        let got = answers("nonsense\n[]\n5\n{\"id\":3}\n{\"id\":null,\"method\":\"ping\"}\n{\"id\":4,\"result\":{}}\n${request("5", "resources/list", "{}")}${request("6", "tools/call", "{}")}${request("7", "tools/call", "{\"name\":\"firecrawl_map\",\"arguments\":[]}")}{\"id\":1.5,\"method\":\"ping\"}\n[{\"id\":8,\"method\":\"ping\"},{\"method\":\"x\"},{\"id\":9,\"method\":\"ping\"}]")
+        assert [error_of(l) for l in got] == ["-32700 Parse error: this line is not JSON", "-32600 Invalid Request: the array is empty", "-32600 Invalid Request: a message is a JSON object", "-32600 Invalid Request: there is no method", "-32600 Invalid Request: an id is a string or a number", "-32601 Method not found", "-32602 Invalid tools/call request: params.name must be the name of a tool", "-32602 Invalid tools/call request: params.arguments must be an object, and is array", "", "", ""]
+        assert got[8] == "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"result\":{}}"
+        assert got[10].contains("\"id\":9")
+    }
+}
+
+test "calls are checked in firecrawl-mcp's words" {
+    provide { Log(), FakeApi, std.sys.Stdio.Capture, std.tasks.PoolTasks, StillClock } {
+        let got = answers(request("1", "tools/call", "{\"name\":\"firecrawl_scrape\"}"))
+        assert error_of(got[0]) == "-32602 MCP error -32602: Tool 'firecrawl_scrape' parameter validation failed: root: Provide a url. Please check the parameter types and values according to the tool's schema."
+        assert error_of(answers(request("1", "tools/call", "{\"name\":\"nope\"}"))[0]) == "-32601 MCP error -32601: Unknown tool: nope"
+        assert answers(request("1", "tools/call", "{\"name\":\"firecrawl_search\",\"arguments\":{\"query\":\"q\"}}"))[0].contains("\"code\":\"CLOUD_ONLY\"")
+        assert answers(request("1", "tools/call", "{\"name\":\"firecrawl_scrape\",\"arguments\":{\"url\":\"https://<scrubbed-url-domain>/a\"}}"))[0].contains("\"code\":\"invalid_input\"")
+    }
+}
+
+test "a crawl reports its progress under the client's token" {
+    provide { Log(), FakeApi, std.sys.Stdio.Capture, std.tasks.PoolTasks, StillClock } {
+        let got = answers(request("1", "tools/call", "{\"name\":\"firecrawl_crawl\",\"arguments\":{\"url\":\"a.com\"},\"_meta\":{\"progressToken\":\"t\"}}"))
+        assert got.len() == 2
+        assert got[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"t\",\"progress\":1,\"total\":45,\"message\":\"1 of 45 pages\"}}"
+    }
+}
+
+test "many calls at once are each answered once" {
+    provide { Log(), FakeApi, std.sys.Stdio.Capture, std.tasks.PoolTasks, StillClock } {
+        let input = ""
+        for i in 0..300 { input.push(request("$i", "tools/call", "{\"name\":\"firecrawl_map\",\"arguments\":{\"url\":\"a.com\"}}")) }
+        let ids: std.Set<str> = std.Set.new()
+        for line in answers(input) { ids.insert(before(after_first(line, "\"id\":"), ",")) }
+        assert ids.len() == 300
+    }
+}
+
+test "a line that is too long is skipped" {
+    provide { Log(), FakeApi, std.sys.Stdio.Capture, std.tasks.PoolTasks, StillClock } {
+        let long = std.bytes.Bytes.new()
+        long.resize(LINE_MOST + 100, 'x')
+        std.sys.Stdio.Capture.feed(long.view_of())
+        let got = answers("\n${request("1", "ping", "{}")}")
+        assert got.len() == 2
+        assert error_of(got[0]).starts_with("-32600") && got[1].contains("\"id\":1")
+    }
+}
