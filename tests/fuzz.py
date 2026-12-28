@@ -68,8 +68,23 @@ class Page:
             return '<script type="application/ld+json">' + self.mix(r.choice(['{"@type":"Article","headline":"x","author":{"name":"é"}}', '[{"@graph":[', '{"a":"\\ud800"}', "{" * 50, '{"@type":["NewsArticle"],"articleBody":"%s"}' % ("b " * 30)])) + r.choice(["</script>", "</script", ""])
         return "<" + r.choice(["title", "base", "link"]) + " " + self.attr("href") + ">" + self.mix("A title") + "</title>"
 
+    def nest(self):
+        """A few elements in every wrong order, spelled right so that all of them count."""
+        r = self.r
+        tags = r.sample(TAGS, r.choice([2, 4, 8])) + r.choice([[], ["html", "head", "body"]])
+        out = []
+        for _ in range(r.choice([3, 8, 20, 60])):
+            x = r.random()
+            if x < 0.8:
+                out.append(r.choice(["<", "<", "</"]) + r.choice(tags) + r.choice(["", "", "", "/", " " + self.attr()]) + ">")
+            else:
+                out.append(r.choice(["x", "x", " ", "\n", "<!--x-->"]))
+        return "".join(out)
+
     def html(self):
         r = self.r
+        if r.random() < 0.5:
+            return self.nest()
         out = []
         if r.random() < 0.3:
             out.append(self.mix(r.choice(["<!doctype html>", '<?xml version="1.0" encoding="%s"?>' % r.choice(CHARSETS), "<!DOCTYPE"])))

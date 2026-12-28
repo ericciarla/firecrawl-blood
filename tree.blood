@@ -321,7 +321,8 @@ priv fn start_tag(mut b: Builder, node: Node, closed: bool) {
         if b.html { return }
         b.html = true
     } else if node.tag == K_HEAD {
-        if b.past_head || b.head > 0 { return }
+        // Inside anything but html it is a stray tag, as in browsers.
+        if b.past_head || b.head > 0 || b.depth > 1 || (b.depth == 1 && b.open[1].tag != K_HTML) { return }
         enter(mut b, node)
         b.head = b.depth
         return
