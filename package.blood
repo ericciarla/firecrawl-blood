@@ -4,6 +4,7 @@ Package {
     entry: "fcb.main"
     deps: [
         Dep { name: "fcb.api", source: .Path { path: "pkg/api" }, caps: [] }
+        Dep { name: "fcb.charset", source: .Path { path: "pkg/charset" }, caps: [] }
         Dep { name: "fcb.doc", source: .Path { path: "pkg/doc" }, caps: [] }
         Dep { name: "fcb.mcp", source: .Path { path: "pkg/mcp" }, caps: [] }
         Dep { name: "html", source: .Blood, caps: [] }

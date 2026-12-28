@@ -1,0 +1,80 @@
+/// The language of a code block, when the page says it.
+namespace fcb
+
+/// Class prefixes that name a language (Local's list).
+priv const LANGUAGE_CLASS: [str; 7] = ["language-", "lang-", "highlight-source-", "highlight-", "brush:", "sourceCode-", "hljs-language-"]
+priv const NO_LANGUAGE: [str; 10] = ["none", "text", "plain", "plaintext", "default", "notranslate", "highlight", "code", "wrap", "nohighlight"]
+
+priv fn language_byte(b: u8) -> bool { is_alpha(b) || (b >= '0' && b <= '9') || b == '+' || b == '#' }
+
+/// A language's name in lower case, or "" when it is not one.
+priv fn clean_language(t: [u8]) -> str {
+    let s: u64 = 0
+    let e = t.len
+    while s < e && !language_byte(t[s]) { s += 1 }
+    while e > s && !language_byte(t[e - 1]) { e -= 1 }
+    if s == e || e - s > 24 { return "" }
+    for i in s..e { if !language_byte(t[i]) && t[i] != '-' && t[i] != '_' { return "" } }
+    let name = std.text.lower(std.text.from_utf8_lossy(t[s..e]))
+    for no in NO_LANGUAGE { if name == no { return "" } }
+    name
+}
+
+/// What the attributes of one tag say. The language a page is written in, `lang`, is something else.
+priv fn language_in(h: [u8], s: u64, e: u64) -> str {
+    let i = s
+    while next_attr(h, mut i, e) is .Some((n, v)) {
+        let x = key(h, n.s, n.e)
+        if x == k("data-lang") || x == k("data-language") {
+            let name = clean_language(h[v.s..v.e])
+            if name.len() > 0 { return name }
+        }
+        if x != k("class") { continue }
+        let at = v.s
+        while at < v.e {
+            while at < v.e && is_ws(h[at]) { at += 1 }
+            let from = at
+            while at < v.e && !is_ws(h[at]) { at += 1 }
+            for prefix in LANGUAGE_CLASS {
+                let w: [u8] = prefix
+                if !std.bytes.starts_with(h[from..at], w) { continue }
+                let name = clean_language(h[(from + w.len)..at])
+                if name.len() > 0 { return name }
+            }
+        }
+    }
+    ""
+}
+
+/// The start tag that ends right before `at`, blanks aside, as where it starts, or nothing.
+priv fn tag_before(h: [u8], at: u64) -> Option<u64> {
+    let i = at
+    while i > 0 && at - i < 1000 && is_ws(h[i - 1]) { i -= 1 }
+    if i == 0 || h[i - 1] != '>' { return .None }
+    let from = i
+    while i > 0 && from - i < 1000 && h[i - 1] != '<' { i -= 1 }
+    if i == 0 || h[i - 1] != '<' || !is_alpha(h[i]) { .None } else { .Some(i - 1) }
+}
+
+/// The language of the pre element whose tag starts at `at` and whose content starts at `after`: from
+/// that tag, from a code element that opens the block, or from up to three elements around it.
+priv fn code_language(h: [u8], at: u64, after: u64) -> str {
+    let own = language_in(h, at + 4, after)
+    if own.len() > 0 { return own }
+    let i = after
+    while i < h.len && is_ws(h[i]) { i += 1 }
+    if i + 5 < h.len && h[i] == '<' && key(h, i + 1, i + 5) == K_CODE && !is_name_byte(h[i + 5]) {
+        let inner = language_in(h, i + 5, tag_end(h, i + 5, h.len))
+        if inner.len() > 0 { return inner }
+    }
+    let from = at
+    for _ in 0..3 {
+        let .Some(up) = tag_before(h, from) else { break }
+        let e = up + 1
+        while e < from && is_name_byte(h[e]) { e += 1 }
+        let name = language_in(h, e, tag_end(h, e, from))
+        if name.len() > 0 { return name }
+        from = up
+    }
+    ""
+}

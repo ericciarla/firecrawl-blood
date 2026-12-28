@@ -1,4 +1,4 @@
-# usage: mkcharsets.py indexes.json encodings.json > charset_tables.blood
+# usage: mkcharsets.py indexes.json encodings.json > pkg/charset/charset_tables.blood
 # Both files are published by the Encoding Standard: https://encoding.spec.whatwg.org/
 import json
 import sys

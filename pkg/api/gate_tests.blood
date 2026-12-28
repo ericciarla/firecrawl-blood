@@ -1,0 +1,40 @@
+namespace fcb.api
+
+test "only programs on this machine may use serve" {
+    for h in ["127.0.0.1:3002", "localhost", "LOCALHOST.:80", "[::1]:3002", ""] { assert local_caller(h, "", []) }
+    for h in ["example.org", "127.0.0.1.example.org", "localhost.example.org", "[::1].example.org", "10.0.0.1"] { assert !local_caller(h, "", []) }
+    for o in ["http://localhost:5173", "https://localhost"] { assert local_caller("localhost", o, []) }
+    for o in ["null", "file://", "https://example.org", "http://localhost.example.org"] { assert !local_caller("localhost", o, []) }
+}
+
+test "serve answers to a name given with --allowed-host, and only to that name" {
+    let docker: Vec<str> = [host_name("Host.Docker.Internal:3002")]
+    for h in ["host.docker.internal:3002", "HOST.docker.internal.", "localhost:3002"] { assert local_caller(h, "", docker) }
+    for h in ["docker.internal", "host.docker.internal.example.org", "example.org"] { assert !local_caller(h, "", docker) }
+    assert local_caller("host.docker.internal", "http://host.docker.internal:8080", docker)
+    assert !local_caller("host.docker.internal", "https://example.org", docker)
+}
+
+priv fn verdict(g: Gate, c: Caller) -> u16 { if g.refusal(c) is .Some(r) { r.status } else { 200 } }
+
+test "a token is asked of everybody, health check included" {
+    let g = Gate { token: "s3cret" }
+    assert verdict(g, Caller { host: "localhost" }) == 401
+    assert verdict(g, Caller { host: "localhost", authorization: "Bearer s3cre" }) == 401
+    assert verdict(g, Caller { host: "localhost", authorization: "s3cret" }) == 401
+    assert verdict(g, Caller { host: "localhost", authorization: "Bearer s3cret" }) == 200
+    assert verdict(g, Caller { host: "localhost", authorization: "bearer s3cret" }) == 200
+    assert verdict(Gate {}, Caller { host: "localhost", authorization: "Bearer fc-anything" }) == 200
+    assert verdict(g, Caller { authorization: "Bearé" }) == 401
+}
+
+test "a web page is refused, also when its request says no Origin" {
+    assert verdict(Gate {}, Caller { host: "localhost", fetch_site: "cross-site" }) == 403
+    assert verdict(Gate {}, Caller { host: "localhost", fetch_site: "same-site" }) == 403
+    assert verdict(Gate {}, Caller { host: "localhost", fetch_site: "none" }) == 200
+    assert verdict(Gate {}, Caller { host: "localhost", fetch_site: "cross-site", origin: "https://evil.example" }) == 403
+    // A page served from this machine, on another port.
+    assert verdict(Gate {}, Caller { host: "localhost:3002", fetch_site: "same-site", origin: "http://localhost:5173" }) == 200
+    assert verdict(Gate {}, Caller { host: "evil.example" }) == 403
+    assert verdict(Gate { hosts: ["10.0.0.5"] }, Caller { host: "10.0.0.5:3002" }) == 200
+}

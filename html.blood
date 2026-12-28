@@ -7,6 +7,17 @@ pub struct Page {
     pub description: str = ""
     pub markdown: str = ""
     pub links: Vec<str> = []
+    /// What the page says about itself, as the API writes it.
+    pub metadata: api.Fields = api.Fields {}
+}
+
+@derive(Copy, Eq)
+pub enum LinkUse {
+    None
+    /// The http and https links, for a crawl to follow.
+    Follow
+    /// Also mailto and tel, and none that stay on the page: the `links` format.
+    List
 }
 
 /// A byte range of the document. `on` tells an empty value from an absent one.
@@ -23,9 +34,6 @@ pub struct Page {
     class: Span = Span {}
     id: Span = Span {}
     role: Span = Span {}
-    name: Span = Span {}
-    property: Span = Span {}
-    content: Span = Span {}
     label: Span = Span {}
     aria_hidden: Span = Span {}
     style: Span = Span {}
@@ -46,7 +54,17 @@ priv struct Conv {
     /// Whether a `<base>` has been read.
     based: bool = false
     main_only: bool = true
-    want_links: bool = true
+    want_links: LinkUse = .None
+    /// The tags that metadata is read from, noted on the first pass.
+    noting: bool = false
+    marks: Vec<Mark> = []
+    /// Where the fence of the open code block is, and where its text starts.
+    fence_at: u64 = 0
+    code_at: u64 = 0
+    /// Where the finished code blocks are in `out`: their lines stay as they are.
+    codes: Vec<(u64, u64)> = []
+    /// Where the tag being read starts.
+    tag_at: u64 = 0
     skip: u64 = 0
     skip_depth: u64 = 0
     pending_space: bool = false
@@ -54,7 +72,6 @@ priv struct Conv {
     lists: Vec<u64> = []
     quote: u64 = 0
     title: str = ""
-    description: str = ""
     links: Vec<str> = []
     in_main: u64 = 0
     in_cell: u64 = 0
@@ -225,7 +242,6 @@ priv fn parse_attrs(h: [u8], from: u64, to: u64) -> Attrs {
                 else if len == 6 && key(h, ns, ne) == k("hidden") { at.hidden = true }
             } else if c == 'c' {
                 if len == 5 && !at.class.on && key(h, ns, ne) == k("class") { at.class = v }
-                else if len == 7 && !at.content.on && key(h, ns, ne) == k("content") { at.content = v }
             } else if c == 'i' {
                 if len == 2 && !at.id.on && lower_byte(h[ns + 1]) == 'd' { at.id = v }
             } else if c == 's' {
@@ -237,10 +253,6 @@ priv fn parse_attrs(h: [u8], from: u64, to: u64) -> Attrs {
                 else if len == 11 && !at.aria_hidden.on && key(h, ns, ne) == k("aria-hidden") { at.aria_hidden = v }
             } else if c == 'r' {
                 if len == 4 && !at.role.on && key(h, ns, ne) == k("role") { at.role = v }
-            } else if c == 'n' {
-                if len == 4 && !at.name.on && key(h, ns, ne) == k("name") { at.name = v }
-            } else if c == 'p' {
-                if len == 8 && !at.property.on && key(h, ns, ne) == k("property") { at.property = v }
             }
         }
         if i == ns { i += 1 }
@@ -701,17 +713,11 @@ priv fn push_alt(mut out: std.bytes.Bytes, alt: str) {
 }
 
 priv fn open_tag(mut c: Conv, h: [u8], t: u64, at: Attrs) {
-    if t == K_A && c.want_links {
+    if t == K_A && c.want_links != LinkUse.None {
         let u = std.bytes.Bytes.new()
-        if push_abs_attr(mut u, c, h, at.href, false) { c.links.push(text_of(move u)) }
-    }
-    if t == K_META {
-        let which = if at.name.on { at.name } else { at.property }
-        if which.on && c.description.len() == 0 {
-            let x = key(h, which.s, which.e)
-            if x == k("description") || x == k("og:description") { c.description = if at.content.on { value(h, at.content) } else { "" } }
-        }
-        return
+        let listed = c.want_links == LinkUse.List
+        let stays = listed && at.href.e > at.href.s && h[at.href.s] == '#'
+        if !stays && push_abs_attr(mut u, c, h, at.href, listed) { c.links.push(text_of(move u)) }
     }
     if t == K_BASE {
         // As in a browser, the first one with an href counts, even when it is no use.
@@ -815,8 +821,11 @@ priv fn open_tag(mut c: Conv, h: [u8], t: u64, at: Attrs) {
     }
     if t == K_PRE {
         block_break(mut c)
+        c.fence_at = c.out.len()
         c.out.push_str("```")
+        if c.in_cell == 0 { c.out.push_str(code_language(h, c.tag_at, at.after)) }
         newline(mut c)
+        c.code_at = c.out.len()
         c.pre = 1
         return
     }
@@ -885,6 +894,51 @@ priv fn close_link(mut c: Conv) {
     c.hrefs.truncate(hs)
 }
 
+/// Ends a code block: no blank lines at its edges, and a fence longer than any it holds. One without
+/// text is dropped.
+priv fn close_code(mut c: Conv) {
+    let from = c.code_at
+    if c.in_cell == 0 {
+        let e = c.out.len()
+        while e > from && std.text.is_ascii_space(c.out.byte(e - 1)) { e -= 1 }
+        c.out.truncate(e)
+        if e <= from {
+            c.out.truncate(c.fence_at)
+            return
+        }
+        let s = from
+        while c.out.byte(s) == '\n' || c.out.byte(s) == '\r' { s += 1 }
+        if s > from {
+            c.out.copy_within(from, s, e - s)
+            c.out.truncate(from + e - s)
+        }
+    }
+    let ticks = longest_ticks(c.out.view_range(from, c.out.len()))
+    let fence = std.num.max(ticks + 1, 3)
+    if last(c.out) != '\n' { c.out.push_byte('\n') }
+    for _ in 0..fence { c.out.push_byte('`') }
+    if fence > 3 {
+        let n = c.out.len()
+        for _ in 3..fence { c.out.push_byte('`') }
+        c.out.copy_within(c.fence_at + fence - 3, c.fence_at, n - c.fence_at)
+    }
+    if c.in_cell == 0 { c.codes.push((c.fence_at, c.out.len())) }
+    block_break(mut c)
+}
+
+/// The longest run of three or more backticks that starts a line, or 0.
+priv fn longest_ticks(t: [u8]) -> u64 {
+    let most: u64 = 0
+    let i: u64 = 0
+    while i < t.len {
+        i = std.bytes.find(t, i, t.len, "```")
+        let s = i
+        while i < t.len && t[i] == '`' { i += 1 }
+        most = std.num.max(most, i - s)
+    }
+    most
+}
+
 priv fn close_tag(mut c: Conv, t: u64) {
     if c.skip_depth > 0 {
         if t == c.skip { c.skip_depth -= 1 }
@@ -897,11 +951,7 @@ priv fn close_tag(mut c: Conv, t: u64) {
     if c.pre > 0 {
         if t == K_PRE {
             c.pre -= 1
-            if c.pre == 0 {
-                if last(c.out) != '\n' { c.out.push_byte('\n') }
-                c.out.push_str("```")
-                block_break(mut c)
-            }
+            if c.pre == 0 { close_code(mut c) }
         }
         return
     }
@@ -967,6 +1017,10 @@ priv fn raw_end(h: [u8], t: u64, len: u64, from: u64) -> u64 {
     h.len
 }
 
+priv fn note(mut c: Conv, tag: u64, s: u64, e: u64, after: u64) {
+    if c.marks.len() < MARKS_MAX { c.marks.push(Mark { tag, s, e, after }) }
+}
+
 /// Scans one markup construct starting at `<` and returns the index after it.
 priv fn on_markup(mut c: Conv, h: [u8], at: u64) -> u64 {
     let n = h.len
@@ -1002,6 +1056,7 @@ priv fn on_markup(mut c: Conv, h: [u8], at: u64) -> u64 {
     }
     let after = if i >= n { n } else { i + 1 }
     if len >= 3 && len <= 8 && among(RAW, t) {
+        if c.noting && t == K_SCRIPT && std.bytes.find(h, a, i, "ld+json") < i { note(mut c, t, a, i, after) }
         let close = raw_end(h, t, len, after)
         let in_head = c.skip_depth == 0 || c.skip == K_HEAD
         if t == K_TITLE && c.title.len() == 0 && in_head {
@@ -1012,7 +1067,9 @@ priv fn on_markup(mut c: Conv, h: [u8], at: u64) -> u64 {
         return if e >= n { n } else { e + 1 }
     }
     if c.open_head && c.skip == K_HEAD && !among(IN_HEAD, t) { c.skip_depth = 0 }
-    let matters = c.skip_depth == 0 || t == K_META || t == K_BASE || (t == K_A && c.want_links)
+    if c.noting && (t == K_META || t == K_LINK || t == K_HTML || is_heading(t)) { note(mut c, t, a, i, after) }
+    c.tag_at = at
+    let matters = c.skip_depth == 0 || t == K_BASE || (t == K_A && c.want_links != LinkUse.None)
     let attrs = if a < i && matters { parse_attrs(h, a, i) } else { Attrs {} }
     attrs.after = after
     open_tag(mut c, h, t, attrs)
@@ -1021,15 +1078,24 @@ priv fn on_markup(mut c: Conv, h: [u8], at: u64) -> u64 {
 }
 
 /// Trims line ends, folds runs of blank lines, and drops lines holding only a list or table mark.
-priv fn tidy(o: [u8]) -> std.bytes.Bytes {
+/// Lines of code stay as they are.
+priv fn tidy(o: [u8], codes: Vec<(u64, u64)>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(o.len + 1)
     let blank = true
+    let code: u64 = 0
     let i: u64 = 0
     while i <= o.len {
         let nl = std.bytes.find_byte(o, i, o.len, '\n')
         let s = i
         i = nl + 1
         let e = nl
+        while code < codes.len() && codes[code].1 <= s { code += 1 }
+        if code < codes.len() && codes[code].0 < s {
+            out.push_bytes(o[s..(if e > s && o[e - 1] == '\r' { e - 1 } else { e })])
+            out.push_byte('\n')
+            blank = false
+            continue
+        }
         while e > s && is_ws(o[e - 1]) { e -= 1 }
         let f = s
         while f < e && std.text.is_ascii_space(o[f]) { f += 1 }
@@ -1104,17 +1170,28 @@ priv fn measure(m: [u8], mut b: Block) {
     b.prose = !b.code && !listish && b.visible >= b.link_text + 60
 }
 
+/// How many backticks the line `s..e` opens with, behind a list or quote mark perhaps, when that is
+/// enough for a fence.
+priv fn fence_run(m: [u8], s: u64, e: u64) -> u64 {
+    let i = s
+    while i < e && (m[i] == ' ' || m[i] == '-' || m[i] == '>') { i += 1 }
+    let from = i
+    while i < e && m[i] == '`' { i += 1 }
+    if i - from >= 3 { i - from } else { 0 }
+}
+
 priv fn split_blocks(m: [u8]) -> Vec<Block> {
     let out: Vec<Block> = []
-    let fence = false
+    // The length of the open fence, or 0.
+    let fence: u64 = 0
     let open = false
     let from: u64 = 0
     let i: u64 = 0
     while i <= m.len {
         let nl = std.bytes.find_byte(m, i, m.len, '\n')
-        let mark = nl - i >= 3 && m[i] == '`' && m[i + 1] == '`' && m[i + 2] == '`'
-        if mark { fence = !fence }
-        if nl == i && !fence {
+        let ticks = fence_run(m, i, nl)
+        if ticks > 0 { if fence == 0 { fence = ticks } else if ticks >= fence { fence = 0 } }
+        if nl == i && fence == 0 {
             if open { out.push(Block { s: from, e: i - 1, code: std.bytes.starts_with(m[from..], "```") }) }
             open = false
         } else if !open {
@@ -1195,29 +1272,31 @@ priv fn strip_edge_link_blocks(md: str) -> str {
     text_of(strip_edges(move b))
 }
 
-/// Converts an HTML document to markdown, resolving links against `base`. `want_links` also
-/// collects every link on the page, furniture included, for a crawl to follow.
-pub fn convert(html: str, base: str, main_only: bool, want_links: bool) -> Page {
-    let c = run_pass(html, base, main_only, want_links, true, false)
+/// Converts an HTML document to markdown, resolving links against `base`, and reads its metadata.
+/// `links` also collects every link on the page, furniture included.
+pub fn convert(html: str, base: str, main_only: bool, links: LinkUse) -> Page {
+    let c = run_pass(html, base, main_only, links, true, false, true)
+    let marks = std.mem.take(mut c.marks)
     // A page that ends inside its head never closed it.
     let open_head = c.skip == K_HEAD && c.skip_depth > 0
-    if open_head { c = run_pass(html, base, main_only, want_links, true, true) }
+    if open_head { c = run_pass(html, base, main_only, links, true, true, false) }
     // Local's rule for a page whose class names mislead: when the class and id rules dropped most
     // of a long page's text, clean it again without them.
     let kept = c.out.len()
     if c.dropped + kept >= 2000 && kept * 100 < (c.dropped + kept) * 35 {
-        let again = run_pass(html, base, main_only, want_links, false, open_head)
+        let again = run_pass(html, base, main_only, links, false, open_head, false)
         if again.out.len() > kept { c = again }
     }
-    let md = tidy(c.out.view_of())
+    let md = tidy(c.out.view_of(), c.codes)
     if main_only { md = strip_edges(move md) }
-    Page { title: c.title, description: c.description, markdown: text_of(move md), links: c.links }
+    let (metadata, description) = read_head(html, marks, c.title)
+    Page { title: c.title, description, markdown: text_of(move md), links: c.links, metadata }
 }
 
-priv fn run_pass(html: str, base: str, main_only: bool, want_links: bool, class_rules: bool, open_head: bool) -> Conv {
+priv fn run_pass(html: str, base: str, main_only: bool, want_links: LinkUse, class_rules: bool, open_head: bool, noting: bool) -> Conv {
     let h: [u8] = html
     let n = h.len
-    let c = Conv { out: std.bytes.Bytes.with_capacity(n / 6 + 256), hrefs: std.bytes.Bytes.new(), main_only, want_links, class_rules, open_head, peek: n }
+    let c = Conv { out: std.bytes.Bytes.with_capacity(n / 6 + 256), hrefs: std.bytes.Bytes.new(), main_only, want_links, class_rules, open_head, noting, peek: n }
     set_base(mut c, base)
     let i: u64 = 0
     let text_start: u64 = 0
@@ -1237,4 +1316,4 @@ priv fn run_pass(html: str, base: str, main_only: bool, want_links: bool, class_
     c
 }
 
-pub fn to_markdown(html: str, base: str, main_only: bool) -> Page { convert(html, base, main_only, true) }
+pub fn to_markdown(html: str, base: str, main_only: bool) -> Page { convert(html, base, main_only, .Follow) }

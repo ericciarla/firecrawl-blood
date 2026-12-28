@@ -5,12 +5,15 @@ priv const RESERVED: [str; 6] = ["sourceURL", "url", "statusCode", "contentType"
 
 priv fn key(mut f: Fields, name: str) {
     if f.json.len() > 0 { f.json.push_byte(',') }
-    f.json.push_str(std.json.encode(name))
+    std.json.push_str_bytes(mut f.json, name)
     f.json.push_byte(':')
 }
 
 /// A string member.
-pub fn Fields.text(mut f: Fields, name: str, value: str) { f.raw(name, std.json.encode(value)) }
+pub fn Fields.text(mut f: Fields, name: str, value: str) {
+    key(mut f, name)
+    std.json.push_str_bytes(mut f.json, value)
+}
 
 pub fn Fields.number(mut f: Fields, name: str, value: u64) { f.raw(name, "$value") }
 
@@ -18,6 +21,34 @@ pub fn Fields.number(mut f: Fields, name: str, value: u64) { f.raw(name, "$value
 pub fn Fields.raw(mut f: Fields, name: str, json: str) {
     key(mut f, name)
     f.json.push_str(json)
+}
+
+pub fn Fields.flag(mut f: Fields, name: str, value: bool) { f.raw(name, if value { "true" } else { "false" }) }
+
+pub fn Fields.texts(mut f: Fields, name: str, values: Vec<str>) {
+    key(mut f, name)
+    f.json.push_byte('[')
+    for i in 0..values.len() {
+        if i > 0 { f.json.push_byte(',') }
+        std.json.push_str_bytes(mut f.json, values[i])
+    }
+    f.json.push_byte(']')
+}
+
+/// The members of `more` after those of `f`.
+pub fn Fields.join(mut f: Fields, more: Fields) {
+    if more.json.len() == 0 { return }
+    if f.json.len() > 0 { f.json.push_byte(',') }
+    f.json.push_bytes(more.json.view_of())
+}
+
+/// The object as JSON.
+pub fn Fields.object(f: Fields) -> str {
+    let out = std.bytes.Bytes.with_capacity(f.json.len() + 2)
+    out.push_byte('{')
+    out.push_bytes(f.json.view_of())
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn Fields.is_empty(f: Fields) -> bool { f.json.len() == 0 }

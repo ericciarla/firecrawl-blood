@@ -1,0 +1,163 @@
+/// The command line.
+namespace fcb
+
+pub struct Args {
+    cmd: str = ""
+    targets: Vec<str> = []
+    markdown: bool = false
+    formats: Vec<str> = []
+    include_tags: Vec<str> = []
+    exclude_tags: Vec<str> = []
+    headers: Vec<(str, str)> = []
+    full: bool = false
+    public_only: bool = false
+    allow_private: bool = false
+    allowed_hosts: Vec<str> = []
+    timeout_ms: u64 = 30_000
+    limit: Option<u64> = .None
+    max_depth: Option<u64> = .None
+    entire_domain: bool = false
+    includes: Vec<str> = []
+    excludes: Vec<str> = []
+    delay_s: str = ""
+    concurrency: Option<u64> = .None
+    out: str = ""
+    ignore_robots: bool = false
+    search: str = ""
+    repeat: u64 = 1
+    host: str = "127.0.0.1"
+    port: u16 = 3002
+    token: str = ""
+    user_agent: str = ""
+    max_chars: u64 = 40_000
+    bad: str = ""
+}
+
+priv const MS_MAX: u64 = 3_600_000
+priv const COUNT_MAX: u64 = 100_000_000
+
+priv fn Args.reject(mut a: Args, why: str) { if a.bad.len() == 0 { a.bad = why.clone() } }
+
+/// A numeric flag, cut to `max`; anything that is not a number is reported.
+priv fn Args.number(mut a: Args, flag: str, text: str, max: u64) -> u64 {
+    let n = std.num.parse_u64(text) catch {
+        std.Overflow { .. } => return max,
+        std.Malformed { .. } => { a.reject("$flag $text: not a number"); return 0 }
+    }
+    std.num.min(n, max)
+}
+
+/// Flags that take a value.
+priv fn Args.valued(mut a: Args, flag: str, v: str) -> bool {
+    match flag {
+        "--format" | "-f" => for f in v.split(",") { if f.trim().len() > 0 { a.formats.push(f.trim().clone()) } },
+        "--include-tags" => for t in v.split(",") { if t.trim().len() > 0 { a.include_tags.push(t.trim().clone()) } },
+        "--exclude-tags" => for t in v.split(",") { if t.trim().len() > 0 { a.exclude_tags.push(t.trim().clone()) } },
+        "--header" | "-H" => {
+            let colon = v.find(":") ?? v.len()
+            if colon == 0 || colon == v.len() { a.reject("$flag $v: write it as 'Name: value'") } else { a.headers.push((v[..colon].trim().clone(), v[(colon + 1)..].trim().clone())) }
+        }
+        "--timeout" => a.timeout_ms = a.number(flag, v, MS_MAX),
+        "--limit" | "-l" => a.limit = .Some(a.number(flag, v, COUNT_MAX)),
+        "--max-depth" => a.max_depth = .Some(a.number(flag, v, COUNT_MAX)),
+        "--concurrency" | "-c" => a.concurrency = .Some(a.number(flag, v, 64)),
+        "--include" => a.includes.push(v.clone()),
+        "--exclude" => a.excludes.push(v.clone()),
+        "--delay" => {
+            let s = std.num.parse_f64(v) catch { std.Malformed { .. } => -1.0 }
+            if s >= 0.0 && s <= 60.0 { a.delay_s = "$s" } else { a.reject("--delay $v: seconds, from 0 to 60") }
+        }
+        "--out" | "-o" => a.out = v.clone(),
+        "--search" => a.search = v.clone(),
+        "--host" => a.host = v.clone(),
+        "--port" | "-p" => {
+            let n = a.number(flag, v, 65536)
+            if n > 65535 { a.reject("--port $v: ports end at 65535") }
+            a.port = n.to_u16()
+        }
+        "--token" => a.token = v.clone(),
+        "--user-agent" => a.user_agent = v.clone(),
+        "--allowed-host" => {
+            let name = api.host_name(v)
+            if name.len() == 0 || v.contains("/") || v.contains("*") { a.reject("--allowed-host $v: give one host name, such as host.docker.internal") }
+            a.allowed_hosts.push(name)
+        }
+        "--max-chars" => a.max_chars = a.number(flag, v, COUNT_MAX),
+        "--repeat" => a.repeat = a.number(flag, v, COUNT_MAX),
+        _ => return false,
+    }
+    true
+}
+
+priv fn Args.plain(mut a: Args, flag: str) -> bool {
+    match flag {
+        "--markdown" => a.markdown = true,
+        "--full-page" | "--full" => a.full = true,
+        "--public-only" => a.public_only = true,
+        "--allow-private" => a.allow_private = true,
+        "--entire-domain" => a.entire_domain = true,
+        "--ignore-robots" => a.ignore_robots = true,
+        "--json" => {}
+        _ => return false,
+    }
+    true
+}
+
+priv fn parse_args(argv: Vec<str>) -> Args {
+    let a = Args {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let x = argv[i].clone()
+        i += 1
+        if (x == "--version" || x == "-V" || x == "--help" || x == "-h") && a.cmd.len() == 0 { a.cmd = x; continue }
+        if !x.starts_with("-") || x == "-" {
+            if a.cmd.len() == 0 { a.cmd = x } else { a.targets.push(x) }
+            continue
+        }
+        if a.plain(x) { continue }
+        let eq = if x.starts_with("--") { x.find("=") ?? x.len() } else { x.len() }
+        let flag = x[..eq].clone()
+        if eq < x.len() { if !a.valued(flag, x[(eq + 1)..].clone()) { a.reject("unknown flag $flag") }; continue }
+        let trial = Args {}
+        if !trial.valued(flag, "1") { a.reject("unknown flag $flag"); continue }
+        if i == argv.len() { a.reject("$flag needs a value"); continue }
+        let _ = a.valued(flag, argv[i])
+        i += 1
+    }
+    a
+}
+
+/// How to scrape a page, as the API's options.
+pub fn Args.page_options(a: Args) -> api.Fields {
+    let o = api.Fields {}
+    let formats: Vec<str> = a.formats.clone()
+    if (a.markdown || a.out.len() > 0 || formats.len() == 0) && !formats.contains("markdown") { formats.push("markdown") }
+    o.texts("formats", formats)
+    o.flag("onlyMainContent", !a.full)
+    o.number("timeout", a.timeout_ms)
+    if a.include_tags.len() > 0 { o.texts("includeTags", a.include_tags) }
+    if a.exclude_tags.len() > 0 { o.texts("excludeTags", a.exclude_tags) }
+    if a.headers.len() > 0 {
+        let h = api.Fields {}
+        for (name, value) in a.headers { h.text(name, value) }
+        o.raw("headers", h.object())
+    }
+    o
+}
+
+/// Which pages of a site to take, as the API's options.
+pub fn Args.site_options(a: Args) -> api.Fields {
+    let o = api.Fields {}
+    if a.limit is .Some(n) { o.number("limit", n) }
+    if a.max_depth is .Some(n) { o.number("maxDiscoveryDepth", n) }
+    if a.includes.len() > 0 { o.texts("includePaths", a.includes) }
+    if a.excludes.len() > 0 { o.texts("excludePaths", a.excludes) }
+    if a.entire_domain { o.flag("crawlEntireDomain", true) }
+    if a.ignore_robots { o.flag("ignoreRobotsTxt", true) }
+    if a.delay_s.len() > 0 { o.raw("delay", a.delay_s) }
+    if a.concurrency is .Some(n) { o.number("maxConcurrency", n) }
+    if a.search.len() > 0 { o.text("search", a.search) }
+    o
+}
+
+pub fn Args.serve_config(a: Args) -> ServeCfg { ServeCfg { port: a.port, gate: api.Gate { token: a.token.clone(), hosts: a.allowed_hosts.clone() } } }

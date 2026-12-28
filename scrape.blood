@@ -1,32 +1,14 @@
-/// One page: fetch, convert, and hand refused pages to Firecrawl cloud.
+/// One page: fetch it, tell what it is, convert it, and hand refused pages to Firecrawl cloud.
 namespace fcb
 
-@derive(std.Json)
-pub struct Meta {
-    title: str
-    description: str
-    sourceURL: str
-    url: str
-    statusCode: u64
-    contentType: str
-}
-
-@derive(std.Json)
-pub struct Doc {
-    markdown: str
-    metadata: Meta
-}
-
-pub struct Scraped {
-    pub ok: bool = false
-    pub data_json: str = ""
-    pub markdown: str = ""
+/// What came of one URL.
+pub struct Landing {
+    pub got: api.Scraped
+    /// Where a redirect leads, when they are not being followed.
+    pub moved: str = ""
+    /// The links of the page, when they were asked for.
+    pub links: Vec<str> = []
     pub title: str = ""
-    pub url: str = ""
-    pub source: str = ""
-    pub warning: str = ""
-    pub code: str = ""
-    pub error: str = ""
 }
 
 /// Signs that a short page is a bot check or a refusal, not content (Local's list).
@@ -43,94 +25,240 @@ pub fn looks_like_bot_check(md: str) -> bool {
         || l.contains("pardon our interruption")
 }
 
-pub fn looks_blocked(status: u64, md: str) -> bool {
+pub fn looks_blocked(status: u16, md: str) -> bool {
     status == 401 || status == 403 || status == 407 || status == 429 || status == 503 || looks_like_bot_check(md)
 }
 
-priv fn is_text_type(ctype: str) -> bool {
-    let l = std.text.lower(ctype)
-    l.len() == 0 || l.contains("html") || l.contains("text/") || l.contains("xml")
+/// The type of a Content-Type header, without its parameters, in lower case.
+pub fn mime_of(ctype: str) -> str { std.text.lower(ctype[..(ctype.find(";") ?? ctype.len())].trim()) }
+
+/// The first 1,024 bytes in lower case, without blanks before them.
+priv fn opening(body: [u8]) -> str {
+    let b = body[..std.num.min(body.len, 1024)]
+    if std.bytes.starts_with(b, b"\xef\xbb\xbf") { b = b[3..] }
+    std.text.lower(std.text.from_utf8_lossy(std.bytes.trim_ascii(b)))
 }
 
-/// Plain text and markdown pass through as they are; anything else is converted as HTML.
-pub fn page_of(body: str, ctype: str, url: str, main_only: bool, want_links: bool) -> Page {
-    if ctype.contains("text/plain") || ctype.contains("text/markdown") { return Page { markdown: body.clone() } }
-    convert(body, url, main_only, want_links)
+priv fn starts_like_html(body: [u8]) -> bool {
+    let head = opening(body)
+    head.starts_with("<!doctype html") || head.starts_with("<html") || head.contains("<head")
 }
+
+@derive(Copy, Eq)
+priv enum Shape { Html, Text, Other }
+
+/// Pages sent as text/plain are common, so the first bytes count for more than the type.
+priv fn shape_of(mime: str, body: [u8]) -> Shape {
+    if mime == "text/html" || mime == "application/xhtml+xml" { return .Html }
+    if mime.contains("json") { return .Text }
+    if mime.starts_with("text/") || mime.contains("xml") { return if starts_like_html(body) { .Html } else { .Text } }
+    if mime.len() > 0 { return .Other }
+    // No type at all: a page, unless it is binary.
+    if std.bytes.find_byte(body, 0, std.num.min(body.len, 1024), 0) < std.num.min(body.len, 1024) { .Other } else { .Html }
+}
+
+/// Characters of `md` that are not blank, counted up to `max`.
+priv fn visible(md: str, max: u64) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = md
+    for i in 0..b.len {
+        if b[i] > 32 && (b[i] & 0xc0) != 0x80 { n += 1; if n >= max { break } }
+    }
+    n
+}
+
+priv const ASKS_FOR_JS: [str; 5] = ["enable javascript", "requires javascript", "javascript is disabled", "javascript is required", "need to enable javascript"]
+priv const MOUNTS: [str; 13] = [
+    "id=\"root\"", "id=\"app\"", "id=\"__next\"", "id=\"__nuxt\"", "id=\"svelte\"", "id=\"___gatsby\"", "ng-version", "<app-root",
+    "data-reactroot", "ng-app", "ng-view", "id=\"q-app\"", "id=\"elm\"",
+]
+
+/// Whether a page builds its content with JavaScript, so that little of it is here (Local's rule).
+pub fn needs_browser(page: str, md: str) -> bool {
+    let seen = visible(md, 12_000)
+    // More text than that is a page, or a menu without one when nearly all of it is links.
+    if seen >= 12_000 || (seen >= 1500 && link_share(md) <= 60) { return false }
+    let head = std.text.lower(page[..page.floor_char_boundary(std.num.min(page.len(), 200_000))])
+    let mounts: u64 = if seen >= 1500 { 8 } else { MOUNTS.len }
+    let mounted = false
+    for i in 0..mounts { if head.contains(MOUNTS[i]) { mounted = true; break } }
+    if seen >= 1500 { return mounted }
+    if !head.contains("<script") { return false }
+    if mounted { return true }
+    for w in ASKS_FOR_JS { if head.contains(w) { return true } }
+    if page.len() > 20_000 && seen * 100 < page.len() { return true }
+    seen < 60 || (seen < 300 && seen * 100 < page.len() * 3)
+}
+
+/// How much of the visible text is link text, in percent.
+priv fn link_share(md: str) -> u64 {
+    let b: [u8] = md
+    let total: u64 = 0
+    let linked: u64 = 0
+    let depth: u64 = 0
+    let pending: u64 = 0
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c == '[' { depth += 1; pending = 0 } else if c == ']' && depth > 0 {
+            depth -= 1
+            if i + 1 < b.len && b[i + 1] == '(' {
+                linked += pending
+                i = std.bytes.find_byte(b, i, b.len, ')')
+            }
+            pending = 0
+        } else if c > 32 && (c & 0xc0) != 0x80 {
+            total += 1
+            if depth > 0 { pending += 1 }
+        }
+        i += 1
+    }
+    if total == 0 { 0 } else { linked * 100 / total }
+}
+
+/// The value of attribute `name` in the text of a tag, both in lower case for the search.
+priv fn attr_in(tag: str, low: str, name: str) -> str {
+    let at = low.find("$name=") ?? return ""
+    let v = tag[(at + name.len() + 1)..].trim()
+    if v.len() == 0 { return "" }
+    let q = v[..1].clone()
+    if q == "\"" || q == "'" { return v[1..(v.find_from(q, 1) ?? v.len())].clone() }
+    v[..(v.find(" ") ?? v.len())].clone()
+}
+
+/// Where a page sends its visitors at once with a meta refresh, or "" (Local's rule: within 5 s).
+pub fn refresh_target(page: str, base: str) -> str {
+    if page.len() > 100_000 { return "" }
+    let b: [u8] = page
+    let i: u64 = 0
+    while i < b.len {
+        i = std.bytes.find_byte(b, i, b.len, '<')
+        if i + 5 >= b.len { break }
+        if (b[i + 1] | 32) != 'm' || (b[i + 2] | 32) != 'e' || (b[i + 3] | 32) != 't' || (b[i + 4] | 32) != 'a' { i += 1; continue }
+        let end = std.bytes.find_byte(b, i, b.len, '>')
+        let tag = page[i..end].clone()
+        i = end
+        let low = std.text.lower(tag)
+        if !low.contains("http-equiv") || std.text.lower(attr_in(tag, low, "http-equiv").trim()) != "refresh" { continue }
+        let value = decode_entities(attr_in(tag, low, "content"))
+        let cut = std.num.min(value.find(";") ?? value.len(), value.find(",") ?? value.len())
+        let wait = std.num.parse_f64(value[..cut].trim()) catch { std.Malformed { .. } => return "" }
+        let at = std.text.lower(value).find("url=") ?? return ""
+        if !(wait <= 5.0) { return "" }
+        let to = std.text.trim_matches(value[(at + 4)..].trim(), "\"'").trim()
+        if to.len() == 0 { return "" }
+        let next = (std.url.resolve(base, to) catch { std.Malformed { .. } => return "" }).href()
+        return if next == base || !(next.starts_with("http://") || next.starts_with("https://")) { "" } else { next }
+    }
+    ""
+}
+
+priv const REFRESHES_MAX: u64 = 3
+priv const JS_WARNING: str = "This page builds its content with JavaScript, so this result is probably incomplete. fcb does not run a browser."
+
+priv fn failed(code: str, error: str) -> Landing { Landing { got: .Failed(api.Fault { code: code.clone(), error: error.clone() }) } }
+
+/// Scrapes `url` on this machine. `follow` goes where redirects lead; without it the first one ends
+/// the scrape, as `Landing.moved`. `want_links` is for a crawl, whatever the formats.
+pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bool) -> Landing needs { Web } {
+    let deadline = deadline_in(spec.timeout_ms)
+    let at = url.clone()
+    let refreshes: u64 = 0
+    loop {
+        let r = fetch_page(at, ms_until(deadline), follow, spec.headers) catch { e => { let f = fault_of(e); return Landing { got: .Failed(f) } } }
+        if r.url.len() > 0 { at = r.url.clone() }
+        let status = r.status
+        if !follow && status >= 300 && status < 400 {
+            if r.header("Location") is .Some(to) {
+                let next = std.url.resolve(at, to) catch { std.Malformed { .. } => return failed("FETCH_FAILED", "The site redirects to something that is not a URL.") }
+                return Landing { got: .Failed(api.Fault { code: "REDIRECT", error: "" }), moved: next.href() }
+            }
+        }
+        let ctype = r.header("Content-Type") ?? ""
+        let mime = mime_of(ctype)
+        let .Some(body) = plain_body(mut r) else { return failed("FETCH_FAILED", "The compressed body is damaged or too large.") }
+        let kind = document_kind(body, mime, at)
+        if kind != doc.Kind.Web { return Landing { got: scrape_document(kind, move body, at, status, ctype, spec, deadline) } }
+        let shape = shape_of(mime, body)
+        if shape == Shape.Other { return failed("UNSUPPORTED_CONTENT_TYPE", "fcb does not parse '$mime'.") }
+        let text = if body.len() == 0 { "" } else { charset.text(move body, ctype) }
+        if shape == Shape.Text {
+            let p = api.Page { url: at, status, content_type: ctype }
+            if spec.wants("markdown") { p.markdown = .Some(text.clone()) }
+            if spec.wants("rawHtml") { p.raw_html = .Some(text) }
+            return Landing { got: .Page(p) }
+        }
+        if refreshes < REFRESHES_MAX {
+            let next = refresh_target(text, at)
+            if next.len() > 0 {
+                if !follow { return Landing { got: .Failed(api.Fault { code: "REDIRECT", error: "" }), moved: next } }
+                refreshes += 1
+                at = next
+                continue
+            }
+        }
+        return scrape_html(move text, at, status, ctype, spec, want_links)
+    }
+}
+
+/// The first of every link, in their order. Sorting keeps a hostile page from choosing how long
+/// this takes, as it could with a hash.
+priv fn each_once(links: Vec<str>) -> Vec<str> {
+    let order: Vec<u64> = []
+    for i in 0..links.len() { order.push(i) }
+    order.sort_unstable_by(|a, b| { let c = links[a].cmp(links[b]); if c is .Equal { a.cmp(b) } else { c } })
+    let first: Vec<u64> = []
+    for i in 0..order.len() { if i == 0 || links[order[i]] != links[order[i - 1]] { first.push(order[i]) } }
+    first.sort_unstable_by(|a, b| a.cmp(b))
+    let out: Vec<str> = []
+    for i in first { out.push(links[i].clone()) }
+    out
+}
+
+priv fn scrape_html(move text: str, at: str, status: u16, ctype: str, spec: api.ScrapeSpec, want_links: bool) -> Landing {
+    let listing = spec.wants("links")
+    let c = convert(text, at, spec.only_main_content, if listing { .List } else if want_links { .Follow } else { .None })
+    let p = api.Page { url: at.clone(), status, content_type: ctype.clone(), metadata: c.metadata }
+    if listing { p.links = .Some(each_once(c.links)) }
+    if looks_blocked(status, c.markdown) {
+        p.blocked = true
+        p.warnings.push("This site did not serve the page to this machine (status $status), so the content is missing or is a bot check.")
+    } else if status >= 200 && status < 400 && needs_browser(text, c.markdown) { p.warnings.push(JS_WARNING.clone()) }
+    if spec.wants("rawHtml") { p.raw_html = .Some(move text) }
+    if spec.wants("markdown") { p.markdown = .Some(c.markdown) }
+    Landing { got: .Page(p), links: c.links, title: c.title }
+}
+
+/// The document of a page that was scraped, as JSON.
+priv fn document_json(url: str, spec: api.ScrapeSpec, got: api.Scraped) -> str {
+    api.document_of(url, spec, got) catch { api.Fault { code, error } => api.fault_reply(api.Fault { code, error }).body }
+}
+
+/// Whether Firecrawl cloud may do better with what went wrong here.
+priv fn worth_another_try(code: str) -> bool { code != "BLOCKED_TARGET" && code != "BAD_REQUEST" }
 
 /// Scrapes `url` here, and through Firecrawl cloud when this machine was refused and `cloud` is on.
-pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -> Scraped needs { Web, http.HostLookup } {
-    let local_err = ""
-    let r = fetch_page(url, timeout_ms, true) catch {
-        e => {
-            local_err = std.text.show(e)
-            http.ClientResponse { status: 0 }
+pub fn scrape_page(url: str, spec: api.ScrapeSpec, cloud: CloudCfg) -> api.Scraped needs { Web, http.HostLookup } {
+    let l = scrape_local(url, spec, true, false)
+    let blocked = match l.got {
+        .Page(p) => p.blocked,
+        .Failed(f) => worth_another_try(f.code),
+        .Document { .. } => false,
+    }
+    if !blocked || is_private_url(url) { return l.got }
+    let refusal = ""
+    if cloud.on {
+        match cloud_scrape(url, spec, cloud) {
+            .Failed(f) => refusal = "Firecrawl cloud did not fetch it either: ${f.error}",
+            done => return done,
         }
     }
-    let ctype = r.header("Content-Type") ?? ""
-    let body = ""
-    if local_err.len() == 0 && is_text_type(ctype) {
-        if body_text(mut r) is .Some(text) { body = text } else { local_err = "the compressed body is damaged or too large" }
-    }
-    let refused = local_err.contains("not allowed") || local_err.contains("bad url")
-    let blocked = local_err.len() > 0 && !refused
-    let doc = Scraped {}
-    let status = r.status.to_u64()
-    if local_err.len() == 0 {
-        let final_url = if r.url.len() > 0 { r.url.clone() } else { url.clone() }
-        if is_text_type(ctype) {
-            let page = page_of(body, std.text.lower(ctype), final_url, main_only, false)
-            blocked = looks_blocked(status, page.markdown)
-            let d = Doc {
-                markdown: page.markdown.clone(),
-                metadata: Meta {
-                    title: page.title.clone(),
-                    description: page.description.clone(),
-                    sourceURL: url.clone(),
-                    url: final_url.clone(),
-                    statusCode: status,
-                    contentType: ctype.clone(),
-                },
-            }
-            doc = Scraped {
-                ok: true,
-                data_json: std.json.encode(d),
-                markdown: page.markdown.clone(),
-                title: page.title.clone(),
-                url: final_url.clone(),
-                source: "local",
-            }
-        } else {
-            local_err = "$ctype is not parsed on this machine (Firecrawl Local parses PDFs and Office files; fcb hands them to Firecrawl cloud, unless the address is private)"
-            blocked = true
+    match move l.got {
+        .Page(p) => {
+            p.warnings.push(if cloud.on { refusal } else { "Firecrawl cloud can fetch pages like this when FIRECRAWL_CLOUD is auto." })
+            .Page(p)
         }
+        .Failed(f) => .Failed(api.Fault { code: f.code, error: if refusal.len() > 0 { "${f.error} $refusal" } else { f.error } }),
+        other => other,
     }
-    let cloud_err = ""
-    let private = blocked && is_private_url(url)
-    if blocked && cloud.on && !private {
-        let c = cloud_scrape(url, main_only, cloud)
-        if c.ok {
-            return Scraped {
-                ok: true,
-                data_json: c.data_json,
-                markdown: c.markdown,
-                url: url.clone(),
-                source: "firecrawl-cloud",
-            }
-        }
-        cloud_err = c.error
-    }
-    if doc.ok {
-        doc.data_json = with_source(doc.data_json, "local")
-        if blocked {
-            let w = "This site did not serve the page to this machine (status $status), so the content is missing or is a bot check."
-            if cloud_err.len() > 0 { w = "$w Firecrawl cloud did not fetch it either. $cloud_err" }
-            else if !cloud.on && !private { w = "$w Firecrawl cloud can fetch pages like this when FIRECRAWL_CLOUD is auto." }
-            doc.warning = w
-        }
-        return doc
-    }
-    let msg = local_err
-    if cloud_err.len() > 0 { msg = "$msg; Firecrawl cloud did not fetch it either: $cloud_err" }
-    Scraped { code: "FETCH_FAILED", error: msg, url: url.clone() }
 }

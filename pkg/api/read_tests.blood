@@ -1,0 +1,108 @@
+namespace fcb.api
+
+priv fn config() -> Config { Config { version: "0.4.0", seed: [7u8; 32] } }
+
+priv fn post(path: str, body: str) -> Request { Request { method: "POST", path: path.clone(), body: body.clone(), host: "localhost:3002" } }
+
+/// What a request comes to: the reply, or what is to be done.
+priv fn outcome(r: Request) -> str {
+    match read(config(), r) {
+        .Reply(p) => "${p.status} ${p.body}",
+        .Scrape { url, spec } => "scrape $url ${names(spec)} ${spec.warnings.len()}",
+        .Map { search, .. } => "map $search",
+        .Job(_) => "job",
+        .Forward => "forward",
+    }
+}
+
+priv fn names(s: ScrapeSpec) -> str {
+    let out = ""
+    for f in s.formats { out.push(f.name); out.push(",") }
+    out
+}
+
+priv fn spec_of(options: str) -> ScrapeSpec fails { Fault } {
+    let v = std.json.Value.parse(options) catch { std.json.Bad { .. } => fail bad("test JSON") }
+    scrape_spec(v, Support {}, SCRAPE_OWN)?
+}
+
+test "routes" {
+    assert outcome(Request { path: "/health" }) == "200 {\"status\":\"ok\",\"engine\":\"fcb\",\"version\":\"0.4.0\"}"
+    assert outcome(post("/v2/scrape", "{\"url\":\"example.com\"}")) == "scrape https://example.com/ markdown, 0"
+    assert outcome(post("/v1/scrape/", "{\"url\":\" http://example.com/a b \"}")) == "scrape http://example.com/a%20b markdown, 0"
+    assert outcome(post("/v2/map", "{\"url\":\"example.com\",\"search\":\"docs\"}")) == "map docs"
+    assert outcome(post("/v2/crawl", "{\"url\":\"example.com\"}")) == "job"
+    assert outcome(post("/v2/batch/scrape", "{\"urls\":[\"example.com\"]}")) == "job"
+    assert outcome(Request { path: "/v2/crawl/abc" }) == "job"
+    assert outcome(Request { path: "/v2/crawl/abc/errors" }) == "job"
+    assert outcome(Request { path: "/v2/crawl/active" }) == "job"
+    assert outcome(Request { path: "/v2/batch/scrape/abc", method: "DELETE" }) == "job"
+}
+
+test "what is not served here is the Cloud's, or nobody's" {
+    for path in ["/v2/search", "/v2/agent/123", "/v2/crawl/params-preview", "/v2/monitor/"] { assert outcome(post(path, "{}")) == "forward" }
+    assert outcome(post("/v2/scrape", "{\"alexandria\":[]}")) == "forward"
+    assert outcome(post("/v3/scrape", "{}")).starts_with("404 {\"success\":false,\"code\":\"NOT_FOUND\"")
+    assert outcome(Request { path: "/v2/scrape" }).starts_with("405 ")
+    assert outcome(Request { path: "/v2/crawl/abc", method: "PUT" }).starts_with("405 ")
+}
+
+test "requests that make no sense are a 400 that says why" {
+    let cases: Vec<(str, str, str)> = [
+        ("/v2/scrape", "", "must be JSON"),
+        ("/v2/scrape", "[1]", "must be a JSON object"),
+        ("/v2/scrape", "{}", "'url' field is required"),
+        ("/v2/scrape", "{\"url\":5}", "'url' field must be text"),
+        ("/v2/scrape", "{\"url\":\"  \"}", "'url' field is required"),
+        ("/v2/scrape", "{\"url\":\"about:blank\"}", "Invalid URL"),
+        ("/v2/scrape", "{\"url\":\"file:///etc/passwd\"}", "Only http and https"),
+        ("/v2/scrape", "{\"url\":\"a.com\",\"formats\":\"markdown\"}", "'formats' must be a list"),
+        ("/v2/scrape", "{\"url\":\"a.com\",\"formats\":[{}]}", "a name or an object"),
+        ("/v2/scrape", "{\"url\":\"a.com\",\"timeout\":\"5\"}", "'timeout' must be a number"),
+        ("/v2/scrape", "{\"url\":\"a.com\",\"timeout\":0}", "more than 0"),
+        ("/v2/scrape", "{\"url\":\"a.com\",\"timeout\":-1}", "'timeout' must be a number"),
+        ("/v2/scrape", "{\"url\":\"a.com\",\"includeTags\":[1]}", "'includeTags' must be a list of text"),
+        ("/v2/scrape", "{\"url\":\"a.com\",\"headers\":{\"X\":\"a\\r\\nY: b\"}}", "not a valid HTTP header"),
+        ("/v2/crawl", "{\"url\":\"a.com\",\"sitemap\":\"maybe\"}", "'sitemap' must be"),
+        ("/v2/crawl", "{\"url\":\"a.com\",\"delay\":1000}", "'delay' is in seconds"),
+        ("/v2/crawl", "{\"url\":\"a.com\",\"includePaths\":[\"(\"]}", "Invalid path pattern '('"),
+        ("/v2/crawl", "{\"url\":\"a.com\",\"excludePaths\":[\"a(?=b)\"]}", "Invalid path pattern"),
+        ("/v2/crawl", "{\"url\":\"a.com\",\"scrapeOptions\":[]}", "'scrapeOptions' must be an object"),
+        ("/v2/batch/scrape", "{\"urls\":[]}", "at least one URL"),
+        ("/v2/batch/scrape", "{\"urls\":[\"a.com\",\"ftp://b\"],\"ignoreInvalidURLs\":false}", "Invalid URL 'ftp://b'"),
+    ]
+    for (path, body, why) in cases {
+        let got = outcome(post(path, body))
+        assert got.starts_with("400 {\"success\":false,\"code\":\"BAD_REQUEST\"") && got.contains(why)
+    }
+}
+
+test "formats: names, objects, aliases, and a warning for the rest" {
+    let s = spec_of("{\"formats\":[\"markdown\",{\"type\":\"json\",\"schema\":{}},\"links\",\"summary\",\"markdown\",\"raw_html\"]}")?
+    assert names(s) == "markdown,links,rawHtml,"
+    assert s.warnings == ["These formats are not produced by the local engine and were skipped: json, summary."]
+    assert names(spec_of("{\"formats\":[]}")?) == "markdown,"
+    assert names(spec_of("{\"formats\":null}")?) == "markdown,"
+    assert names(spec_of("{\"formats\":[\"screenshot@fullPage\"]}")?) == ""
+}
+
+test "options that do nothing here are named, and defaults are not" {
+    let s = spec_of("{\"url\":\"x\",\"waitFor\":500,\"mobile\":true,\"actions\":[{\"type\":\"wait\"}],\"location\":{\"country\":\"DE\"},\"nonsense\":1}")?
+    assert s.warnings == ["These options are not supported by this server and were ignored: waitFor, mobile, actions, location, nonsense."]
+    let quiet = spec_of("{\"waitFor\":0,\"mobile\":false,\"actions\":[],\"fastMode\":true,\"blockAds\":false,\"proxy\":\"auto\",\"maxAge\":3600000,\"storeInCache\":true,\"removeBase64Images\":true,\"parsers\":[\"pdf\"],\"skipTlsVerification\":false,\"location\":null,\"origin\":\"js-sdk@4\",\"integration\":\"x\"}")?
+    assert quiet.warnings.len() == 0
+    assert spec_of("{\"parsers\":[]}")?.warnings.len() == 1
+    let many = "{"
+    for i in 0u64..500u64 { many.push("\"o$i\":1,") }
+    many.push("\"z\":1}")
+    assert spec_of(many)?.warnings[0].ends_with("and 481 more.")
+}
+
+test "options the host supports are read" {
+    let v = std.json.Value.parse("{\"waitFor\":250,\"mobile\":true,\"headers\":{\"X-A\":\"1\"},\"includeTags\":[\"article\"],\"excludeTags\":[\".ad\"],\"timeout\":5000.0,\"onlyMainContent\":false}")?
+    let s = scrape_spec(v, Support { options: ["waitFor", "mobile", "headers", "includeTags", "excludeTags"] }, SCRAPE_OWN)?
+    assert s.wait_for_ms == 250 && s.timeout_ms == 5000 && !s.only_main_content && s.warnings.len() == 0
+    assert s.other.len() == 1 && s.other[0].0 == "mobile" && s.other[0].1 == "true"
+    assert s.headers.len() == 1 && s.headers[0].0 == "X-A" && s.headers[0].1 == "1"
+    assert s.include_tags == ["article"] && s.exclude_tags == [".ad"]
+}

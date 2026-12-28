@@ -1,0 +1,156 @@
+/// URLs: one spelling for each page, and which ones belong to a crawl.
+namespace fcb.api
+
+/// A host without a leading "www." or a final dot, in lower case.
+pub fn bare_host(host: str) -> str {
+    let h = std.text.lower(host)
+    if h.ends_with(".") { h = h[..(h.len() - 1)].clone() }
+    if h.starts_with("www.") { h[4..].clone() } else { h }
+}
+
+/// The host of a URL in that form, or "" when it is not a URL.
+pub fn host_key(u: str) -> str {
+    let p = std.url.parse(u) catch { std.Malformed { .. } => return "" }
+    bare_host(p.host)
+}
+
+/// Whether a host, as `std.url.parse` leaves it, is an address and not a name.
+priv fn is_address(host: str) -> bool {
+    if host.starts_with("[") { return true }
+    let last = host[(try { host.rfind(".")? + 1 } catch { NotFound { .. } => 0 })..]
+    if last.len() == 0 { return false }
+    for i in 0..last.len() { if last.byte(i) < '0' || last.byte(i) > '9' { return false } }
+    true
+}
+
+/// The site a host is on, by the Public Suffix List: docs.example.co.uk is on example.co.uk, and each
+/// someone.github.io is a site of its own.
+pub fn site_domain(host: str) -> str {
+    // An address has no domain: 10.0.0.1 and 8.0.0.1 are not neighbours.
+    if is_address(host) { return host.clone() }
+    let d = registrable(host)
+    if d.len() == 0 { return host.clone() }
+    // host_key drops a leading "www.", also where it is the domain itself: www.gov.uk.
+    if d.starts_with("www.") { d[4..].clone() } else { d }
+}
+
+/// No fragment, and no trailing slash except on the root.
+pub fn canonical(u: str) -> str {
+    let t = u[..(u.find("#") ?? u.len())].clone()
+    let p = std.url.parse(t) catch { std.Malformed { .. } => return "" }
+    if t.ends_with("/") && p.path != "/" { t[..(t.len() - 1)].clone() } else { t }
+}
+
+/// What a caller typed, as a URL to fetch: "example.com" is https://example.com/.
+pub fn page_url(input: str) -> str fails { Fault } {
+    let t = input.trim()
+    if t.len() == 0 { fail bad("The 'url' field is required.") }
+    let u = std.url.parse(if t.contains("://") { t.clone() } else { "https://$t" }) catch {
+        std.Malformed { .. } => fail bad("Invalid URL '${clip(t)}'."),
+    }
+    if u.scheme != "http" && u.scheme != "https" { fail bad("Only http and https URLs can be scraped, not '${clip(t)}'.") }
+    u.href()
+}
+
+/// At most 200 bytes of what a caller sent, for an error message.
+priv fn clip(s: str) -> str {
+    if s.len() <= 200 { return s.clone() }
+    "${s[..s.floor_char_boundary(200)]}..."
+}
+
+/// The path of `u` with its query, which is what robots.txt rules are about.
+pub fn robots_target(u: str) -> str {
+    let p = std.url.parse(u) catch { std.Malformed { .. } => return u.clone() }
+    if p.query is .Some(q) { return "${p.path}?$q" }
+    p.path.clone()
+}
+
+priv const SKIPPED: [str; 49] = [
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "tiff", "avif", "css", "js", "mjs", "map", "woff", "woff2",
+    "ttf", "otf", "eot", "mp3", "mp4", "m4a", "mov", "avi", "webm", "wav", "ogg", "zip", "gz", "tar", "tgz", "bz2", "7z",
+    "rar", "dmg", "exe", "msi", "pkg", "deb", "rpm", "apk", "iso", "bin", "pdf", "doc", "docx", "xls", "xlsx", "ppt",
+]
+priv const SKIPPED_MORE: [str; 3] = ["pptx", "csv", "epub"]
+
+priv fn skipped_extension(path: str) -> bool {
+    let dot = path.rfind(".") ?? 0
+    if dot <= (path.rfind("/") ?? 0) || path.len() - dot > 6 { return false }
+    let ext = std.text.lower(path[(dot + 1)..])
+    for e in SKIPPED { if ext == e { return true } }
+    for e in SKIPPED_MORE { if ext == e { return true } }
+    false
+}
+
+/// The directory a crawl stays under unless the entire domain is asked for (Local's rule).
+pub fn scope_prefix(path: str) -> str {
+    if path.ends_with("/") { return path.clone() }
+    let slash = path.rfind("/") ?? 0
+    if path[(slash + 1)..].contains(".") { return path[..(slash + 1)].clone() }
+    "$path/"
+}
+
+/// Which links a crawl follows.
+pub struct Scope {
+    host: str = ""
+    domain: str = ""
+    path: str = ""
+    prefix: str = ""
+    entire_domain: bool = false
+    subdomains: bool = false
+    external: bool = false
+    full_url: bool = false
+    includes: Vec<regex.Matcher> = []
+    excludes: Vec<regex.Matcher> = []
+}
+
+priv const PATTERN_MAX: u64 = 2000
+priv const PATTERNS_MAX: u64 = 1000
+
+priv fn pattern(p: str) -> regex.Matcher fails { regex.Refused } {
+    let parsed = regex.parse_runtime(p)?
+    if parsed.info().has_lookaround { fail regex.Refused { from: 0, to: p.len(), why: "look-around is not supported" } }
+    regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })?
+}
+
+/// Patterns are searched for anywhere in the path unless they are anchored, and run in linear time.
+priv fn patterns(list: Vec<str>) -> Vec<regex.Matcher> fails { Fault } {
+    if list.len() > PATTERNS_MAX { fail bad("At most $PATTERNS_MAX path patterns are taken.") }
+    let out: Vec<regex.Matcher> = []
+    for p in list {
+        if p.len() > PATTERN_MAX { fail bad("Invalid path pattern '${clip(p)}': it is longer than $PATTERN_MAX bytes.") }
+        out.push(pattern(p) catch { regex.Refused { why, .. } => fail bad("Invalid path pattern '${clip(p)}': $why.") })
+    }
+    out
+}
+
+priv fn any_match(list: Vec<regex.Matcher>, text: str) -> bool {
+    for m in list { if regex.is_match(m, text) { return true } }
+    false
+}
+
+priv fn Scope.same_site(s: Scope, p: std.url.Url) -> bool {
+    let host = bare_host(p.host)
+    host == s.host || (s.subdomains && site_domain(host) == s.domain)
+}
+
+/// Whether a map lists `u`.
+pub fn Scope.on_site(s: Scope, u: str) -> bool {
+    let p = std.url.parse(u) catch { std.Malformed { .. } => return false }
+    (p.scheme == "http" || p.scheme == "https") && s.same_site(p) && s.chosen(u, p.path)
+}
+
+/// Whether a crawl follows `u`.
+pub fn Scope.allows(s: Scope, u: str) -> bool {
+    let p = std.url.parse(u) catch { std.Malformed { .. } => return false }
+    if (p.scheme != "http" && p.scheme != "https") || skipped_extension(p.path) { return false }
+    let same = s.same_site(p)
+    if !same && !s.external { return false }
+    if same && !s.entire_domain && !(p.path == s.path || p.path.starts_with(s.prefix) || "${p.path}/" == s.prefix) { return false }
+    s.chosen(u, p.path)
+}
+
+priv fn Scope.chosen(s: Scope, url: str, path: str) -> bool {
+    if s.includes.len() == 0 && s.excludes.len() == 0 { return true }
+    let text = if s.full_url { url.clone() } else { path.clone() }
+    !any_match(s.excludes, text) && (s.includes.len() == 0 || any_match(s.includes, text))
+}
