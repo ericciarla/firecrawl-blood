@@ -1,0 +1,130 @@
+/// Tables: which ones hold data, and how those are written.
+namespace fcb
+
+priv const K_COLSPAN: u64 = k("colspan");
+priv const K_ROWSPAN: u64 = k("rowspan");
+/// Wider tables are written without filling up their rows.
+priv const COLUMNS_MAX: u64 = 400
+
+priv fn span_of(h: [u8], x: Node, name: u64) -> u64 {
+    let v = node_attr(h, x, name)
+    if !v.on { return 1 }
+    let n: u64 = 0
+    for b in std.bytes.trim_ascii(h[v.s..v.e]) { if b < '0' || b > '9' || n > 100 { break }; n = n * 10 + (b - '0').to_u64() }
+    std.num.max(1, std.num.min(n, 50))
+}
+
+/// How many columns a table has, or 0 when it only arranges the page: it has one column, holds other
+/// tables, says so, or has no header but whole paragraphs in its cells (Local's rule).
+priv fn data_columns(mut c: Place, h: [u8], t: Tree, i: u64, at: Attrs) -> u64 {
+    if at.role.on { let r = std.bytes.trim_ascii(h[at.role.s..at.role.e]); if eq(r, "presentation") || eq(r, "none") { return 0 } }
+    let most: u64 = 0
+    let row: u64 = 0
+    let headed = false
+    let prose = false
+    // Where the open cell ends, and how much text it has.
+    let cell_end: u64 = 0
+    let text: u64 = 0
+    let j = i + 1
+    let end = t.nodes[i].end.to_u64()
+    while j < end {
+        if c.peek == 0 { return 0 }
+        c.peek -= 1
+        let x = t.nodes[j]
+        if x.tag == 0 {
+            let words = std.bytes.trim_ascii(h[x.at.to_u64()..x.after.to_u64()])
+            if words.len > 0 && j >= cell_end { return 0 }
+            text += words.len
+            if text > 400 { prose = true }
+        } else if x.tag == K_TABLE { return 0 }
+        else if x.tag == K_TR { row = 0 }
+        else if x.what & W_CELL != 0 {
+            row += span_of(h, x, K_COLSPAN)
+            most = std.num.max(most, row)
+            headed = headed || x.tag == K_TH
+            cell_end = x.end.to_u64()
+            text = 0
+        } else if x.tag == K_CAPTION { cell_end = x.end.to_u64() }
+        else if j < cell_end && (x.what & (W_LIST | W_HEADING) != 0 || x.tag == K_P || x.tag == K_PRE || x.tag == K_BLOCKQUOTE) { prose = true }
+        j = if x.what & W_SKIP != 0 { x.end.to_u64() } else { j + 1 }
+    }
+    if most < 2 || (prose && !headed) { 0 } else { most }
+}
+
+priv fn open_table(mut c: Writer, h: [u8], t: Tree, i: u64, at: Attrs) -> u64 {
+    let end = t.nodes[i].end
+    let columns = if c.flat > 0 || c.in_grid { 0 } else { data_columns(mut c.place, h, t, i, at) }
+    raise(mut c, BLANK_LINE)
+    if columns == 0 { ends(mut c, end, .Block, 0); return i + 1 }
+    c.grid = Grid { columns }
+    c.in_grid = true
+    ends(mut c, end, .Table, 0)
+    i + 1
+}
+
+/// Whether a row has a cell.
+priv fn has_cell(t: Tree, i: u64) -> bool {
+    let j = i + 1
+    while j < t.nodes[i].end.to_u64() {
+        if t.nodes[j].what & W_CELL != 0 { return true }
+        j = std.num.max(t.nodes[j].end.to_u64(), j + 1)
+    }
+    false
+}
+
+priv fn open_row(mut c: Writer, t: Tree, i: u64) -> u64 {
+    if !has_cell(t, i) { return t.nodes[i].end.to_u64() }
+    if c.grid.rows > 0 { c.gap = LINE }
+    c.grid.column = 0
+    ready(mut c, 0)
+    c.out.push_byte('|')
+    ends(mut c, t.nodes[i].end, .Row, 0)
+    i + 1
+}
+
+/// Leaves out the columns that a cell further up covers.
+priv fn skip_covered(mut out: std.bytes.Bytes, mut g: Grid) {
+    while g.column < g.covered.len() && g.covered[g.column] > 0 {
+        g.covered[g.column] -= 1
+        g.column += 1
+        out.push_str(" |")
+    }
+}
+
+priv fn open_cell(mut c: Writer, h: [u8], i: u64, x: Node) -> u64 {
+    let wide = span_of(h, x, K_COLSPAN)
+    let high = span_of(h, x, K_ROWSPAN)
+    skip_covered(mut c.out, mut c.grid)
+    if high > 1 && c.grid.column + wide <= COLUMNS_MAX {
+        while c.grid.covered.len() < c.grid.column + wide { c.grid.covered.push(0) }
+        for j in c.grid.column..(c.grid.column + wide) { c.grid.covered[j] = (high - 1).to_u32() }
+    }
+    c.grid.column += wide
+    c.out.push_byte(' ')
+    c.gap = 0
+    c.flat += 1
+    ends(mut c, x.end, .Cell, wide)
+    i + 1
+}
+
+priv fn end_cell(mut c: Writer, wide: u64) {
+    close_marks(mut c, 0)
+    if last(c.out) != ' ' { c.out.push_byte(' ') }
+    c.out.push_byte('|')
+    for _ in 1..wide { c.out.push_str(" |") }
+    c.gap = 0
+    c.flat -= 1
+}
+
+priv fn end_row(mut c: Writer) {
+    skip_covered(mut c.out, mut c.grid)
+    if c.grid.columns <= COLUMNS_MAX { while c.grid.column < c.grid.columns { c.out.push_str(" |"); c.grid.column += 1 } }
+    c.grid.rows += 1
+    c.gap = LINE
+    if c.grid.rows > 1 { return }
+    let columns = c.grid.column
+    ready(mut c, 0)
+    c.out.push_byte('|')
+    for _ in 0..columns { c.out.push_str(" --- |") }
+    c.gap = LINE
+}

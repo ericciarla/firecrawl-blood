@@ -1,0 +1,152 @@
+/// Menus and copyright lines at the top and the bottom of the finished Markdown.
+namespace fcb
+
+@derive(Copy) priv struct Block {
+    s: u64
+    e: u64
+    visible: u64 = 0
+    link_text: u64 = 0
+    links: u64 = 0
+    code: bool = false
+    prose: bool = false
+}
+
+/// Counts a markdown block's visible characters, characters inside link text, and links.
+priv fn measure(m: [u8], mut b: Block) {
+    let i = b.s
+    let depth: u64 = 0
+    let line_start = true
+    while i < b.e {
+        let ch = m[i]
+        if ch == '\n' { line_start = true; i += 1; continue }
+        if line_start && (ch == '-' || ch == '>') && i + 1 < b.e && m[i + 1] == ' ' { i += 2; line_start = false; continue }
+        line_start = false
+        if ch == '[' { depth += 1; i += 1; continue }
+        if ch == ']' && depth > 0 {
+            depth -= 1
+            if i + 1 < b.e && m[i + 1] == '(' {
+                let par: u64 = 0
+                let j = i + 1
+                while j < b.e {
+                    if m[j] == '(' { par += 1 }
+                    if m[j] == ')' { par -= 1; if par == 0 { break } }
+                    j += 1
+                }
+                if depth == 0 { b.links += 1 }
+                i = j + 1
+                continue
+            }
+            i += 1
+            continue
+        }
+        if is_ws(ch) || ch == '*' || ch == '`' || ch == '|' || ch == '!' { i += 1; continue }
+        b.visible += 1
+        if depth > 0 { b.link_text += 1 }
+        i += 1
+    }
+    let first = m[b.s]
+    let listish = first == '-' || first == '|' || first == '#' || (first >= '0' && first <= '9')
+    b.prose = !b.code && !listish && b.visible >= b.link_text + 60
+}
+
+/// How many backticks the line `s..e` opens with, behind a list or quote mark perhaps, when that is
+/// enough for a fence.
+priv fn fence_run(m: [u8], s: u64, e: u64) -> u64 {
+    let i = s
+    while i < e && (m[i] == ' ' || m[i] == '-' || m[i] == '>') { i += 1 }
+    let from = i
+    while i < e && m[i] == '`' { i += 1 }
+    if i - from >= 3 { i - from } else { 0 }
+}
+
+priv fn split_blocks(m: [u8]) -> Vec<Block> {
+    let out: Vec<Block> = []
+    // The length of the open fence, or 0.
+    let fence: u64 = 0
+    let open = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= m.len {
+        let nl = std.bytes.find_byte(m, i, m.len, '\n')
+        let ticks = fence_run(m, i, nl)
+        if ticks > 0 { if fence == 0 { fence = ticks } else if ticks >= fence { fence = 0 } }
+        if nl == i && fence == 0 {
+            if open { out.push(Block { s: from, e: i - 1, code: std.bytes.starts_with(m[from..], "```") }) }
+            open = false
+        } else if !open {
+            open = true
+            from = i
+        }
+        i = nl + 1
+    }
+    if open { out.push(Block { s: from, e: m.len, code: std.bytes.starts_with(m[from..], "```") }) }
+    out
+}
+
+/// Local's strip_edge_link_blocks on markdown: before the first and after the last paragraph of
+/// prose, drop short blocks that are nearly all short links, and a closing copyright line. A
+/// block introduced by a subheading stays, and pages without real prose are left alone. Only the
+/// blocks at the edges are measured on a page with enough prose.
+priv fn strip_edges(move md: std.bytes.Bytes) -> std.bytes.Bytes {
+    let m = md.view_of()
+    let bs = split_blocks(m)
+    let n = bs.len()
+    let first: u64 = 0
+    while first < n {
+        measure(m, mut bs[first])
+        if bs[first].prose { break }
+        first += 1
+    }
+    if first >= n { return md }
+    let tail = n - 1
+    while tail > first {
+        measure(m, mut bs[tail])
+        if bs[tail].prose { break }
+        tail -= 1
+    }
+    if tail == first { return md }
+    let chars = bs[first].visible - bs[first].link_text + bs[tail].visible - bs[tail].link_text
+    let x = first + 1
+    while x < tail && chars < 500 {
+        measure(m, mut bs[x])
+        if bs[x].prose { chars += bs[x].visible - bs[x].link_text }
+        x += 1
+    }
+    if chars < 500 { return md }
+    let out = std.bytes.Bytes.new()
+    let dropped = false
+    let kept: u64 = 0
+    for i in 0..n {
+        if i == first {
+            if !dropped && n - 1 == tail { return md }
+            if kept > 0 { out.push_str("\n\n") }
+            out.push_bytes(m[bs[first].s..bs[tail].e])
+            kept += 1
+        }
+        if i >= first && i <= tail { continue }
+        let b = bs[i]
+        let after_sub = i > 0 && std.bytes.starts_with(m[bs[i - 1].s..bs[i - 1].e], "##")
+        let drop = false
+        if !after_sub && !b.code && m[b.s] != '#' && b.visible > 0 {
+            let link_row = b.links >= 3 && b.visible <= 500 && b.link_text * 100 >= b.visible * 80
+                && b.link_text / b.links <= 30 && std.bytes.find(m, b.s, b.e, "![") >= b.e
+            let copyright = false
+            if i > tail && b.visible <= 200 && b.links <= 6 {
+                let low = std.text.lower(std.text.from_utf8_lossy(m[b.s..b.e]))
+                copyright = low.contains("\u{a9}") || low.contains("all rights reserved") || low.contains("(c) 20")
+            }
+            drop = link_row || copyright
+        }
+        if drop { dropped = true; continue }
+        if kept > 0 { out.push_str("\n\n") }
+        out.push_bytes(m[b.s..b.e])
+        kept += 1
+    }
+    out
+}
+
+priv fn strip_edge_link_blocks(md: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(md.len())
+    b.push_str(md)
+    text_of(strip_edges(move b))
+}

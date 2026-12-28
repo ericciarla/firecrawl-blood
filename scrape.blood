@@ -224,6 +224,7 @@ priv fn scrape_html(move text: str, at: str, status: u16, ctype: str, spec: api.
         p.blocked = true
         p.warnings.push("This site did not serve the page to this machine (status $status), so the content is missing or is a bot check.")
     } else if status >= 200 && status < 400 && needs_browser(text, c.markdown) { p.warnings.push(JS_WARNING.clone()) }
+    if c.cut { p.warnings.push("This page is too large to be converted whole, so its end is missing.") }
     if spec.wants("rawHtml") { p.raw_html = .Some(move text) }
     if spec.wants("markdown") { p.markdown = .Some(c.markdown) }
     Landing { got: .Page(p), links: c.links, title: c.title }
