@@ -2,7 +2,7 @@
 
 usage: python3 tests/fuzz.py ./fcb [--seconds 60] [--from SEED], or --show SEED to see one page
 """
-import argparse, asyncio, gzip, os, random, subprocess, sys, threading, time, zlib
+import argparse, asyncio, gzip, os, random, re, subprocess, sys, threading, time, zlib
 
 ODD = ["é", "İ", "K", "ß", "ﬁ", "漢", "\U0001f600", "\u2028", "\ufeff", "\u00a0", "\u0301", "\0", "\x85", "\x1b", "\r", "\t", "\n", " ", "", "\ufffd", "ſ", "Ω", "\u200b"]
 RAW = [b"\xff", b"\xc3", b"\xe9", b"\xf0\x9f", b"\x80", b"\xed\xa0\x80", b"\xc0\xaf", b"\xfe\xff", b"\x1b$B"]
@@ -127,7 +127,7 @@ class Page:
     def robots(self):
         r = self.r
         lines = [self.mix(r.choice(["User-agent: *", "User-agent: firecrawl", "Disallow: /", "Disallow: /*.pdf$", "Allow: /p", "Disallow /x", "Crawl-delay: 0", "Crawl-delay: 1e99", "Crawl-delay: -1", "Sitemap: /sitemap.xml", "Sitemap: http://[", "# note", ":", "Disallow: %E2%82", "Disallow: /%", "Disallow: ****$"])) for _ in range(r.randint(0, 12))]
-        return self.coded(r.choice(["\n", "\r\n", "\r"]).join(lines).replace("Crawl-delay: 1", "Crawl-delay: 0"))
+        return self.coded(r.choice(["\n", "\r\n", "\r"]).join(re.sub("[1-9]", "0", l) if "elay" in l else l for l in lines))
 
     def sitemap(self, host, seed):
         r = self.r

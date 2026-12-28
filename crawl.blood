@@ -98,7 +98,7 @@ priv fn pump(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>) needs { std
             if slow > 0 { r.told = true }
             (step, slow)
         }
-        if slow > 0 { std.sys.Stdio.eprintln("This site's robots.txt asks for ${slow.to_f64() / 1000.0} s between pages, so they are fetched one at a time. --delay SECONDS sets another pace.") }
+        if slow > 0 { std.sys.Stdio.eprintln("This site's robots.txt asks for ${if slow % 1000 == 0 { "${slow / 1000}" } else { "${slow.to_f64() / 1000.0}" }} s between pages, so they are fetched one at a time. --delay SECONDS sets another pace.") }
         match step {
             .Fetch(t) => { let _ = ch.try_send(t) }
             // Between two pages of a crawl with a delay nothing else is running.
