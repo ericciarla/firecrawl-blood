@@ -1,0 +1,105 @@
+/// The Firecrawl API without its web server. JSON comes in as a `Request`; what must be fetched goes
+/// out as data; results come back in; a `Reply` goes out. Nothing here touches the network, the disk
+/// or a clock: the host passes the time in.
+namespace fcb.api
+
+/// One call, as the web server or a tool received it.
+pub struct Request {
+    /// In capitals: "GET".
+    pub method: str = "GET"
+    /// Without its query: "/v2/crawl/1234".
+    pub path: str = ""
+    /// Without its "?": "skip=10".
+    pub query: str = ""
+    pub body: str = ""
+    /// The Host header, for the links in a reply.
+    pub host: str = "localhost"
+}
+
+/// Always application/json.
+pub struct Reply {
+    pub status: u16 = 200
+    pub body: str = ""
+}
+
+/// Why something was not done: a code programs can test, and one sentence for people.
+pub struct Fault {
+    pub code: str
+    pub error: str
+}
+
+/// What the host can do beyond fetching a page. Anything asked for that is not here is left out,
+/// and the reply says so.
+pub struct Support {
+    /// By the API's names: "markdown", "html", "rawHtml", "links", "screenshot"...
+    pub formats: Vec<str> = ["markdown", "html", "rawHtml", "links"]
+    /// Scrape options that work: "headers", "includeTags", "excludeTags", "waitFor", "actions", "mobile"...
+    pub options: Vec<str> = ["headers", "includeTags", "excludeTags"]
+}
+
+/// One entry of `formats`. `options` is the entry as it was sent, for formats that take settings:
+/// {"type":"screenshot","fullPage":true}. It is empty when only the name was sent.
+pub struct Format {
+    pub name: str
+    pub options: str = ""
+}
+
+/// How to scrape a page. Options the host does not support keep their defaults here.
+pub struct ScrapeSpec {
+    /// Supported ones only, each once, in the order asked for.
+    pub formats: Vec<Format> = [Format { name: "markdown" }]
+    pub only_main_content: bool = true
+    pub include_tags: Vec<str> = []
+    pub exclude_tags: Vec<str> = []
+    /// Sent to the site with the request.
+    pub headers: Vec<(str, str)> = []
+    pub timeout_ms: u64 = 30_000
+    pub wait_for_ms: u64 = 0
+    /// Every other supported option, as the JSON that was sent: ("actions", "[{...}]").
+    pub other: Vec<(str, str)> = []
+    /// The whole options object as it was sent, for passing on.
+    pub raw: str = "{}"
+    /// About what was left out. The reply carries them; the host need not look.
+    pub warnings: Vec<str> = []
+}
+
+pub fn ScrapeSpec.wants(s: ScrapeSpec, format: str) -> bool {
+    for f in s.formats { if f.name == format { return true } }
+    false
+}
+
+/// A JSON object's members, written as they are added. The caller adds a name once.
+pub struct Fields {
+    json: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// A page the host scraped.
+pub struct Page {
+    /// Where it was in the end, after redirects.
+    pub url: str = ""
+    pub status: u16 = 200
+    pub content_type: str = ""
+    /// Which part of the host made it: "local-fetch", "local-pdf", "local-document"...
+    pub engine: str = "local-fetch"
+    pub source: str = "local"
+    pub markdown: Option<str> = .None
+    pub html: Option<str> = .None
+    pub raw_html: Option<str> = .None
+    pub links: Option<Vec<str>> = .None
+    /// Other formats and members of the document, such as `screenshot`.
+    pub extra: Fields = Fields {}
+    /// title, description, ogTitle... Leave out any name that `reserved` knows: those are written
+    /// from the members above.
+    pub metadata: Fields = Fields {}
+    /// Whether the site refused, so that the content is missing or a bot check.
+    pub blocked: bool = false
+    pub warnings: Vec<str> = []
+}
+
+/// What came of one page.
+pub enum Scraped {
+    Page(Page)
+    /// A finished document, as JSON: what Firecrawl's cloud answered.
+    Document { json: str }
+    Failed(Fault)
+}

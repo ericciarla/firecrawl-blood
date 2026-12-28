@@ -1,0 +1,29 @@
+/// Writing JSON objects member by member.
+namespace fcb.api
+
+priv const RESERVED: [str; 6] = ["sourceURL", "url", "statusCode", "contentType", "engine", "creditsUsed"]
+
+priv fn key(mut f: Fields, name: str) {
+    if f.json.len() > 0 { f.json.push_byte(',') }
+    f.json.push_str(std.json.encode(name))
+    f.json.push_byte(':')
+}
+
+/// A string member.
+pub fn Fields.text(mut f: Fields, name: str, value: str) { f.raw(name, std.json.encode(value)) }
+
+pub fn Fields.number(mut f: Fields, name: str, value: u64) { f.raw(name, "$value") }
+
+/// A member whose value is already JSON.
+pub fn Fields.raw(mut f: Fields, name: str, json: str) {
+    key(mut f, name)
+    f.json.push_str(json)
+}
+
+pub fn Fields.is_empty(f: Fields) -> bool { f.json.len() == 0 }
+
+/// Whether the API writes the metadata member `name` itself.
+pub fn reserved(name: str) -> bool {
+    for r in RESERVED { if name == r { return true } }
+    false
+}

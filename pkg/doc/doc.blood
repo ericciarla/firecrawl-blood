@@ -1,0 +1,76 @@
+/// The shape every document converter shares: bytes and limits in, Markdown or a reason out.
+namespace fcb.doc
+
+/// What one conversion may use. A converter counts as it goes and never trusts a size it reads
+/// from the file.
+@derive(Copy)
+pub struct Limits {
+    /// Bytes of Markdown to return. Past it, cut at a line and set `Document.warning`.
+    pub max_markdown: u64 = 33_554_432
+    /// Bytes to unpack in total, over every stream and every archive entry.
+    pub max_unpacked: u64 = 134_217_728
+    /// When to stop, on the clock of `std.perf.now_ns()`.
+    pub deadline_ns: u64 = std.u64.MAX
+}
+
+pub fn Limits.expired(l: Limits) -> bool { std.perf.now_ns() >= l.deadline_ns }
+
+pub struct Document {
+    pub markdown: str = ""
+    pub title: str = ""
+    /// Pages, slides or sheets; 0 when the format has none.
+    pub pages: u64 = 0
+    /// Pages, from 1, whose text is only a picture.
+    pub needs_ocr: Vec<u64> = []
+    /// Other facts the file states about itself, such as ("author", "Ada Lovelace").
+    pub metadata: Vec<(str, str)> = []
+    /// One sentence for the caller when something is missing from `markdown`, else empty.
+    pub warning: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Reason { WrongType, Damaged, Encrypted, TooLarge, TooSlow, Unsupported }
+
+pub enum Converted {
+    Done(Document)
+    /// `message` is one sentence for the caller, without the address.
+    Refused { reason: Reason, message: str }
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Web, Pdf, Office }
+
+/// The extension of a URL path in lower case, or nothing when it does not look like one.
+pub fn extension(path: str) -> str {
+    let from = try { path.rfind("/")? + 1 } catch { NotFound { .. } => 0 }
+    let name = path[from..]
+    let dot = name.rfind(".") ?? name.len()
+    if dot + 1 >= name.len() || name.len() - dot > 6 { return "" }
+    let ext = std.text.lower(name[(dot + 1)..])
+    for i in 0..ext.len() {
+        let b = ext.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return "" }
+    }
+    ext
+}
+
+priv const OFFICE: [str; 11] = ["docx", "doc", "xlsx", "xls", "pptx", "ppt", "odt", "ods", "odp", "rtf", "epub"]
+priv const OFFICE_TYPES: [str; 6] = ["officedocument", "msword", "ms-excel", "ms-powerpoint", "opendocument", "epub+zip"]
+
+priv fn space_or_bom(b: u8) -> bool {
+    b == ' ' || (b >= 9 && b <= 13) || b == 0xef || b == 0xbb || b == 0xbf
+}
+
+/// Whether a response is a document, from its first bytes, then its type and the URL's extension.
+/// The bytes win, because servers send PDFs as text/html. `mime` is in lower case, without its
+/// parameters.
+pub fn sniff(body: [u8], mime: str, ext: str) -> Kind {
+    let at: u64 = 0
+    while at < body.len() && at < 32 && space_or_bom(body[at]) { at += 1 }
+    if body[at..].starts_with(b"%PDF-") { return .Pdf }
+    if body.starts_with(b"{\\rtf") || mime == "application/rtf" || mime == "text/rtf" { return .Office }
+    for t in OFFICE_TYPES { if mime.contains(t) { return .Office } }
+    let packed = body.starts_with(b"PK\x03\x04") || body.starts_with(b"\xd0\xcf\x11\xe0")
+    if packed { for e in OFFICE { if ext == e { return .Office } } }
+    if mime == "application/pdf" { .Pdf } else { .Web }
+}

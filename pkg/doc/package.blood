@@ -1,0 +1,6 @@
+/// What fcb asks of a document converter, and how it tells a document from a web page.
+Package {
+    name: "fcb.doc"
+    version: "0.4.0"
+    caps: []
+}
