@@ -1,0 +1,19 @@
+namespace fcb.mcp
+
+test "every listing is JSON, and names only tools it lists" {
+    for cloud in [Cloud.Off, Cloud.Open, Cloud.Account] {
+        let v = std.json.Value.parse(tool_list(cloud))?
+        let tools = items_of(v.get("tools")?)
+        let names = [text_at(t, "name") for t in tools]
+        assert names.len() == (if cloud == Cloud.Account { 37 } else if cloud == Cloud.Open { 11 } else { 10 })
+        for t in TOOLS {
+            if names.contains(t.name) || t.name.starts_with("firecrawl_monitor") { continue }
+            for shown in tools { assert !text_at(shown, "description").contains(t.name) }
+            assert !about(cloud).contains(t.name)
+        }
+    }
+}
+
+test "every input schema is JSON" {
+    for t in TOOLS { if t.place == Place.Here { let _ = std.json.Value.parse(t.input)? } }
+}

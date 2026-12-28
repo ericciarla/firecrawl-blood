@@ -1,0 +1,110 @@
+/// Reading and changing JSON values.
+namespace fcb.mcp
+
+/// A JSON object that can be changed. If a name is there twice, the last one counts, as in JavaScript.
+pub struct Obj {
+    keys: Vec<str> = []
+    values: Vec<std.json.Value> = []
+}
+
+/// The members of `v`; none when it is not an object.
+pub fn Obj.of(move v: std.json.Value) -> Obj {
+    match move v {
+        .Object { keys, values } => Obj { keys: Vec { items: keys }, values: Vec { items: values } },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => Obj {},
+    }
+}
+
+pub fn Obj.find(o: Obj, key: str) -> Option<u64> {
+    let i = o.keys.len()
+    while i > 0 {
+        i -= 1
+        if o.keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Obj.get(o: Obj, key: str) -> Option<view std.json.Value> {
+    if o.find(key) is .Some(i) { .Some(o.values[i]) } else { .None }
+}
+
+pub fn Obj.put(mut o: Obj, key: str, move v: std.json.Value) {
+    if o.find(key) is .Some(i) { o.values[i] = move v } else { o.keys.push(key.clone()); o.values.push(move v) }
+}
+
+pub fn Obj.put_text(mut o: Obj, key: str, s: str) { o.put(key, text(s)) }
+pub fn Obj.put_number(mut o: Obj, key: str, n: u64) { o.put(key, std.json.Value.from_u64(n)) }
+
+/// Takes every member of that name out, and gives back the last.
+pub fn Obj.take(mut o: Obj, key: str) -> Option<std.json.Value> {
+    let got: Option<std.json.Value> = .None
+    while o.find(key) is .Some(i) {
+        let _ = o.keys.remove(i) ?? ""
+        let v = o.values.remove(i) ?? std.json.Value.Null
+        if got is .None { got = .Some(move v) }
+    }
+    got
+}
+
+/// The member as text; empty when it is missing or something else.
+pub fn Obj.text(o: Obj, key: str) -> str {
+    if o.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+pub fn Obj.value(move o: Obj) -> std.json.Value {
+    let Obj { keys, values } = move o
+    .Object { keys: keys.items, values: values.items }
+}
+
+priv fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn flag(b: bool) -> std.json.Value { .Bool { value: b } }
+priv fn list(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+
+/// The items of an array; none when it is something else.
+priv fn items_of(move v: std.json.Value) -> Vec<std.json.Value> {
+    match move v {
+        .List { items } => Vec { items },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => [],
+    }
+}
+
+/// A member of `v` as text; empty when it is missing or something else.
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(m) { m.as_str() ?? "" } else { "" }
+}
+
+/// `v` as JSON.stringify(v, null, 2) writes it.
+priv fn pretty(v: std.json.Value) -> str { std.json.format_pretty(v.encode()) ?? v.encode() }
+
+/// How many bytes `b` takes inside a JSON string.
+@inline
+priv fn escaped(b: u8) -> u64 {
+    if b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t' || b == 8 || b == 12 { 2 } else if b < 32 { 6 } else { 1 }
+}
+
+priv fn escaped_len(s: str) -> u64 {
+    let n: u64 = 0
+    let bytes: [u8] = s
+    for b in bytes { n += escaped(b) }
+    n
+}
+
+/// How many characters `s` has.
+priv fn chars(s: str) -> u64 {
+    let n: u64 = 0
+    let bytes: [u8] = s
+    for b in bytes { if b < 128 || b >= 192 { n += 1 } }
+    n
+}
+
+/// What JavaScript calls the type of `v`, as zod writes it.
+priv fn type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}

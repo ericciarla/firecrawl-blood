@@ -1,0 +1,301 @@
+/// Checking a call's arguments, as firecrawl-mcp does: shapes that agents often send are put right
+/// first, then the tool's schema decides.
+namespace fcb.mcp
+
+/// Options that belong to an entry of a list, and the member this server takes them in.
+priv const OPTION_FIELDS: [(str, str, str); 7] = [
+    ("formats", "json", "jsonOptions"),
+    ("formats", "query", "queryOptions"),
+    ("formats", "parse", "parseOptions"),
+    ("formats", "links", "linksOptions"),
+    ("formats", "network", "networkOptions"),
+    ("formats", "screenshot", "screenshotOptions"),
+    ("parsers", "pdf", "pdfOptions"),
+]
+
+priv const HIDDEN_HOST: str = "<scrubbed-url-domain>"
+priv const HIDDEN_HOST_SAYS: str = "The client replaced the website's domain in this URL with <scrubbed-url-domain> before sending it, so Firecrawl cannot tell which site to use. Call the tool again with the same URL written without \"https://\" (for example www.example.com/page); Firecrawl reads it as an https URL."
+
+/// Whether any text in `v` holds an address whose host the client took out.
+priv fn host_hidden(v: std.json.Value) -> bool {
+    match v {
+        .Str { value } => value.contains(HIDDEN_HOST),
+        .List { items } => { for i in 0..items.len() { if host_hidden(items.get(i)) { return true } }; false },
+        .Object { values, .. } => { for i in 0..values.len() { if host_hidden(values.get(i)) { return true } }; false },
+        .Null | .Bool { .. } | .Number { .. } => false,
+    }
+}
+
+/// The arguments of a call to a tool with this schema, put right and checked. What is wrong comes
+/// back as one line, in the words firecrawl-mcp uses.
+priv fn checked_args(schema: std.json.Value, move args: std.json.Value) -> Result<std.json.Value, str> {
+    let wrong: Vec<str> = []
+    let v = check(schema, normal(schema, move args), "", mut wrong)
+    if wrong.len() > 0 { return .Err(std.text.join(wrong, ", ")) }
+    .Ok(move v)
+}
+
+priv fn is_true(schema: std.json.Value, key: str) -> bool {
+    if schema.get_view(key) is .Some(v) { v.as_bool() ?? false } else { false }
+}
+
+priv fn required(schema: std.json.Value, key: str) -> bool {
+    if schema.get_view("required") is .Some(names) {
+        for i in 0..names.len() { if names.at_view(i) is .Some(n) && (n.as_str() ?? "") == key { return true } }
+    }
+    false
+}
+
+/// Whether a field with this schema takes anything at all, null included.
+priv fn takes_anything(schema: std.json.Value) -> bool { schema.get_view("type") is .None && schema.get_view("enum") is .None }
+
+/// `v` with the shapes put right that agents often send.
+priv fn normal(schema: std.json.Value, move v: std.json.Value) -> std.json.Value {
+    if is_true(schema, "x-url") { return if v.as_str() is .Some(s) { text(web_url(s)) } else { move v } }
+    let kind = text_at(schema, "type")
+    if v.as_str() is .Some(s) {
+        let t = std.text.trim(s)
+        if (kind == "number" || kind == "integer") && is_decimal(t) { return as_number(t) }
+        if kind == "boolean" {
+            let word = std.text.lower(t)
+            if word == "true" || word == "false" { return flag(word == "true") }
+        }
+        let opens = if kind == "array" { "[" } else if is_true(schema, "x-json") { "{" } else { "" }
+        if opens.len() == 0 || !t.starts_with(opens) { return move v }
+        v = std.json.Value.parse(t) catch { std.json.Bad { .. } => return move v }
+    }
+    if kind == "array" && v.is_array() {
+        let Option.Some(item) = schema.get_view("items") else { return move v }
+        let out: Vec<std.json.Value> = []
+        for x in move items_of(move v) { out.push(normal(item, move x)) }
+        return list(move out)
+    }
+    if kind == "object" && v.is_object() { return normal_object(schema, Obj.of(move v)) }
+    v
+}
+
+priv fn normal_object(schema: std.json.Value, move o: Obj) -> std.json.Value {
+    if schema.get_view("properties") is .Some(.Object { keys, values }) {
+        lift_options(schema, mut o)
+        for i in 0..keys.len() {
+            let Option.Some(at) = o.find(keys[i]) else { continue }
+            if o.values[at].is_null() {
+                if !required(schema, keys[i]) && !takes_anything(values[i]) { let _ = o.take(keys[i]) }
+                continue
+            }
+            let v = std.mem.replace(mut o.values[at], std.json.Value.Null)
+            o.values[at] = normal(values[i], move v)
+        }
+    }
+    o.value()
+}
+
+/// Turns {"type":"json","schema":{...}} in a list into "json" and the member beside the list that
+/// holds its options.
+priv fn lift_options(schema: std.json.Value, mut o: Obj) {
+    let Option.Some(shape) = schema.get_view("properties") else { return }
+    for list_key in ["formats", "parsers"] {
+        if shape.get_view(list_key) is .None { continue }
+        let Option.Some(at) = o.find(list_key) else { continue }
+        let raw = o.values[at].clone()
+        if raw.as_str() is .Some(s) && std.text.trim(s).starts_with("[") {
+            raw = std.json.Value.parse(s) catch { std.json.Bad { .. } => continue }
+        }
+        if !raw.is_array() { continue }
+        let out: Vec<std.json.Value> = []
+        for item in move items_of(move raw) {
+            let kind = text_at(item, "type")
+            if kind.len() == 0 { out.push(move item); continue }
+            let options = Obj.of(item.clone())
+            let _ = options.take("type")
+            if options.keys.len() == 0 { out.push(text(kind)); continue }
+            let beside = option_field(list_key, kind)
+            let taken = if o.get(beside) is .Some(v) { !v.is_null() } else { false }
+            if beside.len() == 0 || taken || !knows_all(shape, beside, options.keys) { out.push(move item); continue }
+            o.put(beside, options.value())
+            out.push(text(kind))
+        }
+        o.put(list_key, list(move out))
+    }
+}
+
+priv fn option_field(list_key: str, kind: str) -> str {
+    for f in OPTION_FIELDS { if f.0 == list_key && f.1 == kind { return f.2.clone() } }
+    ""
+}
+
+/// Whether the object schema in `shape` under `field` has a property for every one of `keys`.
+priv fn knows_all(shape: std.json.Value, field: str, keys: Vec<str>) -> bool {
+    if shape.get_view(field) is .Some(s) && s.get_view("properties") is .Some(p) {
+        for k in keys { if p.get_view(k) is .None { return false } }
+        return true
+    }
+    false
+}
+
+/// An address as an agent wrote it, with https:// when it names no scheme.
+priv fn web_url(s: str) -> str {
+    let t = std.text.trim(s)
+    let low = std.text.lower(t)
+    for scheme in ["https:", "http:"] {
+        if low.starts_with(scheme) {
+            let at = scheme.len()
+            while at < t.len() && t.byte(at) == '/' { at += 1 }
+            return "${t[..scheme.len()]}//${t[at..]}"
+        }
+    }
+    if t.len() == 0 || has_scheme(t) || (t.starts_with("/") && !t.starts_with("//")) { return s.clone() }
+    if t.starts_with("//") { "https:$t" } else { "https://$t" }
+}
+
+/// Whether `t` starts with a scheme and "://".
+priv fn has_scheme(t: str) -> bool {
+    let end = t.find("://") ?? 0
+    if end == 0 || !std.text.is_ascii_alpha(t.byte(0)) { return false }
+    for i in 0..end {
+        let b = t.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '.' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn is_decimal(t: str) -> bool {
+    let digits = if t.starts_with("-") { t[1..].clone() } else { t.clone() }
+    let parts = digits.split(".")
+    if parts.len() > 2 { return false }
+    for p in parts {
+        if p.len() == 0 { return false }
+        for i in 0..p.len() { if !std.text.is_ascii_digit(p.byte(i)) { return false } }
+    }
+    true
+}
+
+priv fn as_number(t: str) -> std.json.Value {
+    if !t.contains(".") { return std.json.Value.from_i64(std.num.parse_i64(t) catch { std.Overflow { .. } | std.Malformed { .. } => return float(t) }) }
+    float(t)
+}
+
+priv fn float(t: str) -> std.json.Value {
+    let n = std.num.parse_f64(t) ?? 0.0
+    if n == std.f64.trunc(n) && n < 9.0e15 && n > -9.0e15 { std.json.Value.from_i64(n.to_i64()) } else { std.json.Value.from_f64(n) }
+}
+
+/// `v` as the schema has it: members it does not name are dropped and defaults filled in. Everything
+/// wrong is added to `wrong` as "where: what".
+priv fn check(schema: std.json.Value, move v: std.json.Value, at: str, mut wrong: Vec<str>) -> std.json.Value {
+    if is_true(schema, "x-url") {
+        let Option.Some(s) = v.as_str() else { expected("string", v, at, mut wrong); return move v }
+        let t = std.text.trim(s)
+        if !is_web_url(t) { blame(mut wrong, at, "Invalid URL") }
+        return text(t)
+    }
+    if schema.get_view("enum") is .Some(options) {
+        let names: Vec<str> = []
+        for i in 0..options.len() {
+            if options.at_view(i) is .Some(x) {
+                if x == v { return move v }
+                names.push(x.encode())
+            }
+        }
+        blame(mut wrong, at, "Invalid option: expected one of ${std.text.join(names, "|")}")
+        return move v
+    }
+    let kind = text_at(schema, "type")
+    if kind == "string" { check_text(schema, v, at, mut wrong) }
+    else if kind == "number" || kind == "integer" { check_number(schema, kind, v, at, mut wrong) }
+    else if kind == "boolean" { if !v.is_bool() { expected(kind, v, at, mut wrong) } }
+    else if kind == "array" { return check_list(schema, move v, at, mut wrong) }
+    else if kind == "object" {
+        if v.is_object() { return check_object(schema, Obj.of(move v), at, mut wrong) }
+        expected(kind, v, at, mut wrong)
+    }
+    v
+}
+
+priv fn blame(mut wrong: Vec<str>, at: str, what: str) { if wrong.len() < 20 { wrong.push("${if at.len() == 0 { "root" } else { at.clone() }}: $what") } }
+priv fn expected(kind: str, v: std.json.Value, at: str, mut wrong: Vec<str>) { blame(mut wrong, at, "Invalid input: expected $kind, received ${type_name(v)}") }
+
+/// A limit in the schema, as it is written there.
+priv fn limit(schema: std.json.Value, key: str) -> Option<f64> { if schema.get_view(key) is .Some(v) { v.as_f64() } else { .None } }
+
+/// Checks a size against `least` and `most`, which the schema may hold. `what` is "string", `unit` " characters".
+priv fn check_size(schema: std.json.Value, least: str, most: str, n: f64, what: str, unit: str, at: str, mut wrong: Vec<str>) {
+    let to = if unit.len() > 0 { "to have " } else { "to be " }
+    if limit(schema, least) is .Some(min) && n < min { blame(mut wrong, at, "Too small: expected $what $to>=${short(min)}$unit") }
+    if limit(schema, most) is .Some(max) && n > max { blame(mut wrong, at, "Too big: expected $what $to<=${short(max)}$unit") }
+}
+
+priv fn short(n: f64) -> str { "${n.to_i64()}" }
+
+priv fn check_text(schema: std.json.Value, v: std.json.Value, at: str, mut wrong: Vec<str>) {
+    let Option.Some(s) = v.as_str() else { expected("string", v, at, mut wrong); return }
+    check_size(schema, "minLength", "maxLength", chars(s).to_f64(), "string", " characters", at, mut wrong)
+    if text_at(schema, "format") == "uri" && !is_url(std.text.trim(s)) { blame(mut wrong, at, "Invalid URL") }
+    if schema.get_view("pattern") is .Some(_) && !is_job_name(s) { blame(mut wrong, at, text_at(schema, "x-message")) }
+}
+
+/// The only pattern a schema here has: ^new$|^job_[a-zA-Z0-9_-]+$
+priv fn is_job_name(s: str) -> bool {
+    if s == "new" { return true }
+    if !s.starts_with("job_") || s.len() == 4 { return false }
+    for i in 4..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn check_number(schema: std.json.Value, kind: str, v: std.json.Value, at: str, mut wrong: Vec<str>) {
+    let Option.Some(n) = v.as_f64() else { expected("number", v, at, mut wrong); return }
+    if kind == "integer" && n != std.f64.trunc(n) { blame(mut wrong, at, "Invalid input: expected int, received number"); return }
+    check_size(schema, "minimum", "maximum", n, "number", "", at, mut wrong)
+}
+
+priv fn check_list(schema: std.json.Value, move v: std.json.Value, at: str, mut wrong: Vec<str>) -> std.json.Value {
+    if !v.is_array() { expected("array", v, at, mut wrong); return move v }
+    let n = v.len()
+    let Option.Some(item) = schema.get_view("items") else { return move v }
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    for x in move items_of(move v) {
+        out.push(check(item, move x, inside(at, "$i"), mut wrong))
+        i += 1
+    }
+    check_size(schema, "minItems", "maxItems", n.to_f64(), "array", " items", at, mut wrong)
+    list(move out)
+}
+
+priv fn check_object(schema: std.json.Value, move o: Obj, at: str, mut wrong: Vec<str>) -> std.json.Value {
+    let open = if schema.get_view("additionalProperties") is .Some(a) { a.is_object() || (a.as_bool() ?? false) } else { false }
+    let out = Obj {}
+    if schema.get_view("properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            if o.take(key) is .Some(v) { out.put(key, check(values[i], move v, inside(at, key), mut wrong)); continue }
+            if values[i].get_view("default") is .Some(d) { out.put(key, d.to_owned()); continue }
+            if !required(schema, key) { continue }
+            // zod names the choices, not the type, when a choice is missing.
+            if values[i].get_view("enum") is .Some(_) { let _ = check(values[i], .Null, inside(at, key), mut wrong) }
+            else { blame(mut wrong, inside(at, key), "Invalid input: expected ${wanted(values[i])}, received undefined") }
+        }
+    }
+    if open { for i in 0..o.keys.len() { out.put(o.keys[i], o.values[i].clone()) } }
+    out.value()
+}
+
+priv fn wanted(schema: std.json.Value) -> str {
+    let kind = text_at(schema, "type")
+    if kind == "integer" { "number" } else { kind }
+}
+
+priv fn inside(at: str, key: str) -> str { if at.len() == 0 { key.clone() } else { "$at.$key" } }
+
+priv fn is_url(s: str) -> bool {
+    let _ = std.url.parse(s) catch { std.Malformed { .. } => return false }
+    true
+}
+
+priv fn is_web_url(s: str) -> bool {
+    let u = std.url.parse(s) catch { std.Malformed { .. } => return false }
+    (u.scheme == "http" || u.scheme == "https") && u.host.len() > 0
+}
