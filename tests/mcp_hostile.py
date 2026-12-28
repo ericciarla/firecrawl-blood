@@ -93,14 +93,14 @@ home = tempfile.mkdtemp(); at = lambda *p: os.path.join(home, *p)
 def put(p, s, mode=0o644): os.makedirs(os.path.dirname(p), exist_ok=True); open(p, "wb").write(s); os.chmod(p, mode)
 def init(*a, **e): return subprocess.run([FCB, "init", *a], env=ENV | {"HOME": home} | e, capture_output=True, text=True, timeout=30)
 try:
-    x = init(); check("init: no tools is an error that shows the entry", x.returncode == 1 and '"command"' in x.stderr and os.listdir(home) == [], x)
+    x = init(); check("init: no tools is said, with the entry", x.returncode == 0 and '"command"' in x.stdout and os.listdir(home) == [], x)
     put(at(".claude.json"), b'{\n  "numStartups": 1e2,\n  "projects": {"/x": {"mcpServers": {}}}\n}\n', 0o600)
     put(at("dotfiles", "mcp.json"), b'{\n    // my servers\n    "mcpServers": {\n        "x": {"command": "y"}, // one\n    },\n}\n', 0o640); os.makedirs(at(".cursor")); os.symlink("../dotfiles/mcp.json", at(".cursor", "mcp.json"))
     put(at(".codex", "config.toml"), b'model = "m" # keep\r\n[mcp_servers.a]\r\ncommand = "b"\r\n'); put(at(".gemini", "settings.json"), b'{"broken": ')
     old = {p: open(at(p), "rb").read() for p in (".claude.json", "dotfiles/mcp.json", ".codex/config.toml", ".gemini/settings.json")}
-    x = init("--dry-run"); check("init: --dry-run writes nothing", x.returncode == 1 and all(open(at(p), "rb").read() == b for p, b in old.items()) and not os.path.exists(at(".claude.json.firecrawl-bak")), x)
+    x = init("--dry-run"); check("init: --dry-run writes nothing", x.returncode == 0 and all(open(at(p), "rb").read() == b for p, b in old.items()) and not os.path.exists(at(".claude.json.firecrawl-bak")), x)
     x = init(); new = {p: open(at(p), "rb").read() for p in old}
-    check("init: a damaged file is left alone, the others are done", x.returncode == 1 and new[".gemini/settings.json"] == old[".gemini/settings.json"] and all(b"firecrawl" in new[p] for p in list(old)[:3]), x)
+    check("init: a damaged file is left alone, the others are done", x.returncode == 0 and "Gemini CLI: skipped" in x.stdout and new[".gemini/settings.json"] == old[".gemini/settings.json"] and all(b"firecrawl" in new[p] for p in list(old)[:3]), x)
     c = json.loads(new[".claude.json"]); check("init: numbers and projects stay as they were", b'"numStartups": 1e2,\n  "projects": {"/x": {"mcpServers": {}}}' in new[".claude.json"] and c["mcpServers"]["firecrawl"]["args"] == ["mcp"], new[".claude.json"])
     mode = lambda p: stat.S_IMODE(os.stat(at(p)).st_mode)
     check("init: a link stays a link, and modes stay", os.path.islink(at(".cursor", "mcp.json")) and [mode(p) for p in (".claude.json", ".claude.json.firecrawl-bak", "dotfiles/mcp.json", "dotfiles/mcp.json.firecrawl-bak")] == [0o600, 0o600, 0o640, 0o640], [oct(mode(p)) for p in (".claude.json", "dotfiles/mcp.json")])

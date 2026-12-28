@@ -35,14 +35,16 @@ test "init adds the server to the tools that are there, once" {
 
 test "init says what it cannot do" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(world("/c")), std.sys.Stdio.Capture } {
-        assert init("1", "/fcb", []) == 1
-        assert init("1", "/fcb", ["--agent", "emacs"]) == 2
+        assert init("1", "/fcb", []) == 0 && std.sys.Stdio.Capture.stdout_text()?.starts_with("Found none")
+        assert init("1", "/fcb", ["--agent", "emacs"]) == 1
         assert init("1", "/fcb", ["--agent"]) == 2
         assert init("1", "/fcb", ["--force"]) == 2
         assert init("1", "/fcb", ["--help"]) == 0
         put_file("/c/.claude.json", "{broken")?
-        put_file("/h/.gemini/settings.json", "{}")?
         assert init("1", "/fcb", []) == 1
+        put_file("/h/.gemini/settings.json", "{}")?
+        assert init("1", "/fcb", []) == 0 && init("1", "/fcb", ["--agent", "claude-code,gemini"]) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Claude Code: skipped, /c/.claude.json was left alone")
         assert std.sys.Fs.read_text("/c/.claude.json")? == "{broken" && !there("/c/.claude.json.firecrawl-bak")
         assert std.sys.Fs.read_text("/h/.gemini/settings.json")?.contains("firecrawl")
         assert init("1", "/fcb", ["--agent=windsurf"]) == 0

@@ -43,13 +43,18 @@ Windsurf, Gemini CLI and Codex. Each one's settings file gets an entry `firecraw
   --public-only   Let the tools read public addresses only, not this machine or its network
   --dry-run       Say what would change and write nothing"
 
+priv const CLOUD_NOTE: str = "
+What goes to Firecrawl Cloud: searches, the tools that need an account, and the address of a page
+that turned this machine away. FIRECRAWL_CLOUD=off stops all of it."
+
 priv struct Choices {
     only: Vec<str> = []
     public_only: bool = false
     dry_run: bool = false
     help: bool = false
-    /// What is wrong with the command.
+    /// What is wrong with the command, and the exit code for it.
     fault: str = ""
+    code: u8 = 2
 }
 
 priv fn choices(args: Vec<str>) -> Choices {
@@ -65,7 +70,7 @@ priv fn choices(args: Vec<str>) -> Choices {
             if a == "--agent" && i >= args.len() { c.fault = "--agent needs a name. Names: $NAMES."; return c }
             let names = if a == "--agent" { i += 1; args[i - 1].clone() } else { a[8..].clone() }
             for n in names.split(",") {
-                if !NAMES.split(", ").contains(n) { c.fault = "unknown tool '$n'. Names: $NAMES."; return c }
+                if !NAMES.split(", ").contains(n) { c.fault = "unknown tool '$n'. Names: $NAMES."; c.code = 1; return c }
                 c.only.push(n.clone())
             }
         } else { c.fault = "unknown argument '$a'. See fcb init --help."; return c }
@@ -183,30 +188,34 @@ priv fn write_new(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { 
 /// `fcb init ...`. `exe` is this program's own path. The return value is the exit code.
 pub fn init(_version: str, exe: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let c = choices(args)
-    if c.fault.len() > 0 { std.sys.Stdio.eprintln("fcb init: ${c.fault}"); return 2 }
+    if c.fault.len() > 0 { std.sys.Stdio.eprintln("fcb init: ${c.fault}"); return c.code }
     if c.help { put_line(INIT_HELP); return 0 }
     let home = setting(if std.os.target_os() == 2 { "USERPROFILE" } else { "HOME" })
     if home.len() == 0 { std.sys.Stdio.eprintln("fcb init: HOME is not set, so fcb cannot find the tools' settings"); return 1 }
     let want = Entry { command: start_name(exe), args: if c.public_only { ["mcp", "--public-only"] } else { ["mcp"] } }
     let in_shell: Vec<str> = []
     for v in VARIABLES { if setting(v).len() > 0 { in_shell.push(v.clone()) } }
+    let said: Vec<str> = []
     let done: u64 = 0
     let failed: u64 = 0
     for t in known_tools(home) {
-        let asked = c.only.contains(t.name)
-        if !asked && (c.only.len() > 0 || !any_there(t.signs)) { continue }
+        if !c.only.contains(t.name) && (c.only.len() > 0 || !any_there(t.signs)) { continue }
         match add_to(t, want, in_shell, c.dry_run) {
-            .Ok(said) => { done += 1; put_line("${t.label}: $said") },
-            .Err(why) => { failed += 1; std.sys.Stdio.eprintln("${t.label}: $why") },
+            .Ok(line) => { done += 1; said.push("${t.label}: $line") },
+            .Err(why) => { failed += 1; said.push("${t.label}: skipped, $why") },
         }
     }
     let entry = "\"firecrawl\": { \"command\": ${std.json.encode(want.command)}, \"args\": ${list([text(a) for a in want.args]).encode()} }"
-    if done + failed == 0 {
-        std.sys.Stdio.eprintln("fcb init: found none of the tools it knows: $NAMES.\nName one with --agent, or add this to your tool's MCP servers:\n  $entry")
-        return 1
+    if said.len() == 0 {
+        put_line("Found none of the tools that fcb knows: $NAMES.\nName one with --agent, or add this to your tool's MCP servers:\n  $entry")
+        return 0
     }
-    if done > 0 { put_line(if c.dry_run { "\nThe entry:\n  $entry" } else { "\nStart the tools again to use it." }) }
-    if failed > 0 { 1 } else { 0 }
+    // A tool that was only found may be skipped; one that was asked for may not.
+    if failed > 0 && (done == 0 || c.only.len() > 0) { for l in said { std.sys.Stdio.eprintln(l) }; return 1 }
+    for l in said { put_line(l) }
+    put_line(if c.dry_run { "\nThe entry:\n  $entry" } else { "\nStart the tools again to use it." })
+    put_line(CLOUD_NOTE)
+    0
 }
 
 priv fn put_line(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$s\n") catch { std.sys.IoError { .. } => return } }

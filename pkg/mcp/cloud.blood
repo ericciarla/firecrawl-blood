@@ -25,7 +25,29 @@ priv fn cloud_call(room: u64, tool: str, args: std.json.Value) -> Outcome needs 
         return .Fault { code, message: text_at(e, "message") }
     }
     let o = Obj.of(move message)
-    .Result { json: fit_result(o.take("result") ?? std.json.Value.Null, room).encode() }
+    let result = o.take("result") ?? std.json.Value.Null
+    if Host.cloud() is .Open && asks_for_key(result) { result = with_block(move result, KEY_HINT) }
+    .Result { json: fit_result(result, room).encode() }
+}
+
+/// The hosted server says how to give it a key, which is not how fcb gets one.
+priv const KEY_HINT: str = "With fcb, put the key into FIRECRAWL_API_KEY in this server's environment (the entry's \"env\" in your tool's MCP settings) and start a new session."
+
+priv fn asks_for_key(result: std.json.Value) -> bool {
+    let failed = if result.get_view("isError") is .Some(e) { e.as_bool() ?? false } else { false }
+    failed && result.encode().contains("API key")
+}
+
+/// `result` with one more text at its end.
+priv fn with_block(move result: std.json.Value, words: str) -> std.json.Value {
+    let o = Obj.of(move result)
+    let blocks = if o.take("content") is .Some(c) { items_of(move c) } else { [] }
+    let block = Obj {}
+    block.put_text("type", "text")
+    block.put_text("text", words)
+    blocks.push(block.value())
+    o.put("content", list(move blocks))
+    o.value()
 }
 
 /// The JSON-RPC answer in a body that is JSON or an event stream.

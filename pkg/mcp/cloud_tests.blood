@@ -73,3 +73,26 @@ test "errors of the Cloud keep their words" {
         assert code == -32602 && message == "bad"
     }
 }
+
+/// The hosted server to someone without a key, whom it no longer serves.
+priv layer Keyless: Host needs { Asked } {
+    fn call(_r: fcb.api.Request) -> fcb.api.Reply { fcb.api.Reply { status: 500 } }
+    fn cloud() -> Cloud { Cloud.Open }
+    fn cloud_tool(message: str) -> fcb.api.Reply {
+        Asked.note(message)
+        let failed = message.contains("blood")
+        fcb.api.Reply { body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Create an API key.\"}],\"isError\":$failed}}" }
+    }
+    fn parse(_path: str, _content_type: str, _options: str) -> fcb.api.Reply { fcb.api.Reply {} }
+    fn end(_code: u8) {}
+    fn is_private(_url: str) -> bool { false }
+}
+
+test "without a key the answer says where fcb takes one" {
+    provide { Log(), Keyless } {
+        let Outcome.Result { json } = cloud_call(40_000, "firecrawl_search", std.json.Value.parse(r#"{"query":"blood"}"#)?) else { assert false; return }
+        assert json.contains("Create an API key.") && json.contains("FIRECRAWL_API_KEY") && json.contains("\"isError\":true")
+        let Outcome.Result { json: fine } = cloud_call(40_000, "firecrawl_search", std.json.Value.parse(r#"{"query":"b"}"#)?) else { assert false; return }
+        assert !fine.contains("FIRECRAWL_API_KEY")
+    }
+}
