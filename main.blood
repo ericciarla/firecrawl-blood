@@ -290,9 +290,9 @@ pub fn main() -> u8 {
         let keychain = (std.sys.Env.var("FCB_KEYCHAIN") ?? "") == "1"
         let login = login_path()
         try {
-            provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct } {
+            provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct, Patient } {
                 if keychain || !(std.os.target() is .MacOs) { return provide { ToCloud(login, !open) } { run_as(a) } }
-                provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter, ToCloud(login, !open) } { run_as(a) }
+                provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter, Patient, ToCloud(login, !open) } { run_as(a) }
             }
         } catch {
             e => { std.sys.Stdio.eprintln("cannot set up host lookups: ${std.text.show(e)}"); 1 }

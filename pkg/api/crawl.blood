@@ -22,8 +22,8 @@ pub struct CrawlSpec {
     /// Pages that differ only in their query count as one.
     pub ignore_query: bool = false
     pub concurrency: u64 = 8
-    /// Between pages, instead of the site's own Crawl-delay.
-    pub delay_ms: Option<u64> = .None
+    /// Between pages, instead of the site's own Crawl-delay. 0 keeps to that.
+    pub delay_ms: u64 = 0
     pub page: ScrapeSpec = ScrapeSpec {}
 }
 
@@ -217,7 +217,10 @@ pub fn Crawl.is_done(c: Crawl) -> bool { c.stage == Stage.Done }
 /// Ends the job: `next` answers `Done`, and what is still on its way is ignored.
 pub fn Crawl.stop(mut c: Crawl) { c.stage = .Done }
 
-priv fn Crawl.delay_ms(c: Crawl) -> u64 { c.spec.delay_ms ?? c.robots.delay_ms }
+priv fn Crawl.delay_ms(c: Crawl) -> u64 { if c.spec.delay_ms > 0 { c.spec.delay_ms } else { c.robots.delay_ms } }
+
+/// The wait between pages that the site's robots.txt asked for and gets, or 0.
+pub fn Crawl.site_delay_ms(c: Crawl) -> u64 { if c.spec.delay_ms > 0 { 0 } else { c.robots.delay_ms } }
 
 priv fn Crawl.origin(c: Crawl) -> str {
     let p = std.url.parse(c.spec.url) catch { std.Malformed { .. } => return "" }

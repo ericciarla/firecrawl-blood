@@ -85,12 +85,20 @@ pub struct CrawlOutcome {
 priv struct Run {
     crawl: api.Crawl
     pages: Vec<CrawlPage> = []
+    /// Whether the user knows that the site slows this crawl down.
+    told: bool = false
 }
 
 /// Hands out what the crawl wants done, and closes the channel once that is nothing any more.
-priv fn pump(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>) needs { std.sys.Clock } {
+priv fn pump(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>) needs { std.sys.Clock, std.sys.Stdio } {
     loop {
-        let step = m.with { mut r => r.crawl.next(now_ms()) }
+        let (step, slow) = m.with { mut r =>
+            let step = r.crawl.next(now_ms())
+            let slow = if r.told { 0 } else { r.crawl.site_delay_ms() }
+            if slow > 0 { r.told = true }
+            (step, slow)
+        }
+        if slow > 0 { std.sys.Stdio.eprintln("This site's robots.txt asks for ${slow.to_f64() / 1000.0} s between pages, so they are fetched one at a time. --delay SECONDS sets another pace.") }
         match step {
             .Fetch(t) => { let _ = ch.try_send(t) }
             // Between two pages of a crawl with a delay nothing else is running.
@@ -108,7 +116,7 @@ priv fn page_made(t: api.Task, spec: api.ScrapeSpec, move l: Landing, as_json: b
     out
 }
 
-priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spec: api.ScrapeSpec, strict: bool, as_json: bool) needs { Web, http.HostLookup, std.sys.Clock } {
+priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spec: api.ScrapeSpec, strict: bool, as_json: bool) needs { Web, http.HostLookup, std.sys.Clock, std.sys.Stdio } {
     loop {
         let t = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
         let (landed, page) = run_task(t, spec, strict)
@@ -121,7 +129,7 @@ priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spe
 
 /// Runs a crawl or a batch to its end, each page fetched and converted by a thread of its own. Pages
 /// come back in the order they were queued.
-pub fn run_crawl(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOutcome needs { Web, http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
+pub fn run_crawl(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOutcome needs { Web, http.HostLookup, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let width = crawl.width()
     let spec = crawl.page_spec()
     let ch: std.sync.Channel<api.Task> = std.sync.Channel.unbounded()

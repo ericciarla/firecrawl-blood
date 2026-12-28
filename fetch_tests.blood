@@ -42,6 +42,47 @@ test "only a 4xx is asked about again, and only a better reply replaces it" {
     assert status_of(0, 200) == 0
 }
 
+/// Fails the first `times` requests in the way of `kind`, and answers the n-th with status 200 + n.
+priv layer Flaky(times: u16, kind: http.RequestError): Web {
+    let seen: std.sync.Shared<std.sync.Mutex<u16>> = std.sync.Shared.new_mutex<u16>(0)
+    fn send(req: http.ClientRequest, _follow: bool) -> http.ClientResponse fails { http.ClientError } {
+        let n: u16 = std.sync.Shared.with_mutex(seen) { mut s => s += 1; s }
+        if n <= times { fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: kind.clone() } }
+        http.ClientResponse { status: 200 + n, url: req.url.clone() }
+    }
+}
+
+/// The status of the answer, or 0.
+priv fn answer(req: http.ClientRequest) -> u16 needs { Web } {
+    let r = Web.send(req, false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return 0 }
+    r.status
+}
+
+test "a connection that fails is tried once more, and other failures are not" {
+    let refused = http.RequestError.Connect { detail: "" }
+    let broken = http.RequestError.Transport { detail: "" }
+    let get = request("https://e.com/", 5000)
+    let post = http.ClientRequest.post("https://e.com/")
+    // What was sent in full may have arrived, and sending it again could do it twice.
+    let cases: Vec<(u16, http.RequestError, http.ClientRequest, u16)> = [
+        (0, refused.clone(), get.clone(), 201),
+        (1, refused.clone(), get.clone(), 202),
+        (2, refused.clone(), get.clone(), 0),
+        (1, broken.clone(), get.clone(), 202),
+        (1, .Dns { host: "e.com", detail: "" }, get.clone(), 202),
+        (1, .Timeout { phase: .Total }, get.clone(), 0),
+        (1, .Tls { kind: .Expired, detail: "" }, get.clone(), 0),
+        (1, .PrivateAddress { host: "e.com", addr: "" }, get.clone(), 0),
+        (1, refused.clone(), post.clone(), 202),
+        (1, broken.clone(), post.clone(), 0),
+    ]
+    for i in 0..cases.len() {
+        let (times, kind, req, want) = cases[i].clone()
+        let got = provide { Flaky(times, kind), Still } { provide { Patient } { answer(req) } }
+        if got != want { std.test.fail_msg("case $i: $got") }
+    }
+}
+
 /// The markdown of a page of `body` bytes that came with the Content-Type `ctype`.
 priv fn read_as(ctype: str, body: Vec<u8>, gz: bool) -> str {
     let headers = http.ClientHeaders.new()

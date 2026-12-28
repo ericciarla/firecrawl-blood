@@ -205,6 +205,24 @@ pub layer Direct: Web needs { http.Client } {
     fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } { send_direct(req, follow)? }
 }
 
+/// Tries once more, a moment later, when the connection itself failed: refused, reset, or its name
+/// not found. Such things are often over by then. What may have arrived is not sent twice unless
+/// that changes nothing.
+pub layer Patient: Web needs { Web, std.sys.Clock } {
+    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } {
+        let deadline = deadline_in(req.timeout.total_ms)
+        let e = try { return Web.send(req, follow)? } catch { e => e }
+        let timed_out = e is http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. }
+        if timed_out || !e.is_retryable() || ms_until(deadline) <= AGAIN_AFTER_MS { fail e }
+        std.sys.Clock.sleep(std.time.millis(AGAIN_AFTER_MS.to_i64()))
+        let again = req.clone()
+        again.timeout = http.ClientTimeout { total_ms: ms_until(deadline) }
+        Web.send(again, follow)?
+    }
+}
+
+priv const AGAIN_AFTER_MS: u64 = 250
+
 /// Sends as `agent` what would have gone out under this program's own name. A User-Agent among the
 /// headers of a scrape stays.
 pub layer CalledBy(agent: str): Web needs { Web } {
