@@ -23,7 +23,7 @@ SELECTORS = ["main", ".x", "#a", "div > p", "a[href^='/']", "li:nth-child(2n+1)"
 OPTIONS = """url urls formats onlyMainContent includeTags excludeTags headers waitFor timeout mobile skipTlsVerification location blockAds proxy maxAge minAge parsers actions storeInCache removeBase64Images jsonOptions
 limit maxDiscoveryDepth maxConcurrency includePaths excludePaths delay sitemap allowSubdomains allowExternalLinks crawlEntireDomain ignoreQueryParameters regexOnFullURL scrapeOptions webhook prompt search ignoreInvalidURLs
 query sources categories scrape_options arguments alexandria provider capability options name cursor id maxResults""".split()
-WORTHS = ["markdown", "html", "links", "rawHtml", "json", "screenshot", "file", "skip", "include", "only", "(", "[a-", "(a+)+$", "^/p/.*", "\\\\", "(?=x)", "\\p{L}", "x{99999}", "10.0.0.1", "http://169.254.169.254/", "%", "%zz", "%31%30", "\ud800"]
+WORTHS = ["markdown", "html", "links", "rawHtml", "json", "screenshot", "file", "skip", "include", "only", "(", "[a-", "(a+)+$", "^/p/.*", "\\\\", "(?=x)", "\\p{L}", "x{99999}", "169.254.0.1", "http://169.254.169.254/", "%", "%zz", "%31%30", "\ud800"]
 NUMBERS = [0, 1, -1, 0.5, 1e308, -1e-308, 2 ** 53, 2 ** 63, 2 ** 64, 2 ** 64 - 1, -(2 ** 63), 10 ** 40, 1000, 60000]
 PATHS = ["/v2/scrape", "/v1/scrape", "/v2/crawl", "/v2/batch/scrape", "/v2/map", "/v2/search", "/v2/crawl/active", "/v2/crawl/%s", "/v2/crawl/%s/errors", "/v2/batch/scrape/%s", "/v2/batch/scrape/%s/errors", "/v2/parse", "/v2/monitor", "/health", "/", "/v2", "//", "/v2/crawl/", "/v2/crawl//errors"]
 MCP = ["initialize", "tools/list", "tools/call", "ping", "notifications/initialized", "notifications/cancelled", "resources/list", "prompts/list", ""]
