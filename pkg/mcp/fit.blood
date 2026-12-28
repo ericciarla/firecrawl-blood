@@ -69,7 +69,9 @@ priv fn fit_metadata(move v: std.json.Value, mut left: u64) -> std.json.Value {
     let used: u64 = 0
     let order: Vec<str> = []
     for k in METADATA_FIRST { if from.find(k) is .Some(_) { order.push(k.clone()) } }
-    for k in from.keys { if !order.contains(k) { order.push(k.clone()) } }
+    // A page can have any number of them, and only so many fit.
+    for i in 0..std.num.min(from.keys.len(), 1000) { if !order.contains(from.keys[i]) { order.push(from.keys[i].clone()) } }
+    left += from.keys.len() - order.len()
     for k in order {
         let Option.Some(m) = from.take(k) else { continue }
         if m.as_str() is .Some(s) && s.len() > 600 { m = text("${s[..s.floor_char_boundary(500)]}...") }

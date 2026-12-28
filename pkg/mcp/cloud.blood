@@ -1,0 +1,158 @@
+/// Passing a call on to Firecrawl's hosted MCP server.
+namespace fcb.mcp
+
+/// What a tools/call is answered with.
+priv enum Outcome {
+    /// A result, as JSON.
+    Result { json: str }
+    /// A JSON-RPC error.
+    Fault { code: i64, message: str }
+}
+
+/// Calls `tool` on Firecrawl Cloud, unless its arguments hold an address the Cloud must not see.
+priv fn cloud_call(room: u64, tool: str, args: std.json.Value) -> Outcome needs { Host } {
+    let hosts: Vec<str> = []
+    let private = private_url(args, mut hosts)
+    if private.len() > 0 {
+        return .Result { json: result_json(refused("private_address", "$private can only be reached from this machine or its network, so fcb did not send this call to Firecrawl Cloud. firecrawl_scrape, firecrawl_crawl and firecrawl_map run on this machine and can read it.")) }
+    }
+    let r = Host.cloud_tool("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool)},\"arguments\":${args.encode()}}}")
+    let Option.Some(message) = message_in(r.body) else {
+        return .Result { json: result_json(match answered(tool, r) { .Err(a) => a, .Ok(v) => shown(v, "", true) }) }
+    }
+    if message.get_view("error") is .Some(e) {
+        let code = if e.get_view("code") is .Some(c) { c.as_i64() ?? -32603 } else { -32603 }
+        return .Fault { code, message: text_at(e, "message") }
+    }
+    let o = Obj.of(move message)
+    .Result { json: fit_result(o.take("result") ?? std.json.Value.Null, room).encode() }
+}
+
+/// The JSON-RPC answer in a body that is JSON or an event stream.
+priv fn message_in(body: str) -> Option<std.json.Value> {
+    let start = std.text.trim(body[..body.floor_char_boundary(std.num.min(body.len(), 64))])
+    if start.starts_with("{") { return is_answer(parsed(body)) }
+    let found: Option<std.json.Value> = .None
+    let data = ""
+    for line in body.lines() {
+        if line.starts_with("data:") {
+            if data.len() > 0 { data.push("\n") }
+            data.push(if line.starts_with("data: ") { line[6..].clone() } else { line[5..].clone() })
+        } else if line.len() == 0 {
+            if is_answer(parsed(data)) is .Some(v) { found = .Some(v.clone()) }
+            data = ""
+        }
+    }
+    if data.len() > 0 { if is_answer(parsed(data)) is .Some(v) { found = .Some(v.clone()) } }
+    found
+}
+
+priv fn is_answer(move v: Option<std.json.Value>) -> Option<std.json.Value> {
+    let fine = if v is .Some(m) { m.get_view("result") is .Some(_) || (m.get_view("error") is .Some(e) && e.is_object()) } else { false }
+    if fine { v } else { .None }
+}
+
+/// The first address in any text of `v` whose host is private; empty when there is none. `seen` are
+/// the hosts that are not.
+priv fn private_url(v: std.json.Value, mut seen: Vec<str>) -> str needs { Host } {
+    match v {
+        .Str { value } => private_in(value, mut seen),
+        .List { items } => { for i in 0..items.len() { let u = private_url(items.get(i), mut seen); if u.len() > 0 { return u } }; "" },
+        .Object { values, .. } => { for i in 0..values.len() { let u = private_url(values.get(i), mut seen); if u.len() > 0 { return u } }; "" },
+        .Null | .Bool { .. } | .Number { .. } => "",
+    }
+}
+
+priv fn private_in(s: str, mut seen: Vec<str>) -> str needs { Host } {
+    let t = std.text.trim(s)
+    if names_host(t) && !t.contains("://") && is_hidden_host("http://$t", mut seen) { return t.clone() }
+    let at: u64 = 0
+    while at < s.len() {
+        let mark = s.find_from("://", at) ?? s.len()
+        if mark >= s.len() { break }
+        let end = mark + 3
+        while end < s.len() && !ends_url(s.byte(end)) { end += 1 }
+        let start = mark
+        while start > at && std.text.is_ascii_alpha(s.byte(start - 1)) { start -= 1 }
+        let scheme = std.text.lower(s[start..mark])
+        // Whatever stands before "http" in a run of letters belongs to the text.
+        if scheme.ends_with("http") || scheme.ends_with("https") {
+            let url = "http${s[mark..end]}"
+            if is_hidden_host(url, mut seen) { return s[start..end].clone() }
+        }
+        at = mark + 3
+    }
+    ""
+}
+
+priv fn ends_url(b: u8) -> bool { b <= 32 || b == '"' || b == '\'' || b == '<' || b == '>' || b == '`' || b == ')' || b == '|' || b == '\\' }
+
+priv fn is_hidden_host(url: str, mut seen: Vec<str>) -> bool needs { Host } {
+    let rest = after_first(url, "://")
+    for end in ["/", "?", "#"] { rest = before(rest, end) }
+    if rest.len() == 0 || seen.contains(rest) { return false }
+    if Host.is_private("http://$rest/") { return true }
+    seen.push(move rest)
+    false
+}
+
+/// Whether all of `t` reads as a host, with or without a port and a path.
+priv fn names_host(t: str) -> bool {
+    let host = before(before(before(t, "/"), "?"), "#")
+    if host.len() == 0 || host.len() > 300 { return false }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' && b != ':' && b != '[' && b != ']' && b != '_' && b < 128 { return false }
+    }
+    if host.starts_with("[") { return true }
+    let name = std.text.lower(before(host, ":"))
+    name == "localhost" || (name.contains(".") && !name.starts_with(".") && after_last(name, ".").len() > 0)
+}
+
+/// A result of a Cloud tool with its longest texts cut until it fits.
+priv fn fit_result(move v: std.json.Value, room: u64) -> std.json.Value {
+    if room == 0 || !v.is_object() { return move v }
+    let o = Obj.of(move v)
+    if o.get("structuredContent") is .Some(s) && s.is_object() {
+        if shown_len(s) <= room { return o.value() }
+        let short = shorten(s, room)
+        let block = Obj {}
+        block.put_text("type", "text")
+        block.put_text("text", short.encode())
+        o.put("content", list([block.value()]))
+        o.put("structuredContent", move short)
+        return o.value()
+    }
+    let Option.Some(content) = o.take("content") else { return o.value() }
+    let short = if shown_len(content) <= room { content } else { shorten(content, room) }
+    o.put("content", move short)
+    o.value()
+}
+
+/// `v` with its longest texts cut to one length, the longest at which all of it fits in `room` bytes.
+priv fn shorten(v: std.json.Value, room: u64) -> std.json.Value {
+    let low: u64 = 200
+    let high = room
+    while low + 64 < high {
+        let mid = low + (high - low) / 2
+        if shown_len(clipped(v, mid)) <= room { low = mid } else { high = mid }
+    }
+    clipped(v, low)
+}
+
+priv fn clipped(v: std.json.Value, most: u64) -> std.json.Value {
+    match v {
+        .Str { value } => {
+            if value.len() <= most + 100 { return text(value) }
+            let end = value.floor_char_boundary(most)
+            text("${value[..end]}... [cut here: ${grouped(value.len() - end)} more bytes]")
+        },
+        .List { items } => { let out: Vec<std.json.Value> = []; for i in 0..items.len() { out.push(clipped(items.get(i), most)) }; list(move out) },
+        .Object { keys, values } => {
+            let out = Obj {}
+            for i in 0..keys.len() { out.keys.push(keys.get(i).clone()); out.values.push(clipped(values.get(i), most)) }
+            out.value()
+        },
+        .Null | .Bool { .. } | .Number { .. } => v.clone(),
+    }
+}

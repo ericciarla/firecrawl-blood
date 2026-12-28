@@ -108,3 +108,27 @@ priv fn type_name(v: std.json.Value) -> str {
         .Object { .. } => "object",
     }
 }
+
+/// `s` as JSON; nothing when it is not.
+priv fn parsed(s: str) -> Option<std.json.Value> {
+    let v = std.json.Value.parse(s) catch { std.json.Bad { .. } => return .None }
+    .Some(move v)
+}
+
+/// Where `mark` is last in `s`.
+priv fn last_of(s: str, mark: str) -> Option<u64> {
+    let at = s.rfind(mark) catch { std.NotFound { .. } => return .None }
+    .Some(at)
+}
+
+/// `s` after the last `mark`; all of it when there is none.
+priv fn after_last(s: str, mark: str) -> str { if last_of(s, mark) is .Some(at) { s[(at + mark.len())..].clone() } else { s.clone() } }
+
+/// `s` before the first `mark`; all of it when there is none.
+priv fn before(s: str, mark: str) -> str { s[..(s.find(mark) ?? s.len())].clone() }
+
+/// `s` after the first `mark`; all of it when there is none.
+priv fn after_first(s: str, mark: str) -> str {
+    let at = s.find(mark) ?? s.len()
+    if at >= s.len() { s.clone() } else { s[(at + mark.len())..].clone() }
+}

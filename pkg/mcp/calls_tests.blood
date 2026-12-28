@@ -1,0 +1,172 @@
+namespace fcb.mcp
+
+/// What an API was asked for.
+priv shareable service Asked {
+    fn note(what: str);
+    /// How many requests start like this.
+    fn count(start: str) -> u64;
+    fn first() -> str;
+}
+
+priv layer Log(): Asked {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn note(what: str) { std.sync.Shared.with_mutex(log) { mut l => l.push(what.clone()) } }
+    fn count(start: str) -> u64 {
+        std.sync.Shared.with_mutex(log) { l =>
+            let n: u64 = 0
+            for x in l { if x.starts_with(start) { n += 1 } }
+            n
+        }
+    }
+    fn first() -> str { std.sync.Shared.with_mutex(log) { l => if l.len() > 0 { l[0].clone() } else { "" } } }
+}
+
+/// An API with a page per address, a list of links and one crawl that ends at the third look.
+priv layer FakeApi: Host needs { Asked } {
+    fn call(r: fcb.api.Request) -> fcb.api.Reply {
+        let looks = Asked.count("GET /v2/crawl/c1")
+        Asked.note("${r.method} ${r.path}${if r.query.len() > 0 { "?${r.query}" } else { "" }} ${r.body}")
+        if r.path == "/v2/scrape" { return fake_scrape(parsed(r.body) ?? std.json.Value.Null) }
+        if r.path == "/v2/map" { return fcb.api.Reply { body: "{\"success\":true,\"links\":[\"https://a.com/1\",{\"url\":\"https://a.com/2\",\"title\":\"Two\"}],\"warning\":\"few\"}" } }
+        if r.path == "/v2/crawl" { return fcb.api.Reply { body: "{\"success\":true,\"id\":\"c1\",\"url\":\"http://localhost/v2/crawl/c1\"}" } }
+        if r.path != "/v2/crawl/c1" { return fcb.api.Reply { status: 404, body: "{\"success\":false,\"code\":\"JOB_NOT_FOUND\",\"error\":\"No such crawl.\"}" } }
+        if r.method == "DELETE" { return fcb.api.Reply { body: "{\"success\":true}" } }
+        if looks < 2 { return fcb.api.Reply { body: "{\"success\":true,\"status\":\"scraping\",\"completed\":$looks,\"total\":45,\"data\":[]}" } }
+        let skip = std.num.parse_u64(before(after_last(r.query, "skip="), "&")) ?? 0
+        let limit = std.num.parse_u64(after_last(r.query, "limit=")) ?? 0
+        let docs: Vec<str> = []
+        for i in skip..std.num.min(skip + limit, 45) { docs.push("{\"markdown\":\"page $i\",\"metadata\":{\"sourceURL\":\"https://a.com/$i\"}}") }
+        fcb.api.Reply { body: "{\"success\":true,\"status\":\"completed\",\"completed\":45,\"total\":45,\"creditsUsed\":0,\"expiresAt\":\"later\",\"data\":[${std.text.join(docs, ",")}]}" }
+    }
+    fn cloud() -> Cloud { Cloud.Off }
+    fn cloud_tool(_message: str) -> fcb.api.Reply { fcb.api.Reply { status: 500 } }
+    fn parse(path: str, content_type: str, _options: str) -> fcb.api.Reply {
+        if path == "gone.pdf" { return fcb.api.Reply { status: 400, body: "{\"success\":false,\"code\":\"BAD_REQUEST\",\"error\":\"gone.pdf: no such file\"}" } }
+        fcb.api.Reply { body: "{\"success\":true,\"data\":{\"markdown\":${std.json.encode("$content_type ${lines(5000)}")}}}" }
+    }
+    fn is_private(url: str) -> bool { url.contains("localhost") }
+}
+
+priv fn fake_scrape(v: std.json.Value) -> fcb.api.Reply {
+    let url = text_at(v, "url")
+    if url.contains("down") { return fcb.api.Reply { status: 502, body: "{\"success\":false,\"code\":\"FETCH_FAILED\",\"error\":\"could not connect\"}" } }
+    if url.contains("odd") { return fcb.api.Reply { status: 500, body: "<html>" } }
+    if url.contains(".pdf") { return fcb.api.Reply { body: "{\"success\":true,\"data\":{\"rawBase64\":\"JVBERi0xLjc=\",\"metadata\":{\"contentType\":\"application/octet-stream\"}}}" } }
+    let md = if url.contains("long") { lines(5000) } else { "Hello" }
+    fcb.api.Reply { body: "{\"success\":true,\"warning\":\"beside\",\"data\":{\"markdown\":${std.json.encode(md)},\"metadata\":{\"sourceURL\":${std.json.encode(url)},\"statusCode\":200},\"source\":\"local\"}}" }
+}
+
+priv layer Patient: Caller {
+    fn progress(_done: u64, _total: u64, _message: str) {}
+    fn gone() -> bool { false }
+}
+
+priv layer Impatient: Caller {
+    fn progress(_done: u64, _total: u64, _message: str) {}
+    fn gone() -> bool { true }
+}
+
+/// A clock that stands still, so that nothing is waited for.
+priv layer StillClock: std.sys.Clock {
+    fn now() -> u64 { 1 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_798_416_000_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn args_of(json: str) -> Obj fails { std.json.Bad } { Obj.of(std.json.Value.parse(json)?) }
+
+
+test "a scrape is the page, with what is not declared left out of the structured part" {
+    provide { Log(), FakeApi, StillClock, Shelved() } {
+        let a = scrape(40_000, args_of("{\"url\":\"https://a.com/x\",\"timeout\":1000,\"formats\":[\"markdown\",\"links\"],\"linksOptions\":{\"includeText\":true},\"parsers\":[],\"includeTags\":[]}")?)
+        assert !a.failed
+        assert a.structured == "{\"markdown\":\"Hello\",\"metadata\":{\"sourceURL\":\"https://a.com/x\",\"statusCode\":200},\"warning\":\"beside\"}"
+        assert a.text.starts_with("{\n  \"markdown\": \"Hello\",") && a.text.contains("\"source\": \"local\"")
+        assert Asked.first() == "POST /v2/scrape {\"url\":\"https://a.com/x\",\"timeout\":45000,\"formats\":[\"markdown\",{\"type\":\"links\",\"includeText\":true}],\"parsers\":[]}"
+    }
+}
+
+test "reading on in a long page asks for it once" {
+    provide { Log(), FakeApi, StillClock, Shelved() } {
+        let got = ""
+        let offset: u64 = 0
+        loop {
+            let a = scrape(40_000, args_of("{\"url\":\"https://a.com/long\",\"offset\":$offset}")?)
+            assert a.text.len() <= 40_000
+            let v = std.json.Value.parse(a.text)?
+            got.push(text_at(v, "markdown"))
+            offset = next_offset(text_at(v, "warning"))
+            if offset == 0 { break }
+        }
+        assert got == lines(5000)
+        assert Asked.count("POST") == 1
+    }
+}
+
+test "an API failure keeps its code and its words" {
+    provide { Log(), FakeApi, StillClock, Shelved() } {
+        let a = scrape(40_000, args_of("{\"url\":\"https://down.com\"}")?)
+        assert a.failed && a.text == "Tool 'firecrawl_scrape' execution failed: could not connect"
+        assert a.structured == "{\"success\":false,\"error\":{\"code\":\"FETCH_FAILED\",\"status\":502,\"message\":\"could not connect\"}}"
+        let b = scrape(40_000, args_of("{\"url\":\"https://odd.com\"}")?)
+        assert b.structured == "{\"success\":false,\"error\":{\"code\":\"server_error\",\"status\":500,\"message\":\"Firecrawl request failed (HTTP 500)\"}}"
+    }
+}
+
+test "options that make no sense are refused before anything is fetched" {
+    provide { Log(), FakeApi, StillClock, Shelved(), Patient } {
+        for bad in ["\"formats\":[\"json\"]", "\"formats\":[\"query\"],\"queryOptions\":{\"prompt\":\" \"}", "\"formats\":[\"parse\"],\"parseOptions\":{\"rules\":{\"a\":\"<b>\"}}", "\"formats\":[\"network\"],\"networkOptions\":{\"urls\":[\"https://\"]}", "\"formats\":[\"file\",\"markdown\"]", "\"formats\":[\"file\"],\"pdfOptions\":{\"maxPages\":2}"] {
+            assert scrape(40_000, args_of("{\"url\":\"https://a.com\",$bad}")?).structured.contains("\"code\":\"invalid_request\"")
+        }
+        assert crawl(40_000, args_of("{\"url\":\"https://a.com\",\"scrapeOptions\":{\"formats\":[\"json\"]}}")?).failed
+        assert Asked.count("") == 0
+    }
+}
+
+test "a document comes back as it is" {
+    provide { Log(), FakeApi, StillClock, Shelved() } {
+        let a = scrape(40_000, args_of("{\"url\":\"https://a.com/x.pdf\",\"formats\":[\"file\"]}")?)
+        assert a.more == ",{\"type\":\"resource\",\"resource\":{\"uri\":\"https://a.com/x.pdf\",\"mimeType\":\"application/pdf\",\"blob\":\"JVBERi0xLjc=\"}}"
+        let b = scrape(40_000, args_of("{\"url\":\"https://a.com/x\",\"formats\":[\"file\"]}")?)
+        assert b.failed && b.structured.contains("not_a_file")
+    }
+}
+
+test "links are objects, and the warning stays" {
+    provide { Log(), FakeApi, StillClock, Shelved() } {
+        assert map(40_000, args_of("{\"url\":\"https://a.com\"}")?).structured == "{\"warning\":\"few\",\"links\":[{\"url\":\"https://a.com/1\"},{\"url\":\"https://a.com/2\",\"title\":\"Two\"}]}"
+    }
+}
+
+test "a crawl is waited for and all of its pages come back" {
+    provide { Log(), FakeApi, StillClock, Shelved(), Patient } {
+        let v = std.json.Value.parse(crawl(40_000, args_of("{\"url\":\"https://a.com\",\"limit\":45}")?).structured)?
+        assert v.get("data")?.len() == 45
+        assert text_at(v, "status") == "completed" && text_at(v, "id") == "c1"
+        let status = std.json.Value.parse(crawl_status(40_000, args_of("{\"id\":\"c1\",\"offset\":44}")?).structured)?
+        assert status.get("data")?.len() == 1
+        assert text_at(status, "warning") == "These are pages 45 to 45 of 45."
+        assert crawl_status(40_000, args_of("{\"id\":\"../x\"}")?).structured.contains("JOB_NOT_FOUND")
+        assert Asked.count("GET /v2/crawl/..%2Fx?") == 1
+    }
+}
+
+test "a crawl nobody waits for is stopped" {
+    provide { Log(), FakeApi, StillClock, Impatient } {
+        assert crawl(40_000, args_of("{\"url\":\"https://a.com\"}")?).failed
+        assert Asked.count("DELETE /v2/crawl/c1") == 1
+    }
+}
+
+test "a parsed file is cut inside its data" {
+    provide { Log(), FakeApi, StillClock, Shelved() } {
+        let a = parse(40_000, args_of("{\"filePath\":\"a.pdf\",\"contentType\":\"application/pdf\"}")?)
+        assert a.text.len() <= 40_000
+        let v = std.json.Value.parse(a.structured)?
+        assert text_at(v.get("data")?, "markdown").starts_with("application/pdf Line 0")
+        assert text_at(v.get("data")?, "warning").contains("Read on with firecrawl_parse {\"filePath\":\"a.pdf\",\"contentType\":\"application/pdf\",\"offset\":")
+        assert parse(40_000, args_of("{\"filePath\":\"gone.pdf\"}")?).text == "Tool 'firecrawl_parse' execution failed: gone.pdf: no such file"
+    }
+}
