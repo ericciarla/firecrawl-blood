@@ -1,0 +1,15 @@
+/// Documents through a scrape.
+namespace fcb
+
+test "an Office file is read whatever its type says" {
+    let file = "{\\rtf1 One \\b two\\b0 .}"
+    for ctype in ["application/rtf", "text/html", "application/octet-stream", ""] {
+        let kind = file_kind(file, mime_of(ctype), "")
+        assert kind == doc.Kind.Office
+        match scrape_document(kind, std.bytes.of_str(file), "http://a.example/x", 200, ctype, api.ScrapeSpec {}, std.u64.MAX) {
+            .Page(p) => { assert p.markdown is .Some(m) && m == "One **two**.\n" },
+            _ => { assert false },
+        }
+    }
+    assert file_kind(b"PK\x03\x04 not an Office file", "", "zip") == doc.Kind.Web
+}

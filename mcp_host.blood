@@ -81,7 +81,7 @@ priv fn parse_file(d: Desk, path: str, content_type: str, options: str) -> api.R
     let ctype = if content_type.len() > 0 { content_type.clone() } else { type_by_name(ext) }
     let mime = mime_of(ctype)
     let at = "file://$path"
-    let kind = doc.sniff(bytes, mime, ext)
+    let kind = file_kind(bytes, mime, ext)
     let got = if kind != doc.Kind.Web { scrape_document(kind, move bytes, at, 200, ctype, spec, deadline_in(spec.timeout_ms)) } else {
         let shape = shape_of(mime, bytes)
         if shape == Shape.Other || (mime.len() == 0 && !starts_like_html(bytes)) { return failed_reply("UNSUPPORTED_CONTENT_TYPE", "fcb cannot read this kind of file: $path") }
