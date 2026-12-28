@@ -34,6 +34,12 @@ fcb now does most of what Firecrawl Local does: the whole local part of the Fire
 - Nothing goes to Firecrawl Cloud that names an address on your machine or network, wherever in the request it stands. fcb also refuses to send what it can't check, such as a body that isn't UTF-8.
 - The binary has grown from 3.7 to 6.5 MB on Linux.
 
+## 0.3.3
+
+**Fixed**
+
+- A page that names a charset with a character outside ASCII, as in `<meta charset=é>`, no longer ends the program. One such page stopped a whole crawl, or `fcb serve` with everything it was doing.
+
 ## 0.3.2
 
 **Fixed**
