@@ -1,0 +1,341 @@
+/// `crawl --out` and `--resume`, on a file system in memory that can stop at any operation.
+namespace fcb
+
+/// How many operations that change something still work. The one after them is done by half, as when
+/// the program is killed, and then none is.
+priv layer Until(left: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let makes = how == std.sys.OpenHow.CreateNew || (how != std.sys.OpenHow.ReadNonBlockNoFollow && !(std.sys.Fs.exists(path) ?? true))
+        if makes && !may(left) { fail stopped(path) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if may(left) { std.sys.Fs.write_all(fd, bytes)?; return }
+        if at_edge(left) { std.sys.Fs.write_all(fd, bytes[..(bytes.len() / 2)])? }
+        fail stopped("")
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if may(left) { return std.sys.Fs.write_at(fd, at, bytes)? }
+        if at_edge(left) { let _ = std.sys.Fs.write_at(fd, at, bytes[..(bytes.len() / 2)])? }
+        fail stopped("")
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { if !may(left) { fail stopped(from) }; std.sys.Fs.rename(from, to)? }
+    fn remove(path: str) fails { std.sys.IoError } { if !may(left) { fail stopped(path) }; std.sys.Fs.remove(path)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { if !may(left) { fail stopped("") }; std.sys.Fs.truncate(fd, len)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { if !may(left) { fail stopped(path) }; std.sys.Fs.make_dir_all(path)? }
+    ..
+}
+
+/// Counts down to 1, where the next operation is the one that is cut short, and then to 0.
+priv fn may(left: std.sync.Shared<std.sync.Mutex<u64>>) -> bool { std.sync.Shared.with_mutex(left) { mut n => if n > 1 { n -= 1; true } else { false } } }
+priv fn at_edge(left: std.sync.Shared<std.sync.Mutex<u64>>) -> bool { std.sync.Shared.with_mutex(left) { mut n => let was = n; n = 0; was == 1 } }
+priv fn stopped(path: str) -> std.sys.IoError { std.sys.io(.BrokenPipe, path) }
+
+/// A site: of each page its path, what it links to, and `->` before that when it redirects there.
+priv struct Pages {
+    pages: Vec<(str, str)>
+    listed: Vec<str> = []
+}
+
+priv const E: str = "https://e.com"
+
+priv fn page_at(url: str, links: str) -> CrawlPage { CrawlPage { url: url.clone(), title: "Of $url", markdown: "# $url\n\n$links\nThe end of $url" } }
+
+priv fn Pages.answer(s: Pages, t: api.Task) -> (api.Landed, Vec<CrawlPage>) {
+    match t.purpose {
+        .Robots => (.Robots(api.parse_robots("User-agent: *\nDisallow: /secret\n")), []),
+        .Sitemap => (.Sitemap(api.Sitemap { urls: ["$E$p" for p in s.listed] }), []),
+        .Page => {
+            for (path, links) in s.pages {
+                if t.url != "$E$path" { continue }
+                if links.starts_with("-> ") { return (.Moved { to: "$E${links[3..]}" }, []) }
+                let made = page_at(t.url, links)
+                made.order = t.index
+                return (.Page { url: t.url.clone(), links: ["$E$l" for l in links.split(" ") if l.len() > 0] }, [made])
+            }
+            (.Failed(api.Fault { code: "HTTP_ERROR", error: "HTTP 404" }), [])
+        }
+    }
+}
+
+/// How one run went.
+priv struct Ran {
+    fetched: Vec<str> = []
+    refused: str = ""
+    code: u8 = 0
+    out: CrawlOutcome = CrawlOutcome {}
+}
+
+/// How a run fetches: so many pages at once, and of those the last one lands first or the first one.
+priv struct Way { width: u64 = 1, last_first: bool = false, resume: bool = false, limit: u64 = 100, terms: Vec<str> = [], start: str = "https://e.com/" }
+
+priv fn crawl_into(site: Pages, w: Way) -> Ran needs { std.sys.Fs, std.sys.Stdio } {
+    let crawl = api.Crawl.new(api.CrawlSpec { url: w.start.clone(), limit: w.limit, concurrency: w.width }, test_key()) catch { api.Fault { error, .. } => return Ran { refused: error } }
+    provide { std.sys.Random.Fixed, Still } {
+        let at = Folder.named("/out", crawl.start())
+        let opened = open_folder(at, w.resume, w.terms, mut crawl) catch { Refused { why, code } => return Ran { refused: why, code } }
+        let .Some((fd, so_far)) = move opened else { return Ran { refused: "late" } }
+        provide { InFolder(at, move fd, move so_far) } {
+            let m = std.sync.Mutex.new(Run { crawl })
+            let ran = Ran {}
+            let out: Vec<api.Task> = []
+            loop {
+                let step = if out.len() < w.width { m.with { mut r => r.crawl.next(0) } } else { api.Step.Busy }
+                if step is .Fetch(t) { if t.purpose == api.Purpose.Page { ran.fetched.push(t.url[E.len()..].clone()) }; out.push(t.clone()); continue }
+                if out.len() == 0 { break }
+                let t = out.remove(if w.last_first { out.len() - 1 } else { 0 }) catch { NotFound { .. } => break }
+                let (landed, made) = site.answer(t)
+                bring_in(m, t, move landed, move made)
+            }
+            ran.out = close_crawl(move m)
+            ran
+        }
+    }
+}
+
+/// The same, stopped at its operation number `at`.
+priv fn crawl_until(at: u64, site: Pages, w: Way) -> Ran needs { std.sys.Fs, std.sys.Stdio } {
+    let left: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(at)
+    defer std.sync.Shared.release_mutex<u64>(move left)
+    provide { Until(left) } { crawl_into(site, w) }
+}
+
+/// The files of the folder that a person sees, with their text.
+priv fn seen_files() -> Vec<(str, str)> needs { std.sys.Fs } {
+    let files = [(e.name.clone(), std.sys.Fs.read_text("/out/${e.name}") ?? "") for e in std.sys.Fs.list("/out") ?? [] if !e.name.starts_with(".")]
+    files.sort_by(|a, b| a.0.cmp(b.0))
+    files
+}
+priv fn hidden_files() -> Vec<str> needs { std.sys.Fs } { [e.name.clone() for e in std.sys.Fs.list("/out") ?? [] if e.name.starts_with(".")] }
+
+/// The files that a listing promises, as `seen_files` gives them.
+priv fn promised(site: Pages, out: CrawlOutcome) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    for k in 0..out.pages.len() { files.push((file_name_for(out.pages[k].url, k), site.text_of(out.pages[k].url))) }
+    files
+}
+
+priv fn Pages.text_of(s: Pages, url: str) -> str {
+    for (path, links) in s.pages { if url == "$E$path" { return page_text(page_at(url, links)) } }
+    ""
+}
+
+/// Every address is in the sitemap, so whatever happens they are found in the same order. Three have
+/// the same file name but for its number, one only for its capitals.
+priv fn listed_site() -> Pages {
+    let pages: Vec<(str, str)> = [("/", "/x/y"), ("/x/y", ""), ("/x_y", "/"), ("/gone2", "-> /x_y"), ("/X/y", ""), ("/x%y", ""), ("/z", "/x/y"), ("/secret/z", "")]
+    Pages { pages, listed: ["/x/y", "/gone", "/x_y", "/gone2", "/secret/z", "/X/y", "/x%y", "/z"] }
+}
+
+/// The pages of this one are found by their links alone.
+priv fn linked_site() -> Pages {
+    Pages { pages: [("/", "/a /b /old /gone /secret/a"), ("/a", "/c /d /a"), ("/b", "/d /e"), ("/old", "-> /new"), ("/new", "/f"), ("/c", ""), ("/d", "/secret/b"), ("/e", "/f /g"), ("/f", ""), ("/g", "")] }
+}
+
+test "a crawl leaves its pages in the order they were found, and only its journal beside them" {
+    for site in [listed_site(), linked_site()] {
+        for width in 1u64..7u64 {
+            for last_first in [false, true] {
+                provide { std.sys.MemFs, std.sys.Stdio.Null } {
+                    let ran = crawl_into(site, Way { width, last_first })
+                    assert ran.refused == "" && ran.out.unsaved == ""
+                    assert ran.out.pages.len() > 5
+                    assert [x.0.clone() for x in seen_files()] == [x.0.clone() for x in promised(site, ran.out)]
+                    assert seen_files() == promised(site, ran.out)
+                    assert hidden_files() == [".fcb-crawl-e.com.jsonl"]
+                }
+            }
+        }
+    }
+}
+
+/// Stops a crawl at each of its operations, and goes on with it. `before` are the pages of the run
+/// before that one, which left some that couldn't be had. Answers what went wrong, and where.
+priv fn stop_everywhere(site: Pages, before: Option<Pages>, width: u64, last_first: bool, same_order: bool) -> Vec<str> {
+    let way = Way { width, last_first }
+    let whole: Vec<(str, str)> = provide { std.sys.MemFs, std.sys.Stdio.Null } { let _ = crawl_into(site, way); seen_files() }
+    let texts = sorted_texts(whole)
+    let wrong: Vec<str> = []
+    for at in 1u64..500u64 {
+        let here = "$width at once, last first $last_first, stopped at $at"
+        let ended = provide { std.sys.MemFs, std.sys.Stdio.Null } {
+            let resume = before is .Some(_)
+            if before is .Some(b) { let _ = crawl_into(b, way) }
+            let first = crawl_until(at, site, Way { width, last_first, resume })
+            for (name, text) in seen_files() { if !texts.contains(text) { wrong.push("$here: $name is not whole") } }
+            let journal = std.sys.Fs.read_text("/out/.fcb-crawl-e.com.jsonl") ?? ""
+            let again = crawl_into(site, Way { width, last_first, resume: true })
+            if again.refused != "" || again.out.unsaved != "" { wrong.push("$here: ${again.refused}${again.out.unsaved}") }
+            // A line that was cut short doesn't count.
+            let lines = journal[..(journal.rfind("\n") ?? 0)]
+            for url in again.fetched { if lines.contains("\"url\":\"$E$url\",\"title\"") { wrong.push("$here: $url fetched again") } }
+            let files = seen_files()
+            if files != promised(site, again.out) { wrong.push("$here: ${std.text.join([x.0.clone() for x in files], " ")} is not what it says") }
+            if hidden_files() != [".fcb-crawl-e.com.jsonl"] { wrong.push("$here: it left ${std.text.join(hidden_files(), " ")}") }
+            if if same_order { files != whole } else { sorted_texts(files) != texts } { wrong.push("$here: ${std.text.join([x.0.clone() for x in files], " ")} are other files") }
+            first.refused == "" && first.out.unsaved == ""
+        }
+        if ended { return wrong }
+    }
+    ["it never ended"]
+}
+
+priv fn sorted_texts(files: Vec<(str, str)>) -> Vec<str> {
+    let texts: Vec<str> = [x.1.clone() for x in files]
+    texts.sort()
+    texts
+}
+
+test "a crawl stopped at any operation goes on to the same files, and fetches no page twice" {
+    for width in 1u64..6u64 {
+        for last_first in [false, true] {
+            assert std.text.join(stop_everywhere(listed_site(), .None, width, last_first, true), "\n") == ""
+            assert std.text.join(stop_everywhere(linked_site(), .None, width, last_first, width == 1), "\n") == ""
+        }
+    }
+}
+
+test "so does one that goes on with a crawl whose pages failed, which gives others new numbers" {
+    let part = Pages { pages: [x.clone() for x in listed_site().pages if x.0 != "/x/y" && x.0 != "/X/y"], listed: listed_site().listed }
+    for width in 1u64..6u64 {
+        for last_first in [false, true] { assert std.text.join(stop_everywhere(listed_site(), .Some(part.clone()), width, last_first, true), "\n") == "" }
+    }
+}
+
+priv const JOURNAL: str = "/out/.fcb-crawl-e.com.jsonl"
+
+test "a journal cut at any byte, or with a line that isn't its own, still leads to every page" {
+    let whole = provide { std.sys.MemFs, std.sys.Stdio.Null } { let _ = crawl_into(listed_site(), Way {}); (seen_files(), std.sys.Fs.read_text(JOURNAL)?) }
+    let (files, journal) = whole
+    for cut in 0..journal.len() {
+        provide { std.sys.MemFs, std.sys.Stdio.Null } {
+            let _ = crawl_into(listed_site(), Way {})
+            std.sys.Fs.write(JOURNAL, std.bytes.of_str(journal[..cut]))?
+            let again = crawl_into(listed_site(), Way { resume: true })
+            assert again.refused == ""
+            assert seen_files() == files
+        }
+    }
+    let odd = [
+        "", "{}", "[]", "null", "7", "\"found\"", "{\"found\":7}", "{\"found\":\"https://e.com/q\"}", "{\"found\":\"https://e.com/q\",\"depth\":-1}",
+        "{\"found\":\"https://other.com/\",\"depth\":1}", "{\"found\":\"file:///etc/passwd\",\"depth\":1}", "{\"found\":\"https://e.com/\",\"depth\":0}",
+        "{\"page\":0,\"url\":\"https://e.com/\",\"number\":0}", "{\"page\":99,\"url\":\"https://e.com/\",\"number\":1}", "{\"page\":18446744073709551615,\"number\":1}",
+        "{\"page\":1.5,\"number\":1}", "{\"moved\":99}", "{\"moved\":\"0\"}", "{\"lost\":99}", "{\"lost\":4}", "{\"page\":", "\u{0}\u{0}\u{0}", "../../etc/passwd",
+    ]
+    let lines = journal.split("\n")
+    let wrong: Vec<str> = []
+    for bad in odd {
+        for at in 1..lines.len() {
+            provide { std.sys.MemFs, std.sys.Stdio.Null } {
+                let _ = crawl_into(listed_site(), Way {})
+                let broken = [l.clone() for l in lines]
+                broken.insert(at, bad.clone())?
+                std.sys.Fs.write(JOURNAL, std.bytes.of_str(std.text.join(broken, "\n")))?
+                let again = crawl_into(listed_site(), Way { resume: true })
+                if again.refused != "" || seen_files() != files { wrong.push("$bad as line ${at + 1}") }
+            }
+        }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "what a journal says about its files is not believed" {
+    for number in ["0", "2", "7", "9999", "18446744073709551615"] {
+        provide { std.sys.MemFs, std.sys.Stdio.Null } {
+            let first = crawl_into(listed_site(), Way {})
+            let files = seen_files()
+            let j = std.sys.Fs.read_text(JOURNAL)?
+            std.sys.Fs.write(JOURNAL, std.bytes.of_str(j.replace("\"number\":1}", "\"number\":$number}").replace("\"number\":3}", "\"from\":$number,\"number\":1}")))?
+            let again = crawl_into(listed_site(), Way { resume: true })
+            assert again.refused == "" && again.out.pages.len() == first.out.pages.len()
+            assert seen_files() == files
+        }
+    }
+}
+
+test "--resume goes on only with the crawl it is asked for" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let site = linked_site()
+        let _ = crawl_into(site, Way { terms: ["--exclude /z"] })
+        let other_terms = crawl_into(site, Way { resume: true })
+        assert other_terms.code == 2 && other_terms.fetched.len() == 0
+        assert other_terms.refused == "The crawl in /out was started with --exclude /z, and this one has no options that choose pages. Give the same ones, or leave out --resume to start over."
+        let other_scheme = crawl_into(site, Way { resume: true, start: "http://e.com/", terms: ["--exclude /z"] })
+        assert other_scheme.code == 2 && other_scheme.refused.starts_with("The crawl in /out is of https://e.com/, not of http://e.com/. ")
+        let other_site = crawl_into(site, Way { resume: true, start: "https://other.com/" })
+        assert other_site.code == 2 && other_site.refused.starts_with("/out has no crawl of https://other.com/ to go on with. It has .fcb-crawl-e.com.jsonl. ")
+        let same = crawl_into(site, Way { resume: true, width: 9, limit: 1000, terms: ["--exclude /z"] })
+        assert same.refused == "" && same.fetched == ["/gone"]
+        for (text, says) in [("Dear diary\n", "is not a journal of fcb"), ("{\"fcb-crawl\":2,\"url\":\"https://e.com/\"}\n", "was written by another version of fcb"), ("{\"url\":\"https://e.com/\"}\n", "is not a journal of fcb"), ("x", "is not a journal of fcb")] {
+            std.sys.Fs.write(JOURNAL, std.bytes.of_str(text))?
+            let r = crawl_into(site, Way { resume: true })
+            assert r.code == 2 && r.refused.contains(says) && r.fetched.len() == 0
+            assert std.sys.Fs.read_text(JOURNAL)? == text
+        }
+    }
+}
+
+test "--resume in a folder without a crawl starts one" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let r = crawl_into(linked_site(), Way { resume: true })
+        assert r.refused == "" && seen_files() == promised(linked_site(), r.out)
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("/out has no crawl to go on with yet, so this one starts from the beginning.")
+    }
+}
+
+test "a page whose file is gone is fetched again, one that a person changed is not" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let _ = crawl_into(linked_site(), Way {})
+        let files = seen_files()
+        std.sys.Fs.remove("/out/${files[2].0}")?
+        let mine = "${files[3].1}\nMy own note.\n"
+        std.sys.Fs.write("/out/${files[3].0}", std.bytes.of_str(mine))?
+        std.sys.Fs.write("/out/${files[4].0}", b"")?
+        let again = crawl_into(linked_site(), Way { resume: true })
+        assert again.fetched == ["/b", "/gone", "/d"]
+        assert seen_files()[2] == files[2] && seen_files()[4] == files[4]
+        assert seen_files()[3].1 == mine
+    }
+}
+
+test "a crawl into the folder of an earlier one replaces its pages, as it always did" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/out")?
+        for name in ["0001-e.com.md", "0002-e.com_a.md", "0003-e.com_b.md", "0009-e.com_g.md", "0044-e.com_old.md", "notes.txt"] { std.sys.Fs.write("/out/$name", b"old")? }
+        let ran = crawl_into(linked_site(), Way { width: 4, last_first: true })
+        let names = [x.0.clone() for x in promised(linked_site(), ran.out)]
+        for (name, text) in seen_files() { assert names.contains(name) == (text != "old") }
+        assert seen_files().len() >= names.len() + 2
+    }
+}
+
+/// Files that can't be locked, for this reason.
+priv layer Unlockable(why: std.sys.IoKind): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(_fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } { fail std.sys.io(why, "") }
+    ..
+}
+
+test "a folder without file locks takes a crawl and goes on with it" {
+    let site = linked_site()
+    provide { std.sys.MemFs, Unlockable(.Other { code: 37 }), std.sys.Stdio.Capture } {
+        assert crawl_until(12, site, Way {}).out.unsaved != ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let again = crawl_into(site, Way { resume: true })
+        assert again.refused == "" && seen_files() == promised(site, again.out)
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("/out can't be locked")
+    }
+}
+
+test "a folder where another crawl of the site is at work is left alone" {
+    let site = linked_site()
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let _ = crawl_until(12, site, Way {})
+        let journal = std.sys.Fs.read_text(JOURNAL)?
+        provide { Unlockable(.WouldBlock) } {
+            let again = crawl_into(site, Way { resume: true })
+            assert again.code == 1 && again.refused == "Another crawl is writing to /out. Use --resume when it has ended."
+            assert crawl_into(site, Way {}).refused == "late"
+        }
+        assert std.sys.Fs.read_text(JOURNAL)? == journal
+    }
+}
