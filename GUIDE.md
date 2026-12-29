@@ -124,6 +124,12 @@ A retry sends the full address (with its query), the formats and tags you asked 
 - **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
 - **`SSL_CERT_FILE`** names a PEM file of certificates to trust instead, on every system. Set it if a proxy on your network signs with a certificate of its own.
 
+## Extra certificate authorities
+
+`--ca-file FILE` (repeatable) or `FCB_CA_FILE` adds certificate authorities to the trusted ones. Use it for servers that send an incomplete chain (a missing intermediate). The file must be a PEM bundle holding at least one certificate; a missing, empty or non-PEM file stops the run. The extra certificates are never a replacement: they are appended to the roots already trusted (the system store, or on macOS the compiled-in Mozilla list and the Keychain fallback). On a native store that normally keeps only self-issued CA roots (Windows CryptoAPI), the system certificates are filtered first and the extra ones are added as given, so an intermediate or a self-signed site certificate works too. A bundle added to repair one server is trusted as an anchor **for every host and every TLS connection, including the Firecrawl cloud request**: keep the file short.
+
+In `FCB_CA_FILE` several files are separated by `:` on Unix and by `;` on Windows, because a Windows path such as `C:\certs\ca.pem` contains a colon of its own. `--ca-file` can be given as many times as needed on every system.
+
 ## Limits
 
 - **TLS 1.3 only, unless you pass `--tls12`.** With it, `scrape`, `crawl`, `map`, `serve` and `mcp` read sites that refuse TLS 1.3 over TLS 1.2, with the ciphers that are still considered safe (ECDHE with AES-GCM or ChaCha20). **It is off by default because fcb's TLS 1.2 client is hand-written and has not been audited.** Once it is on, somebody on your network can make any site look as if it refused TLS 1.3, and so have fcb use that client. What goes to Firecrawl Cloud, your API key included, never does. Without the flag, and for anything older than TLS 1.2, the Cloud may help for `scrape` and `serve`.
@@ -174,6 +180,7 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 |---|---|
 | `main.blood`, `args.blood` | The commands and their flags, and `crawl --out` files |
 | `fetch.blood` | Request headers, redirects, gzip, certificate roots, the metadata-address guard |
+| `roots_extra.blood` | `--ca-file` / `FCB_CA_FILE`, added to the system roots |
 | `scrape.blood` | One page: fetch, block detection, Cloud fallback |
 | `tree.blood`, `rules.blood`, `clean.blood`, `select.blood` | A page as a tree, what counts as page furniture, the cleaned HTML, CSS selectors |
 | `html.blood`, `markdown.blood`, `tables.blood`, `code.blood`, `formula.blood`, `escape.blood`, `links.blood`, `edges.blood` | The tree as Markdown |

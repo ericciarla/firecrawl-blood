@@ -26,6 +26,7 @@ pub struct Args {
     concurrency: Option<u64> = .None
     out: str = ""
     ignore_robots: bool = false
+    ca_files: Vec<str> = []
     search: str = ""
     repeat: u64 = 1
     host: str = "127.0.0.1"
@@ -88,6 +89,7 @@ priv fn Args.valued(mut a: Args, flag: str, v: str) -> bool {
             let s = std.num.parse_f64(v) catch { std.Malformed { .. } => -1.0 }
             if s >= 0.0 && s <= 60.0 { a.delay_s = "$s" } else { a.reject("--delay $v: seconds, from 0 to 60") }
         }
+        "--ca-file" => a.ca_files.push(v.clone()),
         "--out" | "-o" => a.out = v.clone(),
         "--search" => a.search = v.clone(),
         "--host" => a.host = v.clone(),
@@ -173,7 +175,7 @@ priv fn one_of(list: [str], s: str) -> bool {
 }
 
 priv fn takes(cmd: str, flag: str) -> bool {
-    if flag == "--json" || flag == "--browser" { return true }
+    if flag == "--json" || flag == "--browser" || flag == "--ca-file" { return true }
     if flag == "--tls12" { return one_of(["scrape", "crawl", "map", "serve", "mcp"][..], cmd) }
     match cmd {
         "scrape" => one_of(PAGE_FLAGS[..], flag) || flag == "--concurrency",
