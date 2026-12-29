@@ -1,0 +1,200 @@
+/// Crawls that go on from the notes of an earlier run.
+namespace fcb.api
+
+/// What a run fetched, the pages that came with their index, and its notes in the order a host keeps
+/// them: a page's own comes after what was found on it.
+priv struct Run {
+    fetched: Vec<str> = []
+    pages: Vec<(u64, str)> = []
+    notes: Vec<Note> = []
+}
+
+/// Runs a crawl to its end, or until `most` fetches have landed.
+priv fn follow(mut c: Crawl, site: Vec<(str, str)>, width: u64, most: u64) -> Run {
+    let r = Run {}
+    let out: Vec<Task> = []
+    let now: u64 = 0
+    while now < most {
+        let step = if out.len() < width { c.next(now) } else { Step.Busy }
+        match step {
+            .Fetch(t) => { if t.purpose == Purpose.Page { r.fetched.push(t.url.replace("https://e.com", "")) }; out.push(t.clone()) }
+            .Wait { ms } => now += ms,
+            .Busy => {
+                let t = out.remove(0) catch { NotFound { .. } => break }
+                now += 1
+                let got = answer(site, t)
+                let came = c.landed(t, move got, now)
+                r.notes.append_move(std.mem.take(mut c.notes))
+                if came { r.pages.push((t.index, t.url.replace("https://e.com", ""))); r.notes.push(.Kept { index: t.index }) }
+            }
+            .Done => break,
+        }
+    }
+    r
+}
+
+priv fn noting(spec: CrawlSpec) -> Crawl fails { Fault } {
+    let c = Crawl.new(spec.clone(), test_key())?
+    c.take_notes()
+    c
+}
+
+/// A crawl with these notes taken back. Every one of them has to be good.
+priv fn going_on(spec: CrawlSpec, notes: [Note]) -> Crawl fails { Fault } {
+    let c = noting(spec)?
+    for n in notes { assert c.recall(n) }
+    c
+}
+
+/// The pages of two runs in the order they were found.
+priv fn in_order(first: [Note], pages: Vec<(u64, str)>, all: Vec<(u64, str)>) -> Vec<(u64, str)> {
+    let out = pages.clone()
+    for n in first { if n is .Kept { index } { for (i, url) in all { if i == index { out.push((i, url.clone())) } } } }
+    out.sort_by(|a, b| a.0.cmp(b.0))
+    out
+}
+
+priv fn winding() -> Vec<(str, str)> {
+    [
+        ("/robots.txt", "User-agent: *\nDisallow: /secret\n"),
+        ("/sitemap.xml", "<urlset><url><loc>https://e.com/map/only</loc></url><url><loc>https://e.com/secret/map</loc></url></urlset>"),
+        ("/", "/a /old /b/ /secret/x /gone"),
+        ("/a", "/b /c /a#top /old2"),
+        ("/old", "-> /new"),
+        ("/old2", "-> /new"),
+        ("/new", "/d /slash"),
+        ("/slash", "-> /slash/"),
+        ("/slash/", "/e"),
+        ("/b/", ""),
+        ("/c", "/secret/y /"),
+        ("/d", ""),
+        ("/e", ""),
+        ("/map/only", "/f"),
+        ("/f", ""),
+    ]
+}
+
+test "a crawl that ends after any note goes on to the same pages in the same order, and fetches none twice" {
+    let spec = CrawlSpec { url: "https://e.com/" }
+    let whole = noting(spec)?
+    let all = follow(mut whole, winding(), 1, 1000)
+    assert all.pages.len() == 10
+    assert whole.settled() == whole.found()
+    for cut in 0..(all.notes.len() + 1) {
+        let c = going_on(spec, all.notes[..cut])?
+        let rest = follow(mut c, winding(), 1, 1000)
+        assert in_order(all.notes[..cut], rest.pages, all.pages) == all.pages
+        for n in all.notes[..cut] { if n is .Kept { index } { for (i, url) in all.pages { if i == index { assert !rest.fetched.contains(url) } } } }
+        assert rest.fetched.contains("/gone")
+        assert c.blocked.len() == whole.blocked.len()
+        assert c.errors.len() == 1
+    }
+}
+
+test "however often a crawl is stopped, and however many pages it fetches at once, it gets all of them" {
+    for width in 1u64..9u64 {
+        for step in 1u64..12u64 {
+            let spec = CrawlSpec { url: "https://e.com/", concurrency: width }
+            let notes: Vec<Note> = []
+            let came: Vec<str> = []
+            for _ in 0u64..60u64 {
+                let c = going_on(spec, notes.view_of())?
+                // robots.txt, the sitemap and the page that is always missing land first.
+                let r = follow(mut c, winding(), width, step + 3)
+                notes.append_move(r.notes)
+                for (_, url) in r.pages { assert !came.contains(url); came.push(url.clone()) }
+            }
+            assert came.len() == 10
+        }
+    }
+}
+
+test "a sitemap that could not be read at first is read later" {
+    let site = winding()
+    let without = [x.clone() for x in site if x.0 != "/sitemap.xml"]
+    let c = noting(CrawlSpec { url: "https://e.com/" })?
+    let first = follow(mut c, without, 1, 1000)
+    assert !first.fetched.contains("/map/only")
+    let again = going_on(CrawlSpec { url: "https://e.com/" }, first.notes.view_of())?
+    assert follow(mut again, site, 1, 1000).fetched == ["/gone", "/map/only", "/f"]
+}
+
+test "a higher limit goes on where the lower one ended" {
+    let c = noting(CrawlSpec { url: "https://e.com/", limit: 3 })?
+    let first = follow(mut c, winding(), 1, 1000)
+    assert first.pages.len() == 3
+    let same = going_on(CrawlSpec { url: "https://e.com/", limit: 3 }, first.notes.view_of())?
+    assert follow(mut same, winding(), 1, 1000).fetched.len() == 0
+    let more = going_on(CrawlSpec { url: "https://e.com/", limit: 5 }, first.notes.view_of())?
+    assert follow(mut more, winding(), 1, 1000).pages.len() == 2
+    let all = going_on(CrawlSpec { url: "https://e.com/" }, first.notes.view_of())?
+    assert follow(mut all, winding(), 1, 1000).pages.len() == 7
+}
+
+test "robots.txt counts as it is now, not as it was" {
+    let site = winding()
+    let c = noting(CrawlSpec { url: "https://e.com/" })?
+    let first = follow(mut c, site, 1, 4)
+    let other = [x.clone() for x in site if x.0 != "/robots.txt"]
+    other.push(("/robots.txt", "User-agent: *\nDisallow: /b\n"))
+    other.push(("/secret/x", ""))
+    let again = going_on(CrawlSpec { url: "https://e.com/" }, first.notes.view_of())?
+    let r = follow(mut again, other, 1, 1000)
+    assert r.fetched.contains("/secret/x")
+    assert !r.fetched.contains("/b/")
+    assert again.blocked == ["https://e.com/b/"]
+}
+
+test "a page that was lost is fetched again and keeps its place" {
+    let spec = CrawlSpec { url: "https://e.com/" }
+    let c = noting(spec)?
+    let all = follow(mut c, winding(), 1, 1000)
+    let again = going_on(spec, all.notes.view_of())?
+    assert again.recall(.Lost { index: 2 })
+    assert !again.recall(.Lost { index: 2 })
+    let r = follow(mut again, winding(), 1, 1000)
+    let there = [x.clone() for x in all.pages if x.0 == 2]
+    assert r.pages == there
+}
+
+priv fn found(url: str, hops: u64) -> Note { .Found { url: url.clone(), depth: 1, hops } }
+
+test "a note that this crawl can't have made is refused" {
+    let c = noting(CrawlSpec { url: "https://e.com/docs/", exclude_paths: ["/no"] })?
+    assert !c.recall(found("https://other.com/docs/", 0))
+    assert !c.recall(found("https://e.com/elsewhere", 0))
+    assert !c.recall(.Kept { index: 0 })
+    assert c.recall(found("https://e.com/docs/", 0))
+    // Each page is found once, unless it redirected to its own address.
+    assert !c.recall(found("https://e.com/docs/", 0))
+    assert c.recall(found("https://e.com/docs/", 1))
+    assert !c.recall(found("https://e.com/docs/", 1))
+    assert c.recall(found("https://e.com/docs/a", 0))
+    for bad in ["https://e.com/docs/no", "http://169.254.169.254/docs/", "file:///docs/a", "", "docs", "https://e.com/docs/x.zip"] { assert !c.recall(found(bad, 0)) }
+    assert !c.recall(found("https://e.com/docs/b", 11))
+    assert c.recall(.Kept { index: 0 })
+    assert !c.recall(.Kept { index: 0 })
+    assert !c.recall(.Moved { index: 0 })
+    assert c.recall(.Moved { index: 1 })
+    assert !c.recall(.Lost { index: 1 })
+    for index in [3u64, 1 << 40, std.u64.MAX] { assert !c.recall(.Kept { index }) && !c.recall(.Moved { index }) && !c.recall(.Lost { index }) }
+    assert c.found() == 3 && c.settled() == 2
+}
+
+test "a page's place counts the pages before it that still may come" {
+    let c = noting(CrawlSpec { url: "https://e.com/" })?
+    for p in ["", "1", "2", "3", "4", "5"] { assert c.recall(.Found { url: "https://e.com/$p", depth: 1, hops: 0 }) }
+    assert c.place(5) == 5
+    assert c.recall(.Moved { index: 3 }) && c.recall(.Moved { index: 1 })
+    assert c.place(5) == 3 && c.place(3) == 2 && c.place(2) == 1 && c.place(1) == 1 && c.place(0) == 0
+    assert c.settled() == 0
+    assert c.recall(.Kept { index: 0 })
+    assert c.settled() == 2
+}
+
+test "without notes nothing is kept for later" {
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/" }, test_key())?
+    let r = follow(mut c, winding(), 1, 1000)
+    assert r.pages.len() == 10
+    assert [n.clone() for n in r.notes if !(n is .Kept { .. })].len() == 0
+}
