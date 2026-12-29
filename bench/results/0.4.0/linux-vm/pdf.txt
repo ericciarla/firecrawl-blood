@@ -1,4 +1,4 @@
-0.4.0 at 008a6dc and Firecrawl Local 0.1.1 on a 4-core Linux VM, December 29, 2026. Cloud off.
+0.4.0 and Firecrawl Local 0.1.1 on a 4-core Linux VM, December 29, 2026. Cloud off.
 95 public PDFs (72 MB: forms, laws, papers, manuals, slides, invoices) served from memory over loopback, through POST /v2/scrape.
 
 4 at a time, twice

@@ -1,4 +1,4 @@
-0.3.3 (port 3911) and 0.4.0 at 008a6dc (port 3912), Blood 0.0.25, macOS 27.2.1, December 28, 2026, 23:59 ET.
+0.3.3 (port 3911) and 0.4.0 (port 3912), Blood 0.0.25, macOS 27.2.1, December 28, 2026, 23:59 ET.
 Nothing else busy at the start and the end. Each line: three rounds of the 1,478 saved pages, 64 in flight.
 rps is the middle one of the three, cpu_us the server's CPU time per page, rss its memory afterwards.
 
