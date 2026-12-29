@@ -207,7 +207,7 @@ def together():
     check("while a crawl runs, --resume in its folder is refused", x.returncode == 1 and "Another crawl" in x.stderr, x)
     q = begin(s, out); time.sleep(3); both = p.poll() is None and q.poll() is None; go.set(); p.wait(60); q.wait(60); texts = [f.split(b"\n")[1] for f in files(out).values()]
     check("the same site twice at once works as before", both and p.returncode == q.returncode == 0 and len(set(texts)) == 26 and len(hidden(out)) == 1, (both, p.returncode, q.returncode, len(set(texts)), hidden(out)))
-    x = crawl(s, out, "--resume"); check("and the first of them can be gone on with", x.returncode == 0 and "/a1" not in s.log[-4:], (x, s.log[-4:]))
+    s.log.clear(); x = crawl(s, out, "--resume"); check("and the first of them can be gone on with, and fetches nothing again", x.returncode == 0 and asked(s) == [], (s.log, x))
 
 if __name__ == "__main__":
     try:
