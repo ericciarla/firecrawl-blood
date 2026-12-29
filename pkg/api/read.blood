@@ -333,6 +333,7 @@ priv fn read_map(c: Config, v: std.json.Value) -> Call fails { Fault } {
     let spec = MapSpec {
         url: text_member(v, "url")?,
         limit: std.num.min(number(v, "limit", 5000)?, 100_000),
+        search: search.clone(),
         subdomains: flag(v, "includeSubdomains", true)?,
         sitemap: sitemap_use(v)?,
         ignore_query: flag(v, "ignoreQueryParameters", false)?,

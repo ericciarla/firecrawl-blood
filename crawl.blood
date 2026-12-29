@@ -154,7 +154,9 @@ pub fn run_map(move crawl: api.Crawl, search: str, mut warnings: Vec<str>) -> Ve
         let _ = crawl.landed(t, landed, now_ms())
     }
     for e in crawl.errors { warnings.push("${e.url} could not be read, so its links are missing: ${e.error}") }
-    crawl.links(search)
+    let links = crawl.links(search)
+    warnings.append_move(std.mem.take(mut crawl.told))
+    links
 }
 
 /// Local's file name: a 4-digit index and the URL with unsafe characters as underscores.

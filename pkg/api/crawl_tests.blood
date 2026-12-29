@@ -238,6 +238,64 @@ test "a caller's headers are for the site it names" {
     for name in ["User-Agent", "accept-language", "Accept"] { assert !is_private_header(name) }
 }
 
+/// A site with `n` sitemaps of ten pages each. Page 3 of each is a guide.
+priv fn many_sitemaps(n: u64) -> Vec<(str, str)> {
+    let index = "<sitemapindex>"
+    let pages: Vec<(str, str)> = [("/", "")]
+    for s in 0u64..n {
+        index.push("<loc>https://e.com/s$s.xml</loc>")
+        let urls = "<urlset>"
+        for p in 0u64..10u64 { urls.push(if p == 3 { "<loc>https://e.com/Guide/$s</loc>" } else { "<loc>https://e.com/x/$s/$p</loc>" }) }
+        pages.push(("/s$s.xml", urls))
+    }
+    pages.push(("/sitemap.xml", index))
+    pages
+}
+
+/// Runs a job to its end and answers how many sitemaps it asked for.
+priv fn sitemaps_read(mut c: Crawl, site: Vec<(str, str)>) -> u64 {
+    let n: u64 = 0
+    while c.next(0) is .Fetch(t) {
+        if t.purpose == Purpose.Sitemap { n += 1 }
+        let _ = c.landed(t, answer(site, t), 0)
+    }
+    n
+}
+
+test "what a search or a pattern drops does not use up the limit, and without them nothing more is read" {
+    let site = many_sitemaps(20)
+    let plain = Crawl.map(MapSpec { url: "https://e.com/", limit: 10 }, test_key())?
+    assert sitemaps_read(mut plain, site) == 3 && plain.links("").len() == 10
+    let m = Crawl.map(MapSpec { url: "https://e.com/", limit: 10, search: "guide" }, test_key())?
+    assert sitemaps_read(mut m, site) == 21 && m.links("guide").len() == 10
+    let few = Crawl.map(MapSpec { url: "https://e.com/", limit: 4, include_paths: ["^/Guide/"] }, test_key())?
+    assert sitemaps_read(mut few, site) == 9 && few.links("").len() == 4 && few.told == []
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/", limit: 5, exclude_paths: ["^/x/"] }, test_key())?
+    assert sitemaps_read(mut c, site) == 21
+    let d = Crawl.new(CrawlSpec { url: "https://e.com/", limit: 5 }, test_key())?
+    assert sitemaps_read(mut d, site) == 3
+}
+
+test "a search ends after 50 sitemaps or ten seconds, and says so" {
+    let m = Crawl.map(MapSpec { url: "https://e.com/", limit: 100, search: "guide" }, test_key())?
+    assert sitemaps_read(mut m, many_sitemaps(80)) == 50
+    assert m.links("guide").len() == 49
+    assert m.told.len() == 1 && m.told[0].contains("more sitemaps")
+    let slow = Crawl.map(MapSpec { url: "https://e.com/", limit: 5, search: "guide" }, test_key())?
+    let now: u64 = 0
+    let read: u64 = 0
+    while slow.next(now) is .Fetch(t) {
+        if t.purpose == Purpose.Sitemap {
+            read += 1
+            now += std.num.min(t.timeout_ms, 4000)
+        }
+        let _ = slow.landed(t, answer(many_sitemaps(80), t), now)
+    }
+    // The index and one sitemap at their own pace, then ten seconds.
+    assert read == 5 && now == 18_000
+    assert slow.links("guide").len() == 4
+}
+
 test "the home page with and without its slash is one page" {
     let pages: Vec<(str, str)> = [("/sitemap.xml", "<urlset><loc>https://e.com</loc><loc>https://e.com/a</loc><loc>https://e.com?q=1</loc></urlset>"), ("/", "https://e.com https://docs.e.com https://docs.e.com/ /?q=1"), ("/a", ""), ("https://e.com?q=1", "")]
     let c = Crawl.new(CrawlSpec { url: "https://e.com/" }, test_key())?

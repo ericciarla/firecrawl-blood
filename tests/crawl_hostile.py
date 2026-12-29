@@ -84,6 +84,15 @@ def gz():
 def accept():
     s = Site(lambda p: (404, {}, "no") if "markdown" in s.accept else {"/": "<main><p>hello</p><a href='/a'>a</a></main>", "/a": "<p>more</p>"}.get(p)); a, b, c = run("scrape", s.url + "/", "--markdown"), crawl(s), run("map", s.url + "/")
     check("a site that answers 404 to anyone who takes markdown is scraped, crawled and mapped", "hello" in a.stdout and '"total":2' in b.stdout and "/a" in c.stdout, (a.stdout, b.stdout, c.stdout))
+def big_sitemap():
+    def pages(p):
+        if p == "/sitemap.xml": return "<sitemapindex>" + "".join(f"<sitemap><loc>{s.url}/s{i}.xml</loc></sitemap>" for i in range(60)) + "</sitemapindex>"
+        if p.endswith(".xml"): return "<urlset>" + "".join(f"<url><loc>{s.url}/{'guide' if i == 7 else 'page'}/{p[2:-4]}/{i}</loc></url>" for i in range(100)) + "</urlset>"
+        return "<p>x</p>"
+    s = Site(pages); count = lambda *a: (s.log.clear(), len(json.loads(run("map", s.url + "/", *a).stdout)["links"]), len([p for p in s.log if p.endswith(".xml")]))[1:]
+    plain, search, only, none = count("--limit", "20"), count("--limit", "20", "--search", "GUIDE"), count("--limit", "20", "--include", "^/guide/"), count("--no-sitemap")
+    check("a search or a filter finds what is far down in the sitemaps, and a plain map reads no more than before", (plain, search, only, none) == ((20, 2), (20, 41), (20, 41), (1, 0)), (plain, search, only, none))
+    s.log.clear(); crawl(s, "--no-sitemap"); check("--no-sitemap reads none in a crawl", s.log == ["/robots.txt", "/"], s.log)
 def charsets():
     ja = "<title>阿部 寛</title><main><p>日本語のページ</p></main>"; kinds = {"/header": ("text/html; charset=Shift_JIS", ja.encode("cp932")), "/meta": ("text/html", b"<meta charset=euc-jp>" + ja.encode("euc-jp")), "/bom": ("text/html", ja.encode("utf-16")), "/utf8": ("text/html", ja.encode())}
     s = Site({p: (200, {"Content-Type": t}, b) for p, (t, b) in kinds.items()} | {"/": links(*kinds)}); r = {p: run("scrape", s.url + p).stdout for p in kinds}; c = crawl(s).stdout
@@ -110,7 +119,7 @@ def fuzz():
     check("150 damaged sites: no crash, no hang", not bad, bad[:2])
 
 if __name__ == "__main__":
-    jobs = [lambda a=a: robots(*a) for a in ROBOTS] + [start_page, big_robots, chain, bare, flags, sitemap, neighbours, numbers, gz, accept, charsets, fuzz]
+    jobs = [lambda a=a: robots(*a) for a in ROBOTS] + [start_page, big_robots, chain, bare, flags, sitemap, neighbours, numbers, gz, accept, big_sitemap, charsets, fuzz]
     with concurrent.futures.ThreadPoolExecutor(8) as ex:
         for f in [ex.submit(j) for j in jobs]:
             try: f.result()
