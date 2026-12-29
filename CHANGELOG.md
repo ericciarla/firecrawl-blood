@@ -35,7 +35,7 @@ fcb now does most of what Firecrawl Local does: the whole local part of the Fire
 - Failed scrapes answer with Firecrawl Local's codes: 403 for a refused address, 408 for a timeout, 415 for a type fcb can't read. They were all 502.
 - A second URL for `crawl` or `map` is an error, and a flag that does nothing for a command gets a warning.
 - Nothing goes to Firecrawl Cloud that names an address on your machine or network, wherever in the request it stands. fcb also refuses to send what it can't check, such as a body that isn't UTF-8.
-- The binary has grown from 3.7 to 6.5 MB on Linux.
+- The binary has grown from 3.4 to 8.7 MB on macOS and from 3.7 to 9.5 MB on Linux. HTML pages take about 5% more CPU each than in 0.3.3 ([numbers](BENCHMARKS.md#040-next-to-033)).
 
 ## 0.3.3
 

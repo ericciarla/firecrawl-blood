@@ -1,0 +1,10 @@
+0.4.0 at 008a6dc and Firecrawl Local 0.1.1 on a 4-core Linux VM, December 29, 2026. Cloud off.
+95 public PDFs (72 MB: forms, laws, papers, manuals, slides, invoices) served from memory over loopback, through POST /v2/scrape.
+
+4 at a time, twice
+fcb    0.9 s, 0.9 s   slowest file 0.2 s   peak 139 MiB, 57 MiB 2.5 s later
+Local  7.4 s, 7.5 s   slowest file 6.5 s   peak 583 MiB, 242 MiB 2.5 s later
+
+One at a time
+fcb    3.6 s, 3.4 s   slowest file 0.2 s   peak 102 MiB, 60 MiB 2.5 s later
+Local  20.0 s         slowest file 6.1 s   peak 374 MiB, 135 MiB 2.5 s later

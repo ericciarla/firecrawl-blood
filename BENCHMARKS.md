@@ -2,7 +2,7 @@
 
 [README](README.md) · [Guide](GUIDE.md) · [Measurements](bench/results/)
 
-The charts and the main tables are from 0.3.0. [0.3.1 is measured next to it](#031-next-to-030) below.
+The charts and the main tables are from 0.3.0. [0.3.1](#031-next-to-030) and [0.4.0](#040-next-to-033) are measured below.
 
 **11.2× the throughput on saved pages. Less than a second apart on the live docs.** The first test sends one API request per page. The second discovers links, fetches pages over the internet and writes Markdown to disk.
 
@@ -79,6 +79,31 @@ The API row is the median of ten rounds of 1,478 requests, and the saved-page cr
 - **A few live crawls stalled.** Three of 66 by fcb, two with 0.3.0 and one with 0.3.1, waited about 30 s on one request before they finished with every page. Local had none in 15. Later runs with a request log point to the site, which is sometimes slow to answer for a missing page. A plain Python client asking at the same moment waits too. fcb gives up on a request after 30 s.
 - **Homepages vary from run to run.** An earlier run gave 147, 144 and 166. The rule also counts error pages with enough text. Without those, the second run gives 123, 135 and 153. 0.3.0 sent its User-Agent header twice, and some servers, such as bing.com, answer 400 to that.
 - **Builds** took 6.0 to 8.0 s clean and 2.2 to 2.4 s after a one-line edit.
+
+## 0.4.0 next to 0.3.3
+
+December 28, 2026. Same M5 Max and same saved pages, with nothing else busy. 0.3.3 and 0.4.0, both built with Blood 0.0.25, took turns.
+
+| M5 Max | fcb 0.3.3 | fcb 0.4.0 |
+|---|---:|---:|
+| Scrape API, 64 in flight | 12,198 pages/s | 11,946 pages/s |
+| CPU per page | 569 µs | 595 µs |
+| Server RSS, after load | 36.5 MiB | 41.2 MiB |
+| Binary | 3.4 MB | 8.7 MB |
+
+Medians of six rounds of 4,434 requests; RSS is the last round's. [All results](bench/results/0.4.0/macos-m5max/serve.txt). 0.4.0 builds a tree of each page and collects much more metadata, for about 5% more CPU. The machine was busy for the tables of 0.3.1, so don't compare across them.
+
+**PDFs.** 95 public PDFs through the Scrape API on a 4-core Linux VM, four at a time:
+
+| | fcb 0.4.0 | Local 0.1.1 |
+|---|---:|---:|
+| All 95 | 0.9 s | 7.4 s |
+| Slowest file | 0.2 s | 6.5 s |
+| Peak RSS | 139 MiB | 583 MiB |
+
+One file takes up most of Local's time. One at a time, it was 3.6 s against 20.0 s. [All results](bench/results/0.4.0/linux-vm/pdf.txt). This is about speed only: the two don't find the same tables and headings.
+
+**Homepages.** Of the 300, counted without error pages, fcb 0.4.0 read 124 and 123 in two runs and Local 151 and 150. With `--tls12` it was 145 and 146 against 149 and 151. Most of the gap is sites without TLS 1.3, which fcb reads only when you [turn that on](GUIDE.md#limits).
 
 ## Run it yourself
 
