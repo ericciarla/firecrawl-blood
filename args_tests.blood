@@ -27,3 +27,13 @@ test "TLS 1.2 is off unless --tls12 asks for it, for the commands that read site
     }
     assert wrong == []
 }
+
+test "--include and --exclude filter a map as they do a crawl" {
+    for cmd in ["crawl", "map"] {
+        let a = parse_args([cmd.clone(), "https://e.com/", "--include", "^/docs/", "--exclude", "/old/"])
+        assert a.bad == ""
+        assert a.idle_flags() == []
+        assert a.site_options().object() == "{\"includePaths\":[\"^/docs/\"],\"excludePaths\":[\"/old/\"]}"
+    }
+    assert parse_args(["map", "https://e.com/", "--out", "x"]).idle_flags() == ["--out"]
+}

@@ -178,7 +178,7 @@ priv fn takes(cmd: str, flag: str) -> bool {
     match cmd {
         "scrape" => one_of(PAGE_FLAGS[..], flag) || flag == "--concurrency",
         "crawl" => one_of(PAGE_FLAGS[..], flag) || one_of(SITE_FLAGS[..], flag),
-        "map" => one_of(["--limit", "--search", "--entire-domain", "--ignore-robots", "--timeout", "--public-only", "--user-agent"][..], flag),
+        "map" => one_of(["--limit", "--search", "--entire-domain", "--include", "--exclude", "--ignore-robots", "--timeout", "--public-only", "--user-agent"][..], flag),
         "serve" => one_of(["--host", "--port", "--token", "--allowed-host", "--allow-private", "--user-agent"][..], flag),
         "mcp" => one_of(["--public-only", "--max-chars", "--user-agent"][..], flag),
         "search" | "find-tools" => flag == "--limit",

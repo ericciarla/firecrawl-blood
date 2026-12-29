@@ -35,7 +35,7 @@ export FIRECRAWL_CLOUD=off
 
 **A site's own pace.** robots.txt is obeyed unless you pass `--ignore-robots`. If it asks for a pause between pages, fcb keeps it, fetches one page at a time and says so. `--delay SECONDS` sets another pause.
 
-`map` lists subdomains too. The [Public Suffix List](https://publicsuffix.org/) decides where a site ends, as in Local: `docs.example.co.uk` belongs to `example.co.uk`, but `someone.github.io` and `another.github.io` are separate sites.
+`map` lists subdomains too, and takes `--include` and `--exclude` as `crawl` does. The [Public Suffix List](https://publicsuffix.org/) decides where a site ends, as in Local: `docs.example.co.uk` belongs to `example.co.uk`, but `someone.github.io` and `another.github.io` are separate sites.
 
 ## The API
 

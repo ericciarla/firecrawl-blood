@@ -10,7 +10,8 @@ usage:
   fcb crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--include REGEX]...
                   [--exclude REGEX]... [--delay SECONDS] [--concurrency N] [--out DIR]
                   [--ignore-robots] and the page options of scrape
-  fcb map <url>   [--limit N] [--search TEXT] [--entire-domain] [--ignore-robots]
+  fcb map <url>   [--limit N] [--search TEXT] [--entire-domain] [--include REGEX]...
+                  [--exclude REGEX]... [--ignore-robots]
   fcb serve       [--host 127.0.0.1] [--port 3002] [--token TOKEN] [--allow-private]
                   [--allowed-host NAME]...
                   the Firecrawl v2 API, for its SDKs
