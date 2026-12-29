@@ -284,8 +284,17 @@ priv fn Crawl.start_pages(mut c: Crawl) {
     for u in listed { c.offer(u, 1) }
 }
 
-priv fn Crawl.visit_key(c: Crawl, k: str) -> str {
+/// `k` without its query, when that does not count.
+priv fn Crawl.page_of(c: Crawl, k: str) -> str {
     if c.spec.ignore_query { k[..(k.find("?") ?? k.len())].clone() } else { k.clone() }
+}
+
+/// The same for every spelling of a page: "https://e.com" is "https://e.com/".
+priv fn Crawl.visit_key(c: Crawl, k: str) -> str {
+    let p = c.page_of(k)
+    let host = (p.find("://") ?? return p) + 3
+    let end = std.num.min(p.find_from("/", host) ?? p.len(), p.find_from("?", host) ?? p.len())
+    if end < p.len() && p.byte(end) == '/' { p } else { "${p[..end]}/${p[end..]}" }
 }
 
 /// Queues a link if it is new, in scope and allowed.
@@ -399,9 +408,9 @@ pub fn Crawl.links(mut c: Crawl, search: str) -> Vec<str> {
     for u in std.mem.take(mut c.candidates) {
         if out.len() >= c.spec.limit { break }
         if !add_new(mut c.raw, u) || !c.scope.on_site(u) { continue }
-        let k = c.visit_key(canonical(u))
+        let k = c.page_of(canonical(u))
         if k.len() == 0 || (needle.len() > 0 && !std.text.lower(k).contains(needle)) { continue }
-        if add_new(mut c.visited, k) { out.push(k) }
+        if add_new(mut c.visited, c.visit_key(k)) { out.push(k) }
     }
     out
 }

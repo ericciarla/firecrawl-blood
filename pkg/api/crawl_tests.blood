@@ -237,3 +237,12 @@ test "a caller's headers are for the site it names" {
     for name in ["Authorization", "cookie", "X-Api-Key", "Referer", "X-Anything"] { assert is_private_header(name) }
     for name in ["User-Agent", "accept-language", "Accept"] { assert !is_private_header(name) }
 }
+
+test "the home page with and without its slash is one page" {
+    let pages: Vec<(str, str)> = [("/sitemap.xml", "<urlset><loc>https://e.com</loc><loc>https://e.com/a</loc><loc>https://e.com?q=1</loc></urlset>"), ("/", "https://e.com https://docs.e.com https://docs.e.com/ /?q=1"), ("/a", ""), ("https://e.com?q=1", "")]
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/" }, test_key())?
+    assert drive(mut c, pages, 1) == ["/", "/a", "?q=1"]
+    let m = Crawl.map(MapSpec { url: "https://e.com/" }, test_key())?
+    let _ = drive(mut m, pages, 1)
+    assert m.links("") == ["https://e.com", "https://e.com/a", "https://e.com?q=1", "https://docs.e.com"]
+}
