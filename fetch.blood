@@ -234,13 +234,8 @@ pub layer Patient: Web needs { Web, std.sys.Clock } {
 
 priv const AGAIN_AFTER_MS: u64 = 250
 
-/// Whether a site took the connection and then too long to answer.
-priv fn gave_up_waiting(e: http.ClientError) -> bool {
-    match e {
-        http.ClientError.Request { kind: http.RequestError.Timeout { phase }, .. } => !(phase is http.TimeoutPhase.Connect),
-        _ => false,
-    }
-}
+/// Whether time ran out. The system itself knocks several times before a connection counts as late.
+priv fn gave_up_waiting(e: http.ClientError) -> bool { e is http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } }
 
 /// Sends as `agent` what would have gone out under this program's own name. A User-Agent among the
 /// headers of a scrape stays.
