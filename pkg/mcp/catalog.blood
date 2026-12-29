@@ -1,0 +1,71 @@
+/// Which tools a client is shown, and what it is told about the server.
+namespace fcb.mcp
+
+/// Where a tool runs.
+@derive(Copy, Eq)
+pub enum Place {
+    /// On this machine.
+    Here
+    /// On Firecrawl Cloud, with or without an account.
+    Open
+    /// On Firecrawl Cloud, for an account only.
+    Account
+}
+
+/// A tool of firecrawl-mcp.
+pub struct Tool {
+    pub name: str
+    pub place: Place
+    /// Its entry in tools/list, as JSON.
+    entry: str
+    /// The same when the account's tools are not listed, so that nothing in it names them.
+    alone: str
+    /// The JSON Schema that arguments are checked against, for tools that run here.
+    input: str
+    /// The members its structured result may have.
+    output: str
+}
+
+/// What Firecrawl Cloud is to this run.
+@derive(Copy, Eq)
+pub enum Cloud {
+    /// Not used. `ServeOptions.no_cloud` says why.
+    Off
+    /// Usable without an account, or for search only.
+    Open
+    Account
+}
+
+priv fn listed(t: Tool, cloud: Cloud) -> bool {
+    match t.place {
+        .Here => true,
+        .Open => cloud != Cloud.Off,
+        .Account => cloud == Cloud.Account,
+    }
+}
+
+/// The place of a tool in `TOOLS`.
+priv fn tool_index(name: str) -> Option<u64> {
+    for i in 0..TOOLS.len() { if TOOLS[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The answer to tools/list.
+pub fn tool_list(cloud: Cloud) -> str {
+    let out = std.bytes.Bytes.with_capacity(200_000)
+    out.push_str("{\"tools\":[")
+    let first = true
+    for t in TOOLS {
+        if !listed(t, cloud) { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str(if cloud == Cloud.Account { t.entry } else { t.alone })
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// The server's instructions, which clients pass to the model.
+pub fn about(cloud: Cloud) -> str {
+    match cloud { .Account => ABOUT_ALL, .Open => ABOUT_SEARCH, .Off => ABOUT_HERE }
+}

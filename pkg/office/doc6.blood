@@ -1,0 +1,158 @@
+/// What Word 6 and 95 write differently: text in the code pages of its fonts, all tables in one
+/// stream, and changes and list numbers in shorter forms, which become Word 97's here.
+namespace fcb.office
+
+/// Reads a document of Word 6 or 95.
+priv fn old_doc(move w: Vec<u8>, limits: fcb.doc.Limits, mut warnings: Vec<str>) -> Doc fails { Error } {
+    let label = if u16_at(w, 0x14) == 256 { "macintosh" } else { page_label(language_page(u16_at(w, 6))) }
+    let left = w.len()
+    let tables = w.clone()
+    let f = DocFile { s: [w, tables, []], old: true, label, left }
+    f.read_pieces(0x160)?
+    f.chars = f.read_runs(0xb8, false)
+    f.paras = f.read_runs(0xc0, true)
+    f.read_styles(0x60)
+    f.read_fonts()
+    f.read_symbols(0xd0)
+    let at: [u64; 7] = [0; 7]
+    for i in 0..6u64 { at[i + 1] = at[i] + u32_at(f.s[0], 0x34 + i * 4) }
+    f.read_notes(0x68, 0x70, at[1], "fn")
+    f.read_notes(0x1d2, 0x1da, at[5], "en")
+    f.notes.sort_by { a, b => a.cp.cmp(b.cp) }
+    warnings.push("The document is from before Word 97, and any text boxes and pictures in it are left out.")
+    f.finish(at[1], limits, mut warnings)?
+}
+
+/// The code page of text in one byte a character, by the document's language.
+priv fn language_page(lid: u64) -> u64 {
+    match lid & 0x3ff {
+        0x11 => 932, 0x12 => 949
+        0x04 => if lid == 0x0404 || lid == 0x0c04 || lid == 0x1404 { 950 } else { 936 }
+        0x01 => 1256, 0x20 => 1256, 0x29 => 1256, 0x02 => 1251, 0x19 => 1251, 0x22 => 1251, 0x23 => 1251
+        0x05 => 1250, 0x0e => 1250, 0x15 => 1250, 0x18 => 1250, 0x1a => 1250, 0x1b => 1250, 0x24 => 1250
+        0x08 => 1253, 0x0d => 1255, 0x1e => 874, 0x1f => 1254, 0x2c => 1254, 0x25 => 1257, 0x26 => 1257, 0x27 => 1257, 0x2a => 1258
+        _ => 1252,
+    }
+}
+
+/// Word 97's code for a change that Word 6 writes with a number in one byte, or 0.
+priv fn new_sprm(op: u8) -> u64 {
+    match op { 12 => 0xc63e, 13 => 0x260a, 24 => 0x2416, 25 => 0x2417, 65 => 0x0800, 85 => 0x0835, 86 => 0x0836, 87 => 0x0837, 93 => 0x4a4f, 186 => 0x3404, 190 => 0xd608, _ => 0 }
+}
+
+/// How long the operand of Word 6's change `op` at `i` is, with what tells its length, or 0 when
+/// the change isn't known.
+priv fn old_sprm_len(d: [u8], op: u8, i: u64, end: u64) -> u64 {
+    match op {
+        12 | 15 | 23 | 52 | 3 | 68 | 74 | 77 | 81 | 82 | 103 | 187 | 191 => if i < end { d[i].to_u64() + 1 } else { 0 },
+        188 | 190 => u16_at(d, i) + 1,
+        20 | 70 => 4, 73 | 95 => 3
+        2 | 16 | 17 | 18 | 19 | 21 | 22 | 26 | 27 | 28 | 69 | 72 | 80 | 93 | 96 | 97 | 99 | 182 | 183 | 184 | 189 => 2
+        4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 13 | 14 | 24 | 25 | 29 | 37 | 44 | 50 | 51 | 65 | 66 | 67 | 71 | 75 | 94 | 98 | 100 | 101 | 102 | 104 | 185 | 186 => 1
+        _ => if op >= 30 && op <= 49 { 2 } else if op >= 85 && op <= 92 { 1 } else { 0 },
+    }
+}
+
+/// Rewrites Word 6's changes in `s[from][a..b]` as Word 97's, into the third stream.
+fn DocFile.renew(mut f: DocFile, a: u64, b: u64) -> Bit {
+    let start = f.s[2].len()
+    let i = a
+    while i < b {
+        let op = f.s[1][i]
+        i += 1
+        let len = old_sprm_len(f.s[1], op, i, b)
+        if op == 83 { continue }
+        if len == 0 || i + len > b { break }
+        let now = new_sprm(op)
+        if op == 190 { f.renew_table(i, i + len) }
+        else if now != 0 {
+            f.s[2].push(now.to_u8())
+            f.s[2].push((now >> 8).to_u8())
+            for k in i..i + len { let x = f.s[1][k]; f.s[2].push(x) }
+        }
+        i += len
+    }
+    Bit { a: start, b: f.s[2].len(), from: 2 }
+}
+
+/// The same for a table's cells, which take ten bytes each instead of twenty.
+fn DocFile.renew_table(mut f: DocFile, a: u64, b: u64) {
+    if a + 3 > b { return }
+    let n = f.s[1][a + 2].to_u64()
+    let cells = a + 3 + (n + 1) * 2
+    if n > 63 || cells > b { return }
+    let size = 1 + 1 + (n + 1) * 2 + n * 20
+    for x in [0x08u64, 0xd6, size & 255, size >> 8] { f.s[2].push(x.to_u8()) }
+    for k in a + 2..cells { let x = f.s[1][k]; f.s[2].push(x) }
+    for k in 0..n {
+        for j in 0..20u64 {
+            let at = cells + k * 10 + j
+            let x: u8 = if j < 2 && at < b { f.s[1][at] } else { 0 }
+            f.s[2].push(if j == 0 { x & 3 } else { 0 })
+        }
+    }
+}
+
+fn DocFile.read_fonts(mut f: DocFile) {
+    let (a, b) = f.part(0xd0)
+    let i = a + 2
+    while i + 6 <= b {
+        f.fonts.push(charset_page(f.s[1][i + 4].to_i64()))
+        i += f.s[1][i].to_u64() + 1
+    }
+}
+
+/// The text in `[a..b]`, in the code page of its font.
+fn DocFile.old_text(mut f: DocFile, piece: u64, a: u64, b: u64) -> str {
+    let font = f.font(piece, a)
+    let page: u64 = if font < f.fonts.len() { f.fonts[font] } else { 0 }
+    if font < f.symbols.len() && f.symbols[font] != 0 { return symbol_bytes(f.symbols[font], f.s[0].view_of()[a..b]) }
+    coded(f.s[0].view_of()[a..b], if page == 0 { own(f.label) } else { page_label(page) })
+}
+
+/// Counts a paragraph with a number or bullet of its own. One without starts plain numbers over.
+fn DocFile.old_entry(mut f: DocFile, style: u64, how: Bit) -> Option<ListEntry> {
+    let at = how
+    let kind = sprm_value(f.s[at.from.to_u64()], at.a, at.b, 0x260a)
+    let list = sprm_range(f.s[at.from.to_u64()], at.a, at.b, 0xc63e)
+    if kind is .None && style < f.styles.len() { at = f.styles[style].para; kind = sprm_value(f.s[at.from.to_u64()], at.a, at.b, 0x260a) }
+    if list is .None && style < f.styles.len() { list = sprm_range(f.s[2], f.styles[style].para.a, f.styles[style].para.b, 0xc63e) }
+    let level = kind ?? 0
+    // The last of the numbers says that the first level counts for one list only.
+    if (level == 0 || list is .None) && f.numbers[9] != 0 { f.numbers = [0; 10] }
+    let .Some(r) = list else { return .None }
+    let i = r.0 + 1
+    if level == 0 || level > 11 || i + 20 > r.1 { return .None }
+    if level == 11 { return .Some(ListEntry { level: 0, list: 11, marker: .Bullet, number: 0, label: .None, blocks: [] }) }
+    let marker = number_kind(f.s[2][i].to_i64()) ?? Marker.Decimal
+    if !marker.ordered() { marker = .Decimal }
+    let start = std.num.max(u16_at(f.s[2], i + 10), 1)
+    let k: u64 = if level == 10 { 0 } else { level - 1 }
+    f.numbers[k] = if f.numbers[k] == 0 { start } else { f.numbers[k] + 1 }
+    for j in k + 1..9 { f.numbers[j] = 0 }
+    if k == 0 { f.numbers[9] = if level == 10 { 1 } else { 0 } }
+    let label: str = ""
+    let before = f.s[2][i + 1].to_u64()
+    let after = f.s[2][i + 2].to_u64()
+    let chars = i + 20
+    if chars + before + after <= r.1 {
+        if (f.s[2][i + 3] & 4) != 0 { for j in 0..k { if f.numbers[j] > 0 { if label.len() > 0 { label.push(".") }; label.push("${f.numbers[j]}") } } }
+        if label.len() > 0 && before == 0 { label.push(".") }
+        label.push(coded(f.s[2].view_of()[chars..chars + before], f.label))
+        label.push(marker.ordinal(f.numbers[k]))
+        label.push(coded(f.s[2].view_of()[chars + before..chars + before + after], f.label))
+    }
+    let known = label.len() == 0 || label == marker.label(f.numbers[k])
+    .Some(ListEntry { level: k, list: 12, marker, number: f.numbers[k], label: if known { .None } else { .Some(label) }, blocks: [] })
+}
+
+/// Where the operand of the last change `want` is.
+priv fn sprm_range(d: [u8], a: u64, b: u64, want: u64) -> Option<(u64, u64)> {
+    let out: Option<(u64, u64)> = .None
+    let i = a
+    let op: u64 = 0
+    let x: u64 = 0
+    let y: u64 = 0
+    while next_sprm(d, mut i, b, mut op, mut x, mut y) { if op == want { out = .Some((x, y)) } }
+    out
+}

@@ -1,0 +1,178 @@
+namespace fcb.pdf
+
+test "what a file says about itself" {
+    let d = pdf_of(["<</Type/Catalog/Pages 2 0 R/Lang(en-GB)>>", "<</Type/Pages/Count 1/Kids[3 0 R]>>", "<</Type/Page/Parent 2 0 R>>",
+        "<</Title<FEFF0055006E00200074006900740072006500E9>/Author(A. Writer)/Producer(tool\\0501\\051)/CreationDate(D:20240229133000+01'00')>>"], "/Info 4 0 R")
+    let doc = read_whole(d)
+    assert doc.title == "Un titreé"
+    assert doc.pages == 1
+    let facts = ""
+    for (name, v) in doc.metadata { facts.push("$name=$v;") }
+    assert facts == "author=A. Writer;producer=tool(1);created=2024-02-29T13:30:00+01:00;language=en-GB;"
+}
+
+test "a file without a title has none, whatever stands at its top" {
+    let c = put("B", 24, 72, 740, "What It Is Called")
+    c.push(some_text(72, 700, 6))
+    assert read_whole(page_of(c)).title == ""
+}
+
+test "what is no PDF, and what is left of one" {
+    assert refusal_of(b"", fcb.doc.Limits {}) is .Some(.WrongType)
+    assert refusal_of(b"<!doctype html><p>%PDF", fcb.doc.Limits {}) is .Some(.WrongType)
+    assert refusal_of(b"%PDF-1.7\n", fcb.doc.Limits {}) is .Some(.Damaged)
+    let d = page_of(put("F", 10, 72, 700, "Still here"))
+    // Without its table and trailer, and with a table that points nowhere.
+    assert read_whole(cut(d, 0, find(d, 0, b"xref\n")).to_vec()).markdown == "Still here\n"
+    let moved = std.bytes.of_str("%PDF-1.4\n% something put in front, so that no place is right\n")
+    moved.push_bytes(cut(d, 9, d.len()))
+    assert read_whole(moved).markdown == "Still here\n"
+}
+
+test "limits" {
+    let c = ""
+    for i in 0u64..40 { c.push(put("F", 10, 72, 780 - 18 * i, "\\225 This is line number $i.")) }
+    let d = pages_with([c.clone(), c.clone(), c], [], "", "")
+    assert refusal_of(d, fcb.doc.Limits { deadline_ns: 1 }) is .Some(.TooSlow)
+    match convert(d, fcb.doc.Limits { max_markdown: 500 }) {
+        .Done(doc) => { assert doc.markdown.len() > 400 && doc.markdown.len() <= 500 && doc.markdown.ends_with("\n"); assert doc.warning.contains("500 bytes") },
+        .Refused { .. } => assert false,
+    }
+    match convert(d, fcb.doc.Limits { max_unpacked: 3000 }) {
+        .Done(doc) => { assert doc.pages == 3; assert doc.warning.contains("unpacks to more than") },
+        .Refused { .. } => assert false,
+    }
+}
+
+test "pages that are pictures are listed, and pages with text are not" {
+    let picture = "<</Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/Length 1>>stream\nx\nendstream"
+    let scan = "q 612 0 0 792 0 0 cm /P Do Q\n"
+    let doc = read_whole(pages_with([scan.clone(), some_text(72, 700, 3), scan.clone()], [picture.clone()], "/XObject<</P 7 0 R>>", ""))
+    assert doc.needs_ocr.len() == 2 && doc.needs_ocr[0] == 1 && doc.needs_ocr[1] == 3
+    assert doc.warning == "2 of 3 pages are pictures without text, so their text is missing."
+    let all = read_whole(pages_with([scan.clone()], [picture.clone()], "/XObject<</P 7 0 R>>", ""))
+    assert all.markdown == "" && all.needs_ocr.len() == 1 && all.warning.len() > 0
+    // The text that a scanner put behind its picture counts.
+    let read = "$scan BT 3 Tr /F 10 Tf 72 700 Td (Words that a machine found in the picture of a page, and that nobody sees when it is shown or printed on paper.) Tj ET\n"
+    assert read_whole(pages_with([read], [picture], "/XObject<</P 7 0 R>>", "")).markdown.starts_with("Words that a machine found")
+}
+
+test "a PDF without any text says why" {
+    // Words drawn as lines, too few of them to be told from a drawing.
+    let drawn = read_whole(pages_with(["1 w 100 300 400 250 re S 100 300 m 500 550 l S 526 400 m 540 410 l 526 420 l S\n", ""], [], "", ""))
+    assert drawn.markdown == "" && drawn.needs_ocr.len() == 1 && drawn.needs_ocr[0] == 1
+    assert drawn.warning.starts_with("No text could be read in this PDF.")
+    let picture = "<</Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/Length 1>>stream\nx\nendstream"
+    let small = read_whole(pages_with(["q 60 0 0 20 72 700 cm /P Do Q\n"], [picture], "/XObject<</P 7 0 R>>", ""))
+    assert small.needs_ocr.len() == 1 && small.warning.starts_with("No text could be read")
+    // White on white, and nothing at all.
+    let blank = read_whole(pages_with(["1 g 0 0 612 792 re f\n", ""], [], "", ""))
+    assert blank.markdown == "" && blank.needs_ocr.len() == 0
+    assert blank.warning == "This PDF has no text, and nothing is drawn on its pages."
+    let broken = read_whole(pdf_of(["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Count 1/Kids[3 0 R]>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R>>", stream_of("/Filter/FlateDecode", "these bytes were never packed")], ""))
+    assert broken.needs_ocr.len() == 1 && broken.warning.starts_with("This PDF is damaged")
+}
+
+test "encryption that opens without a password, and one that does not" {
+    for x in [SAMPLE_RC4_40, SAMPLE_RC4_128, SAMPLE_AES_128, SAMPLE_AES_256, SAMPLE_PACKED_OBJECTS] {
+        let doc = read_whole(std.enc.base64_decode_vec(std.bytes.of_str(x), .Standard)?)
+        assert doc.markdown == "Words under a lock\n"
+        assert doc.title == "A locked title"
+    }
+    assert refusal_of(std.enc.base64_decode_vec(std.bytes.of_str(SAMPLE_LOCKED), .Standard)?, fcb.doc.Limits {}) is .Some(.Encrypted)
+}
+
+test "loops in a file come to an end" {
+    // A page group inside itself, a form that draws itself, and a length that is its own stream.
+    let d = pdf_of(["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Count 9/Kids[2 0 R 1 0 R 3 0 R]>>",
+        "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F 5 0 R>>/XObject<</X 6 0 R>>>>>>",
+        stream_of("", "BT /F 10 Tf 72 700 Td (Once) Tj ET /X Do"), "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode 5 0 R/DescendantFonts[5 0 R]>>",
+        "<</Type/XObject/Subtype/Form/BBox[0 0 9 9]/Resources<</XObject<</X 6 0 R>>>>/Length 6 0 R>>stream\n/X Do /X Do\nendstream"], "/Prev 9")
+    let doc = read_whole(d)
+    assert doc.markdown == "Once\n" && doc.pages == 1
+    let deep = "%PDF-1.4\n1 0 obj"
+    for _ in 0u64..100_000 { deep.push("[<</A") }
+    assert refusal_of(std.bytes.of_str(deep), fcb.doc.Limits {}) is .Some(.Damaged)
+}
+
+test "a list that many parts of a file share" {
+    // Every element of the tags names the list that all of them stand in.
+    let kids = ""
+    for _ in 0..300 { kids.push("<</K 7 0 R/MCID null>>7 ") }
+    let tagged = pages_with([put("F", 10, 72, 700, "Hello")], ["[$kids]", "<</S/H1/Pg 4 0 R/K 7 0 R>>", "<</K 8 0 R>>"], "", "")
+    let root = find(tagged, 0, b"/Type/Catalog")
+    assert root < tagged.len()
+    let d = cut(tagged, 0, root).to_vec()
+    d.push_bytes(b"/StructTreeRoot 9 0 R")
+    d.push_bytes(cut(tagged, root, tagged.len()))
+    match convert(d, fcb.doc.Limits { deadline_ns: std.perf.now_ns() + 3_000_000_000 }) {
+        .Done(doc) => assert doc.markdown.contains("Hello") && doc.warning == "",
+        .Refused { .. } => assert false,
+    }
+    // Widths that name one long list again and again end when the time does.
+    let long = ""
+    for _ in 0..60_000 { long.push("500 ") }
+    let wide = ""
+    for _ in 0..60_000 { wide.push("0 7 0 R ") }
+    let font = "/Font<</W<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-H/DescendantFonts[8 0 R]>>>>"
+    let slow = pages_with([put("W", 10, 72, 700, "Hello")], ["[$long]", "<</Type/Font/Subtype/CIDFontType2/BaseFont/X/W[$wide]>>"], "", font)
+    let start = std.perf.now_ns()
+    let _ = convert(slow, fcb.doc.Limits { deadline_ns: start + 300_000_000 })
+    assert std.perf.now_ns() - start < 3_000_000_000
+}
+
+test "headings by their tags" {
+    let c = "/P <</MCID 0>> BDC ${put("F", 10, 72, 740, "A heading that looks like text")} EMC /P <</MCID 1>> BDC ${some_text(72, 720, 4)} EMC\n"
+    let d = pdf_of(["<</Type/Catalog/Pages 2 0 R/MarkInfo<</Marked true>>/StructTreeRoot 6 0 R>>", "<</Type/Pages/Count 1/Kids[3 0 R]>>",
+        "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>", stream_of("", c), "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+        "<</Type/StructTreeRoot/K[7 0 R 8 0 R]/RoleMap<</Part/H2>>>>", "<</S/Part/P 6 0 R/Pg 3 0 R/K 0>>", "<</S/P/P 6 0 R/Pg 3 0 R/K 1>>"], "")
+    assert read_whole(d).markdown.starts_with("## A heading that looks like text\n\nSome words")
+}
+
+/// Breaks a sample in as many places as the seed says.
+@overflow(wrap)
+priv fn damaged(sample: [u8], mut r: std.rand.Rng) -> Vec<u8> {
+    let d = sample.to_vec()
+    for _ in 0..1 + r.below(12) {
+        let n = d.len()
+        if n < 8 { break }
+        let at_byte = r.below(n)
+        match r.below(6) {
+            0 => { d[at_byte] = d[at_byte] ^ (1u8 << r.below(8).to_u8()) },
+            1 => { d[at_byte] = r.below(256).to_u8() },
+            2 => { d.truncate(at_byte) },
+            3 => {
+                // One number for another.
+                let i = at_byte
+                while i < n && !is_digit(d[i]) { i += 1 }
+                if i < n { d[i] = '0' + r.below(10).to_u8() }
+            },
+            _ => {
+                // A piece of the file in another place.
+                let from = r.below(n)
+                let piece = cut(d, from, from + r.below(200)).to_vec()
+                let whole = cut(d, 0, at_byte).to_vec()
+                whole.push_bytes(piece)
+                whole.push_bytes(cut(d, at_byte + r.below(100), n))
+                d = move whole
+            },
+        }
+    }
+    d
+}
+
+test "damage never stops the program" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let c = put("B", 20, 72, 740, "Title")
+    c.push(some_text(72, 700, 5))
+    for i in 0u64..4 { c.push(rule_of(72, 600 - 20 * i, 372, 600 - 20 * i)); c.push(rule_of(72 + 100 * i, 540, 72 + 100 * i, 600)); c.push(put("C", 10, 78, 526 - 20 * i, "x = \\($i\\)")) }
+    let samples: Vec<Vec<u8>> = [
+        pages_with([c.clone(), some_text(72, 740, 40), c], ["<</S/URI/URI(http://e.com)>>"], "/XObject<</X 13 0 R>>", "/Annots[<</Subtype/Link/Rect[72 690 200 712]/A 7 0 R>>]"),
+        std.bytes.of_str(FONT_SAMPLE), std.enc.base64_decode_vec(std.bytes.of_str(SAMPLE_AES_128), .Standard)?, std.enc.base64_decode_vec(std.bytes.of_str(SAMPLE_AES_256), .Standard)?,
+        std.enc.base64_decode_vec(std.bytes.of_str(SAMPLE_RC4_40), .Standard)?, std.enc.base64_decode_vec(std.bytes.of_str(SAMPLE_PACKED_OBJECTS), .Standard)?]
+    for _ in 0..50 {
+        let d = damaged(samples[r.below(samples.len())], mut r)
+        let limits = fcb.doc.Limits { deadline_ns: std.perf.now_ns() + 20_000_000_000 }
+        match convert(d, limits) { .Done(doc) => assert doc.markdown.len() < 1_000_000, .Refused { message, .. } => assert message.len() > 0 }
+    }
+}

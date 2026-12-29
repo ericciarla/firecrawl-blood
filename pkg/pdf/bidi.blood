@@ -1,0 +1,192 @@
+/// Text that runs from right to left: from the order it stands in on the page to the order it is read in.
+namespace fcb.pdf
+
+@inline priv fn is_rtl(c: u32) -> bool { c >= 0x590 && c < 0x900 && !(c >= 0x660 && c < 0x66a) && !(c >= 0x6f0 && c < 0x6fa) || c >= 0xfb1d && c < 0xfe00 || c >= 0xfe70 && c < 0xfeff }
+
+/// The plain letters of a Hebrew or Arabic form, as a place in `FORMS_TEXT`, or 0.
+@inline @overflow(wrap)
+priv fn form_of(c: u32) -> u64 { if c < 0xfb1d || c >= 0xfefd { 0 } else { word(FORMS, (c - 0xfb1d).to_u64()).to_u64() } }
+
+/// Adds the letters of a form from left to right, as they stand on the page.
+@overflow(wrap)
+priv fn put_form(mut page: Page, at: u64, from: f32, to: f32) {
+    let n = word(FORMS_TEXT, at)
+    let step = (to - from) / n.to_f32()
+    for j in 0..n.to_u64() {
+        let x = from + step * j.to_f32()
+        page.chars.push(Char { c: word(FORMS_TEXT, at + n.to_u64() - j), from: x, to: x + step })
+    }
+}
+
+/// Points, vowel signs and tones, which are drawn over or under a letter.
+priv fn is_mark(c: u32) -> bool { c >= 0x300 && c < 0x370 || c >= 0x591 && c < 0x5c8 && c != 0x5be && c != 0x5c0 && c != 0x5c3 && c != 0x5c6 || c >= 0x610 && c < 0x61b || c >= 0x64b && c < 0x660 || c == 0x670 || c >= 0x6d6 && c < 0x6ee || c == 0xe31 || c >= 0xe34 && c < 0xe3b || c >= 0xe47 && c < 0xe4f }
+
+/// The bracket that faces the other way.
+priv fn mirrored(c: u32) -> u32 {
+    match c { '(' => ')', ')' => '(', '[' => ']', ']' => '[', '{' => '}', '}' => '{', '<' => '>', '>' => '<', 0xab => 0xbb, 0xbb => 0xab, _ => c }
+}
+
+@inline priv fn is_ltr(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0xc0 && c < 0x590 && c != 0xd7 && c != 0xf7 }
+@inline priv fn is_digit_sign(c: u32) -> bool { c >= '0' && c <= '9' || c >= 0x660 && c < 0x66a || c >= 0x6f0 && c < 0x6fa }
+
+/// Finds out whether a page has right-to-left text, and puts the letters of each such word in order.
+@overflow(wrap)
+priv fn turn_words(mut l: Layout) {
+    let rtl: u64 = 0
+    let ltr: u64 = 0
+    for c in l.letters { if is_rtl(c) { rtl += 1 } else if is_ltr(c) { ltr += 1 } }
+    if rtl == 0 { return }
+    l.rtl = true
+    l.mostly_rtl = rtl > ltr
+    l.faces_back = !brackets_in_order(l)
+    // Copies of a word share its letters, so each stretch of letters is turned once.
+    let done: Vec<bool> = Vec.from_fn(l.letters.len()) { _ => false }
+    for i in 0..l.words.len() {
+        let a = l.words[i].first.to_u64()
+        let z = l.words[i].end.to_u64()
+        if a >= z || done[a] { continue }
+        done[a] = true
+        let any = for c in l.letters[a..z] { if is_rtl(c) { break true } } else { false }
+        if any { turn_letters(mut l.letters, a, z, l.faces_back) }
+    }
+}
+
+/// Whether the brackets of right-to-left lines open before they close when they are read from the right.
+/// Some files say which bracket was written, others which one is seen, and that is the other of the two.
+@overflow(wrap)
+priv fn brackets_in_order(l: Layout) -> bool {
+    let good: u64 = 0
+    let bad: u64 = 0
+    for p in l.pieces {
+        let last: u32 = 0
+        let w = p.end.to_u64()
+        while w > p.first.to_u64() {
+            w -= 1
+            let i = l.words[w].end.to_u64()
+            while i > l.words[w].first.to_u64() {
+                i -= 1
+                let c = l.letters[i]
+                if c != '(' && c != ')' && c != '[' && c != ']' { continue }
+                if last != 0 && last == mirrored(c) { if last == '(' || last == '[' { good += 1 } else { bad += 1 }; last = 0 } else { last = c }
+            }
+        }
+    }
+    good > bad
+}
+
+/// Reverses letters, except for the figures and Latin letters among them.
+@overflow(wrap)
+priv fn turn_letters(mut v: Vec<u32>, a: u64, z: u64, back: bool) {
+    reverse_part(mut v, a, z)
+    let i = a
+    while i < z {
+        if !is_digit_sign(v[i]) && !is_ltr(v[i]) { if back { v[i] = mirrored(v[i]) }; i += 1; continue }
+        let e = i + 1
+        while e < z && (is_digit_sign(v[e]) || is_ltr(v[e]) || e + 1 < z && (v[e] == '.' || v[e] == ',' || v[e] == ':' || v[e] == '/' || v[e] == '-') && (is_digit_sign(v[e + 1]) || is_ltr(v[e + 1]))) { e += 1 }
+        reverse_part(mut v, i, e)
+        i = e
+    }
+}
+
+@overflow(wrap)
+priv fn reverse_part(mut v: Vec<u32>, a: u64, z: u64) {
+    let i = a
+    let j = z
+    while i + 1 < j { j -= 1; v.swap(i, j); i += 1 }
+}
+
+/// Words `lo..end` that keep their order among themselves.
+@derive(Copy)
+priv struct Stretch { lo: u64, end: u64, along: bool }
+
+/// Copies the words `from..end` of one line in the order they are read in, and answers where the copies are.
+@overflow(wrap)
+priv fn in_order(mut l: Layout, from: u64, end: u64) -> (u64, u64) {
+    if !l.rtl || end <= from { return (from, end) }
+    let rtl: u64 = 0
+    let ltr: u64 = 0
+    for w in from..end { for c in l.letters[l.words[w].first.to_u64()..l.words[w].end.to_u64()] { if is_rtl(c) { rtl += 1 } else if is_ltr(c) { ltr += 1 } } }
+    if rtl == 0 && !l.mostly_rtl { return (from, end) }
+    let leftward = if rtl + ltr == 0 { l.mostly_rtl } else { rtl * 2 > ltr }
+    let words: Vec<Word> = []
+    // 1 runs to the right, 2 to the left, 3 is a figure, 0 only signs.
+    let kinds: Vec<u8> = []
+    for w in from..end { add_parts(l, l.words[w], leftward, mut words, mut kinds) }
+    let n = kinds.len()
+    // A figure after a Latin word belongs to it, and so do signs between two words of one kind.
+    let last: u8 = 0
+    for i in 0..n { if kinds[i] == 3 { if last == 1 { kinds[i] = 1 } } else if kinds[i] != 0 { last = kinds[i] } }
+    let i: u64 = 0
+    while i < n {
+        if kinds[i] != 0 { i += 1; continue }
+        let e = i
+        while e < n && kinds[e] == 0 { e += 1 }
+        let same = i > 0 && e < n && kinds[i - 1] == kinds[e] && kinds[e] != 3
+        let fill: u8 = if same { kinds[e] } else if leftward { 2 } else { 1 }
+        for x in i..e { kinds[x] = fill }
+        i = e
+    }
+    let parts: Vec<Stretch> = []
+    i = 0
+    while i < n {
+        let e = i + 1
+        let left = kinds[i] == 2 || kinds[i] == 3 && leftward
+        while e < n && (kinds[e] == 2 || kinds[e] == 3 && leftward) == left { e += 1 }
+        parts.push(Stretch { lo: i, end: e, along: !left })
+        i = e
+    }
+    let at = l.words.len()
+    let count = parts.len()
+    for q in 0..count {
+        let p = parts[if leftward { count - 1 - q } else { q }]
+        // Whether a space stands between this stretch and the one before it.
+        let glued = if q == 0 { false } else if leftward { words[p.end].glued } else { words[p.lo].glued }
+        for j in 0..p.end - p.lo {
+            let k = if p.along { p.lo + j } else { p.end - 1 - j }
+            let w = words[k]
+            w.glued = if j == 0 { glued } else if p.along { w.glued } else { words[k + 1].glued }
+            if leftward && kinds[k] == 2 && !has_rtl(l, w) { w = turned_signs(mut l, w) }
+            l.words.push(w)
+        }
+    }
+    (at, l.words.len())
+}
+
+/// Adds a word and its kind. In a line that runs to the left, the brackets and stops around a figure or
+/// a Latin word are words of their own, because they belong to the line and not to the word.
+@overflow(wrap)
+priv fn add_parts(l: Layout, w: Word, leftward: bool, mut words: Vec<Word>, mut kinds: Vec<u8>) {
+    let kind: u8 = 0
+    let a = w.first.to_u64()
+    let z = w.end.to_u64()
+    for c in l.letters[a..z] { if is_rtl(c) { kind = 2; break } else if is_ltr(c) { kind = 1 } else if is_digit_sign(c) && kind == 0 { kind = 3 } }
+    if !leftward || kind == 0 || kind == 2 { words.push(w); kinds.push(kind); return }
+    let from = a
+    while from < z && is_outer(l.letters[from]) { from += 1 }
+    let to = z
+    while to > from && is_outer(l.letters[to - 1]) { to -= 1 }
+    let glued = w.glued
+    for (lo, hi, k) in [(a, from, 0u8), (from, to, kind), (to, z, 0u8)] {
+        if lo >= hi { continue }
+        words.push(Word { first: lo.to_u32(), end: hi.to_u32(), glued, ..w })
+        kinds.push(k)
+        glued = true
+    }
+}
+
+@inline priv fn is_outer(c: u32) -> bool { c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '.' || c == ',' || c == ':' || c == ';' || c == '!' || c == '"' || c == 0xab || c == 0xbb || c == 0x60c || c == 0x61b || c == 0x61f || c == 0x6d4 }
+
+priv fn has_rtl(l: Layout, w: Word) -> bool { for c in l.letters[w.first.to_u64()..w.end.to_u64()] { if is_rtl(c) { return true } }; false }
+
+/// A word of nothing but signs, as it reads from right to left.
+@overflow(wrap)
+priv fn turned_signs(mut l: Layout, w: Word) -> Word {
+    // A word without letters keeps its place.
+    if w.end == w.first { return w }
+    let out = w
+    out.first = l.letters.len().to_u32()
+    let i = w.end.to_u64()
+    while i > w.first.to_u64() { i -= 1; let c = l.letters[i]; l.letters.push(if l.faces_back { mirrored(c) } else { c }) }
+    out.end = l.letters.len().to_u32()
+    out
+}

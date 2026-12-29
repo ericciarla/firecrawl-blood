@@ -1,0 +1,9 @@
+/// Development tools for `fcb.pdf`: a command line over files, and the fuzzer.
+Package {
+    name: "fcb.pdftool"
+    entry: "fcb.pdftool.main"
+    deps: [
+        Dep { name: "fcb.doc", source: .Path { path: "../doc" }, caps: [] }
+        Dep { name: "fcb.pdf", source: .Path { path: "../pdf" }, caps: [] }
+    ]
+}

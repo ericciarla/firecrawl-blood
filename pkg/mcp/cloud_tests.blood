@@ -1,0 +1,158 @@
+namespace fcb.mcp
+
+/// A Cloud that answers in an event stream, and a network where some names are private.
+priv layer FakeCloud: Host needs { Asked } {
+    fn call(_r: fcb.api.Request) -> fcb.api.Reply { fcb.api.Reply { status: 500 } }
+    fn cloud() -> Cloud { Cloud.Account }
+    fn cloud_tool(message: str) -> fcb.api.Reply {
+        Asked.note(message)
+        if message.contains("nokey") { return fcb.api.Reply { status: 401, body: "{\"success\":false,\"error\":\"Unauthorized: Invalid token\"}" } }
+        if message.contains("noerr") { return fcb.api.Reply { body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad\"}}" } }
+        let long = std.json.encode(lines(5000))
+        fcb.api.Reply { body: ": hello\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\ndata: \"result\":{\"content\":[{\"type\":\"text\",\"text\":\"x\"}],\"structuredContent\":{\"id\":\"s1\",\"web\":[{\"url\":\"https://a.com\",\"markdown\":$long},{\"markdown\":\"short\"},{\"markdown\":$long}]}}}\n\n" }
+    }
+    fn parse(_path: str, _content_type: str, _options: str) -> fcb.api.Reply { fcb.api.Reply {} }
+    fn end(_code: u8) {}
+    fn is_private(url: str) -> bool {
+        Asked.note("lookup $url")
+        for p in ["localhost", "192.168.", "10.0.", "[::1]", "intra.example"] { if url.contains(p) { return true } }
+        false
+    }
+}
+
+priv fn found_private(json: str) -> str needs { Host } fails { std.json.Bad } {
+    let seen: Vec<str> = []
+    private_url(std.json.Value.parse(json)?, mut seen)
+}
+
+test "private addresses are found wherever they are" {
+    provide { Log(), FakeCloud } {
+        assert found_private(r#"{"a":[{"b":"see HTTP://localhost:3000/x) now"}]}"#)? == "HTTP://localhost:3000/x"
+        assert found_private(r#"{"url":"localhost:8080"}"#)? == "localhost:8080"
+        assert found_private(r#"{"url":"192.168.1.5/admin"}"#)? == "192.168.1.5/admin"
+        assert found_private(r#"{"url":"[::1]:80"}"#)? == "[::1]:80"
+        assert found_private(r#"{"code":"await page.goto('https://wiki.intra.example/a')"}"#)? == "https://wiki.intra.example/a"
+        assert found_private(r#"{"u":"https://user:pw@10.0.0.1/"}"#)? == "https://user:pw@10.0.0.1/"
+        assert found_private(r#"{"includeDomains":["example.com","a.b.org"],"query":"localhost refused 192.168.1.1","n":1}"#)? == ""
+    }
+}
+
+test "a host is looked up once" {
+    provide { Log(), FakeCloud } {
+        assert found_private(r#"["https://a.com/1","https://a.com/2","http://a.com?x"]"#)? == ""
+        assert Asked.count("lookup") == 1
+    }
+}
+
+test "a call with a private address stays here" {
+    provide { Log(), FakeCloud } {
+        let Outcome.Result { json } = cloud_call(40_000, "firecrawl_interact", std.json.Value.parse(r#"{"url":"http://localhost/"}"#)?) else { assert false; return }
+        assert json.contains("private_address") && json.contains("\"isError\":true")
+        assert Asked.count("{") == 0
+    }
+}
+
+test "a Cloud result comes out of the event stream, with its long texts cut" {
+    provide { Log(), FakeCloud } {
+        let Outcome.Result { json } = cloud_call(40_000, "firecrawl_search", std.json.Value.parse(r#"{"query":"q"}"#)?) else { assert false; return }
+        assert Asked.first() == r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firecrawl_search","arguments":{"query":"q"}}}"#
+        let v = std.json.Value.parse(json)?.get("structuredContent")?
+        assert pretty(v).len() <= 40_000 && pretty(v).len() > 30_000
+        let pages = items_of(v.get("web")?)
+        assert text_at(pages[0], "markdown").contains("... [cut here: ") && text_at(pages[1], "markdown") == "short"
+        let whole = cloud_call(0, "firecrawl_search", std.json.Value.parse("{}")?)
+        assert whole is .Result { json } && json.len() > 200_000
+    }
+}
+
+test "errors of the Cloud keep their words" {
+    provide { Log(), FakeCloud } {
+        let Outcome.Result { json } = cloud_call(40_000, "nokey", std.json.Value.parse("{}")?) else { assert false; return }
+        assert json.contains("Unauthorized: Invalid token") && json.contains("\"code\":\"unauthorized\"")
+        let Outcome.Fault { code, message } = cloud_call(40_000, "noerr", std.json.Value.parse("{}")?) else { assert false; return }
+        assert code == -32602 && message == "bad"
+    }
+}
+
+/// The hosted server to someone without a key, whom it no longer serves.
+priv layer Keyless: Host needs { Asked } {
+    fn call(_r: fcb.api.Request) -> fcb.api.Reply { fcb.api.Reply { status: 500 } }
+    fn cloud() -> Cloud { Cloud.Open }
+    fn cloud_tool(message: str) -> fcb.api.Reply {
+        Asked.note(message)
+        let failed = message.contains("blood")
+        fcb.api.Reply { body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Create an API key.\"}],\"isError\":$failed}}" }
+    }
+    fn parse(_path: str, _content_type: str, _options: str) -> fcb.api.Reply { fcb.api.Reply {} }
+    fn end(_code: u8) {}
+    fn is_private(_url: str) -> bool { false }
+}
+
+test "without a key the answer says where fcb takes one" {
+    provide { Log(), Keyless } {
+        let Outcome.Result { json } = cloud_call(40_000, "firecrawl_search", std.json.Value.parse(r#"{"query":"blood"}"#)?) else { assert false; return }
+        assert json.contains("Create an API key.") && json.contains("FIRECRAWL_API_KEY") && json.contains("\"isError\":true")
+        let Outcome.Result { json: fine } = cloud_call(40_000, "firecrawl_search", std.json.Value.parse(r#"{"query":"b"}"#)?) else { assert false; return }
+        assert !fine.contains("FIRECRAWL_API_KEY")
+    }
+}
+
+/// A result the way the hosted server sends a long one: a preview, and `answer` in a file.
+priv fn as_file(answer: str, more: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":\"This text is only a preview\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"firecrawl://results/firecrawl_search-1.json\",\"mimeType\":\"application/json\",\"blob\":\"${std.enc.base64_str(std.bytes.of_str(answer).view_of(), .Standard)}\"}}$more],\"structuredContent\":{\"preview\":true,\"rows_shown\":0}}"
+}
+
+test "a long answer comes out of its file, and is cut like any other" {
+    let page = std.json.encode(lines(5000))
+    let v = fit_result(unpacked(std.json.Value.parse(as_file("{\"id\":\"s1\",\"web\":[{\"url\":\"https://a.com/é\",\"markdown\":$page}]}", ""))?), 40_000)
+    let s = v.get("structuredContent")?
+    assert s.get_view("preview") is .None && text_at(s, "id") == "s1"
+    let web = items_of(s.get("web")?)
+    assert text_at(web[0], "url") == "https://a.com/é" && text_at(web[0], "markdown").contains("... [cut here: ")
+    assert pretty(s).len() <= 40_000 && pretty(s).len() > 30_000
+    let content = items_of(v.get("content")?)
+    assert content.len() == 1 && text_at(content[0], "text") == s.encode()
+}
+
+test "a long text comes out of its file as text" {
+    let v = unpacked(std.json.Value.parse(as_file("{\"text\":\"one\\ntwo\"}", ""))?)
+    assert v.encode() == r#"{"content":[{"type":"text","text":"one\ntwo"}]}"#
+}
+
+test "images stay whole, and a file that cannot be read stays as it came" {
+    let image = "A".repeat(60_000)
+    let picture = ",{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$image\"}"
+    let v = fit_result(unpacked(std.json.Value.parse(as_file("{\"a\":${std.json.encode(lines(5000))}}", picture))?), 40_000)
+    let content = items_of(v.get("content")?)
+    assert content.len() == 2 && text_at(content[0], "text").contains("[cut here: ") && text_at(content[1], "data") == image
+    let plain = fit_result(std.json.Value.parse("{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(lines(5000))}}$picture]}")?, 40_000)
+    let blocks = items_of(plain.get("content")?)
+    assert blocks.len() == 2 && text_at(blocks[0], "text").contains("[cut here: ") && text_at(blocks[1], "data") == image
+    let odd = std.json.Value.parse(r#"{"content":[{"type":"text","text":"p"},{"type":"resource","resource":{"uri":"firecrawl://results/x.json","mimeType":"application/json","blob":"%%%"}}],"structuredContent":{"preview":true}}"#)?
+    assert unpacked(odd.clone()).encode() == odd.encode()
+    let other = std.json.Value.parse(r#"{"content":[{"type":"resource","resource":{"uri":"https://a.com/x.json","mimeType":"application/json","blob":"e30="}}]}"#)?
+    assert unpacked(other.clone()).encode() == other.encode()
+}
+
+test "a long answer keeps its addresses and the text of its pages, not their metadata" {
+    let address = "https://a.com/${"p".repeat(900)}"
+    let page = "{\"url\":\"$address\",\"markdown\":${std.json.encode(lines(2000))},\"metadata\":{\"jsonLd\":[\"${"x ".repeat(9000)}\"],\"title\":\"T\",\"sourceURL\":\"$address\"}}"
+    let v = fit_result(std.json.Value.parse("{\"structuredContent\":{\"warning\":\"First.\",\"web\":[$page,$page,$page]}}")?, 40_000)
+    let s = v.get("structuredContent")?
+    assert pretty(s).len() <= 40_000 && pretty(s).len() > 30_000
+    assert text_at(s, "warning").starts_with("First. This answer was too long")
+    for w in items_of(s.get("web")?) {
+        assert text_at(w, "url") == address && text_at(w, "markdown").len() > 9000
+        assert w.get("metadata")?.encode() == "{\"title\":\"T\",\"sourceURL\":\"$address\"}"
+    }
+}
+
+test "answers of the Cloud are not held to a schema" {
+    for cloud in [Cloud.Account, Cloud.Open] {
+        for t in items_of(std.json.Value.parse(tool_list(cloud))?.get("tools")?) {
+            let place = if tool_index(text_at(t, "name")) is .Some(i) { TOOLS[i].place } else { Place.Account }
+            assert (t.get_view("outputSchema") is .Some(_)) == (place == Place.Here)
+            assert t.get_view("outputSchema") is .None || t.get("outputSchema")?.get_view("additionalProperties") is .None
+        }
+    }
+}

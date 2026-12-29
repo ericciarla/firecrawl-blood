@@ -54,7 +54,7 @@ test "a link's text cannot end the link early or make it an image" {
     assert link_md("Wow!<a href='/x'>a</a>") == "Wow\\![a](https://e.com/x)"
     // Harmless brackets are left alone, and so is text whose link is dropped.
     assert link_md("<a href='/x'>Talk [video]</a>") == "[Talk [video]](https://e.com/x)"
-    for href in ["#n", "javascript:x"] { assert link_md("x!<a href='$href'><i>[</i>2<i>]</i></a>") == "x!*[*2*]*" }
+    for href in ["#n", "javascript:x"] { assert link_md("x!<a href='$href'><i>[</i>2<i>]</i></a>") == "x![2]" }
 }
 
 test "an image's alt text cannot end the image early" {

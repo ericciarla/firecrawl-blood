@@ -1,0 +1,61 @@
+/// Fonts whose characters are other letters or pictures: Symbol, Wingdings and Webdings. Files
+/// keep their characters in U+F020 to U+F0FF, where no other font has anything to show.
+namespace fcb.office
+
+// The characters from 0x21 on, from Michael Williamson's dingbat-to-unicode.
+priv const SYMBOL: str = "!∀#∃%&∍()*+,−./0123456789:;<=>?≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_‾αβχδεφγηιϕκλμνοπθρστυϖωξψζ{|}~                                 €ϒ′≤⁄∞ƒ♣♦♥♠↔←↑→↓°±″≥×∝∂•÷≠≡≈…⏐⎯↵ℵℑℜ℘⊗⊕∅∩∪⊃⊇⊄⊂⊆∈∉∠∇®©™∏√⋅¬∧∨⇔⇐⇑⇒⇓◊〈®©™∑⎛⎜⎝⎡⎢⎣⎧⎨⎩⎪〉∫⌠⎮⌡⎞⎟⎠⎤⎥⎦⎫⎬⎭"
+
+/// Which of the tables a font uses, or 0 for any other font.
+priv fn symbol_font(name: str) -> u64 {
+    let s = trimmed(name)
+    if same_word(s, "Symbol") { 1 } else if same_word(s, "Wingdings") { 2 } else if same_word(s, "Wingdings 2") { 3 }
+    else if same_word(s, "Wingdings 3") { 4 } else if same_word(s, "Webdings") { 5 } else { 0 }
+}
+
+priv fn has_symbols(s: str) -> bool {
+    let d: [u8] = s
+    for i in 0..d.len() { if d[i] == 0xef && i + 1 < d.len() && d[i + 1] >= 0x80 && d[i + 1] <= 0x83 { return true } }
+    false
+}
+
+/// What the character `c` of a symbol font shows, or `c` itself when that isn't known.
+priv fn symbol(font: u64, c: u32) -> u32 {
+    let k = c & 0xff
+    if k < 0x20 || (c > 0xff && (c < 0xf000 || c > 0xf0ff)) { return c }
+    if k == 0x20 { return 0x20 }
+    if font != 1 {
+        let shown = match font { 2 => fcb.doc.picture(.Wingdings, k), 3 => fcb.doc.picture(.Wingdings2, k), 4 => fcb.doc.picture(.Wingdings3, k), 5 => fcb.doc.picture(.Webdings, k), _ => 0 }
+        return if shown == 0 { c } else { shown }
+    }
+    let d: [u8] = SYMBOL
+    let i: u64 = 0
+    let left = k.to_u64()
+    while i < d.len() {
+        let u = scalar(d, i)
+        if left == 0x21 { return if u.to_u32() == 0x20 { c } else { u.to_u32() } }
+        left -= 1
+        i += u >> 32
+    }
+    c
+}
+
+/// The bytes of a text in a symbol font.
+priv fn symbol_bytes(font: u64, b: [u8]) -> str {
+    let out: str = ""
+    for c in b { push_scalar(mut out, if c < 0x20 { c.to_u32() } else { symbol(font, c.to_u32()) }) }
+    out
+}
+
+/// `s` with what its characters from U+F020 to U+F0FF show in this font.
+priv fn symbols(font: u64, s: str) -> str {
+    let d: [u8] = s
+    let out: str = ""
+    let i: u64 = 0
+    while i < d.len() {
+        let u = scalar(d, i)
+        let c = u.to_u32()
+        if c >= 0xf020 && c <= 0xf0ff { push_scalar(mut out, symbol(font, c)) } else { out.push(s[i..(i + (u >> 32))]) }
+        i += u >> 32
+    }
+    out
+}

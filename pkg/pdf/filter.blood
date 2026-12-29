@@ -1,0 +1,371 @@
+/// Stream filters: Flate, LZW, ASCII85, ASCIIHex, RunLength, and the predictors. All of them keep
+/// what they decoded when the data turns out to be damaged. Picture filters are never run.
+namespace fcb.pdf
+
+/// The parameters of a predictor, and LZW's one of its own.
+@derive(Copy)
+priv struct Parms {
+    predictor: u64 = 1
+    colors: u64 = 1
+    bits: u64 = 8
+    columns: u64 = 1
+    early: u64 = 1
+}
+
+priv const MAX_BLOCKS: u64 = 1_000_000
+
+priv fn flate(src: [u8], limit: u64) -> Vec<u8> {
+    let d = src
+    while d.len() > 2 && (d[0] == '\r' || d[0] == '\n') { d = d[1..] }
+    let head = d.len() >= 2 && (d[0] & 15) == 8 && be16(d, 0) % 31 == 0
+    let body = if head { d[2..] } else { d }
+    let out: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: limit, max_blocks: MAX_BLOCKS, size_hint: lesser(limit, body.len().saturating_mul(4)) }
+    let whole = try {
+        let _ = std.compress.deflate.inflate_consumed_into(body, options, std.compress.deflate.WINDOW, mut out)?
+        true
+    } catch { std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => false }
+    if whole { return out }
+    out.clear()
+    inflate_damaged(body, limit, mut out)
+    if out.len() == 0 && !head && d.len() > 2 { inflate_damaged(d[2..], limit, mut out) }
+    out
+}
+
+/// The bits of a deflate stream, least significant first.
+@derive(Copy)
+priv struct Bits { at: u64 = 0, hold: u64 = 0, n: u64 = 0, over: bool = false }
+
+@overflow(wrap)
+priv fn take_bits(d: [u8], mut b: Bits, count: u64) -> u64 {
+    while b.n < count {
+        if b.at >= d.len() { b.over = true; return 0 }
+        b.hold = b.hold | (d[b.at].to_u64() << b.n)
+        b.at += 1
+        b.n += 8
+    }
+    let v = b.hold & ((1 << count) - 1)
+    b.hold = b.hold >> count
+    b.n -= count
+    v
+}
+
+priv struct Huffman { counts: [u16; 16], symbols: [u16; 288] }
+
+@overflow(wrap)
+priv fn huffman(lengths: [u8]) -> Huffman {
+    let h = Huffman { counts: [0u16; 16], symbols: [0u16; 288] }
+    for l in lengths { h.counts[(l & 15).to_u64()] += 1 }
+    h.counts[0] = 0
+    let next = [0u16; 16]
+    for i in 1u64..16 { next[i] = next[i - 1] + h.counts[i - 1] }
+    for i in 0..lengths.len() {
+        let l = (lengths[i] & 15).to_u64()
+        if l != 0 {
+            let place = next[l].to_u64()
+            if place < 288 { h.symbols[place] = i.to_u16() }
+            next[l] += 1
+        }
+    }
+    h
+}
+
+/// One symbol, or 999 when the data has no such code.
+@overflow(wrap)
+priv fn symbol(d: [u8], mut b: Bits, h: Huffman) -> u64 {
+    let code: i64 = 0
+    let first: i64 = 0
+    let index: i64 = 0
+    for len in 1u64..16 {
+        code = code | take_bits(d, mut b, 1).to_i64()
+        if b.over { return 999 }
+        let n = h.counts[len].to_i64()
+        if code - n < first {
+            let place = (index + (code - first)).to_u64()
+            return if place < 288 { h.symbols[place].to_u64() } else { 999 }
+        }
+        index += n
+        first = (first + n) << 1
+        code = code << 1
+    }
+    999
+}
+
+priv const LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LEN_MORE: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv const DIST_MORE: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+priv const CODE_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Plain bit-by-bit inflate that stops at the first thing it cannot read and keeps the rest.
+@overflow(wrap)
+priv fn inflate_damaged(d: [u8], limit: u64, mut out: Vec<u8>) {
+    let b = Bits {}
+    let blocks: u64 = 0
+    while !b.over && out.len() < limit && blocks < MAX_BLOCKS {
+        blocks += 1
+        let last = take_bits(d, mut b, 1)
+        let kind = take_bits(d, mut b, 2)
+        if b.over || kind == 3 { return }
+        if kind == 0 {
+            b.hold = 0
+            b.n = 0
+            let n = at(d, b.at).to_u64() | (at(d, b.at + 1).to_u64() << 8)
+            b.at += 4
+            let part = cut(d, b.at, b.at + lesser(n, limit - out.len()))
+            out.push_bytes(part)
+            b.at += n
+            if b.at > d.len() { return }
+        } else {
+            let lengths = [0u8; 320]
+            let nlen: u64 = 288
+            let ndist: u64 = 30
+            if kind == 1 {
+                for i in 0u64..288 { lengths[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 } }
+                for i in 288u64..318 { lengths[i] = 5 }
+            } else {
+                nlen = take_bits(d, mut b, 5) + 257
+                ndist = take_bits(d, mut b, 5) + 1
+                let ncode = take_bits(d, mut b, 4) + 4
+                if b.over || nlen > 286 || ndist > 30 { return }
+                let short = [0u8; 19]
+                for i in 0..ncode { short[CODE_ORDER[i].to_u64()] = take_bits(d, mut b, 3).to_u8() }
+                let codes = huffman(short)
+                let i: u64 = 0
+                while i < nlen + ndist {
+                    let s = symbol(d, mut b, codes)
+                    if s == 999 { return }
+                    if s < 16 { lengths[i] = s.to_u8(); i += 1; continue }
+                    let v: u8 = 0
+                    let n: u64 = 0
+                    if s == 16 {
+                        if i == 0 { return }
+                        v = lengths[i - 1]
+                        n = 3 + take_bits(d, mut b, 2)
+                    } else if s == 17 { n = 3 + take_bits(d, mut b, 3) } else { n = 11 + take_bits(d, mut b, 7) }
+                    if i + n > nlen + ndist { return }
+                    for _ in 0..n { lengths[i] = v; i += 1 }
+                }
+            }
+            let lit = huffman(lengths[0..nlen])
+            let dist = huffman(lengths[nlen..(nlen + ndist)])
+            while out.len() < limit {
+                let s = symbol(d, mut b, lit)
+                if s == 999 { return }
+                if s < 256 { out.push(s.to_u8()); continue }
+                if s == 256 { break }
+                if s > 285 { return }
+                let len = LEN_BASE[s - 257].to_u64() + take_bits(d, mut b, LEN_MORE[s - 257].to_u64())
+                let t = symbol(d, mut b, dist)
+                if t > 29 { return }
+                let back = DIST_BASE[t].to_u64() + take_bits(d, mut b, DIST_MORE[t].to_u64())
+                if b.over || back > out.len() { return }
+                for _ in 0..len {
+                    let c = out[out.len() - back]
+                    out.push(c)
+                }
+            }
+        }
+        if last == 1 { return }
+    }
+}
+
+/// LZW. A code's string is a place in the output, since it was written there when it was made.
+@overflow(wrap)
+priv fn lzw(d: [u8], early: u64, limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let starts = [0u32; 4097]
+    let lens = [0u32; 4097]
+    let next: u64 = 258
+    let width: u64 = 9
+    let hold: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 0
+    let prev_at: u64 = 0
+    let prev_len: u64 = 0
+    while out.len() < limit {
+        while n < width && i < d.len() {
+            hold = (hold << 8) | d[i].to_u64()
+            i += 1
+            n += 8
+        }
+        if n < width { break }
+        let code = (hold >> (n - width)) & ((1 << width) - 1)
+        n -= width
+        hold = hold & ((1 << n) - 1)
+        if code == 257 { break }
+        if code == 256 { next = 258; width = 9; prev_len = 0; continue }
+        let here = out.len()
+        if code < 256 { out.push(code.to_u8()) }
+        else if code < next {
+            let from = starts[code].to_u64()
+            for j in 0..(lens[code].to_u64()) {
+                let c = out[from + j]
+                out.push(c)
+            }
+        } else if code == next && prev_len > 0 {
+            for j in 0..prev_len {
+                let c = out[prev_at + j]
+                out.push(c)
+            }
+            let c = out[prev_at]
+            out.push(c)
+        } else { break }
+        if prev_len > 0 && next < 4096 {
+            starts[next] = prev_at.to_u32()
+            lens[next] = (prev_len + 1).to_u32()
+            next += 1
+        }
+        prev_at = here
+        prev_len = out.len() - here
+        if next + early >= 2048 { width = 12 } else if next + early >= 1024 { width = 11 } else if next + early >= 512 { width = 10 } else { width = 9 }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn ascii85(d: [u8], limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let acc: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 0
+    if at(d, 0) == '<' && at(d, 1) == '~' { i = 2 }
+    while i < d.len() && out.len() < limit {
+        let c = d[i]
+        i += 1
+        if c == '~' { break }
+        if c == 'z' && n == 0 { out.push_bytes(b"\x00\x00\x00\x00"); continue }
+        if c < '!' || c > 'u' { continue }
+        acc = acc * 85 + (c - '!').to_u64()
+        n += 1
+        if n == 5 {
+            out.push((acc >> 24).to_u8()); out.push((acc >> 16).to_u8()); out.push((acc >> 8).to_u8()); out.push(acc.to_u8())
+            acc = 0
+            n = 0
+        }
+    }
+    if n > 1 {
+        for _ in n..5 { acc = acc * 85 + 84 }
+        for j in 0..(n - 1) { out.push((acc >> (24 - j * 8)).to_u8()) }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn ascii_hex(d: [u8], limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half = false
+    let hi: u8 = 0
+    for c in d {
+        if c == '>' || out.len() >= limit { break }
+        let v = hex_of(c)
+        if v > 15 { continue }
+        if half { out.push(hi * 16 + v) } else { hi = v }
+        half = !half
+    }
+    if half { out.push(hi * 16) }
+    out
+}
+
+@overflow(wrap)
+priv fn run_length(d: [u8], limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() && out.len() < limit {
+        let n = d[i].to_u64()
+        i += 1
+        if n == 128 { break }
+        if n < 128 { out.push_bytes(cut(d, i, i + n + 1)); i += n + 1 }
+        else {
+            let c = at(d, i)
+            for _ in 0..(257 - n) { out.push(c) }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Undoes a PNG or TIFF predictor.
+@overflow(wrap)
+priv fn unpredict(move d: Vec<u8>, p: Parms) -> Vec<u8> {
+    if p.predictor < 2 { return d }
+    let colors = lesser(larger(p.colors, 1), 32)
+    let bits = lesser(larger(p.bits, 1), 32)
+    let columns = lesser(larger(p.columns, 1), 10_000_000)
+    let row = (colors * bits * columns + 7) / 8
+    let step = larger(colors * bits / 8, 1)
+    if p.predictor == 2 {
+        if bits == 8 {
+            let at_row: u64 = 0
+            while at_row < d.len() {
+                let end = lesser(at_row + row, d.len())
+                for i in (at_row + step)..larger(end, at_row + step) { d[i] = d[i] + d[i - step] }
+                at_row += row
+            }
+        }
+        return d
+    }
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    let above: u64 = 0
+    let first = true
+    while i < d.len() {
+        let kind = d[i]
+        i += 1
+        let here = out.len()
+        let n = lesser(row, d.len() - i)
+        out.push_bytes(d.view_of()[i..(i + n)])
+        i += n
+        if kind == 1 { for j in step..larger(n, step) { out[here + j] = out[here + j] + out[here + j - step] } }
+        else if kind == 2 { if !first { for j in 0..n { out[here + j] = out[here + j] + out[above + j] } } }
+        else if kind == 3 {
+            for j in 0..n {
+                let l: u64 = if j >= step { out[here + j - step].to_u64() } else { 0 }
+                let u: u64 = if first { 0 } else { out[above + j].to_u64() }
+                out[here + j] = out[here + j] + ((l + u) / 2).to_u8()
+            }
+        } else if kind == 4 {
+            for j in 0..n {
+                let l: i64 = if j >= step { out[here + j - step].to_i64() } else { 0 }
+                let u: i64 = if first { 0 } else { out[above + j].to_i64() }
+                let c: i64 = if first || j < step { 0 } else { out[above + j - step].to_i64() }
+                let e = l + u - c
+                let dl = (e - l).abs()
+                let du = (e - u).abs()
+                let dc = (e - c).abs()
+                let best = if dl <= du && dl <= dc { l } else if du <= dc { u } else { c }
+                out[here + j] = out[here + j] + best.to_u8()
+            }
+        }
+        above = here
+        first = false
+        if n < row { break }
+    }
+    out
+}
+
+/// What a filter name means to us.
+@derive(Copy, Eq)
+priv enum Filter { Flate, Lzw, Ascii85, AsciiHex, RunLength, Crypt, Picture, Unknown }
+
+priv fn filter_of(key: u64) -> Filter {
+    if key == k("FlateDecode") || key == k("Fl") { return .Flate }
+    if key == k("LZWDecode") || key == k("LZW") { return .Lzw }
+    if key == k("ASCII85Decode") || key == k("A85") { return .Ascii85 }
+    if key == k("ASCIIHexDecode") || key == k("AHx") { return .AsciiHex }
+    if key == k("RunLengthDecode") || key == k("RL") { return .RunLength }
+    if key == k("Crypt") { return .Crypt }
+    if key == k("DCTDecode") || key == k("DCT") || key == k("JPXDecode") || key == k("CCITTFaxDecode") || key == k("CCF") || key == k("JBIG2Decode") { return .Picture }
+    .Unknown
+}
+
+priv fn run_filter(f: Filter, d: [u8], p: Parms, limit: u64) -> Vec<u8> {
+    match f {
+        .Flate => unpredict(flate(d, limit), p),
+        .Lzw => unpredict(lzw(d, p.early, limit), p),
+        .Ascii85 => ascii85(d, limit),
+        .AsciiHex => ascii_hex(d, limit),
+        .RunLength => run_length(d, limit),
+        .Crypt | .Picture | .Unknown => d.to_vec(),
+    }
+}

@@ -1,0 +1,126 @@
+namespace fcb.pdf
+
+/// A page whose text is in this font, one string.
+priv fn text_in(font: str, extra: Vec<str>, content: str) -> fcb.doc.Document {
+    let objects: Vec<str> = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Count 1/Kids[3 0 R]>>", "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>",
+        stream_of("", "BT /F 10 Tf 72 700 Td $content Tj ET"), font.clone()]
+    for x in extra { objects.push(x.clone()) }
+    read_whole(pdf_of(objects, ""))
+}
+
+test "encodings of simple fonts" {
+    assert text_in("<</Type/Font/Subtype/TrueType/BaseFont/Arial/Encoding/WinAnsiEncoding>>", [], "(caf\\351 \\200 \\223x\\224)").markdown == "café € “x”\n"
+    assert text_in("<</Type/Font/Subtype/TrueType/BaseFont/Arial/Encoding/MacRomanEncoding>>", [], "(caf\\216)").markdown == "café\n"
+    assert text_in("<</Type/Font/Subtype/Type1/BaseFont/Some/Encoding<</Differences[65/alpha/fi/uni20AC 97/T_h]>>>>", [], "(ABCa)").markdown == "αfi€Th\n"
+    assert text_in("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", [], "(abS)").markdown == "αβΣ\n"
+}
+
+test "letters by the map in the file" {
+    let map = stream_of("", "begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0001> <00480069> endbfchar 2 beginbfrange <0002> <0004> <0061> <0005> <0006> [<4E2D> <D83DDE00>] endbfrange endcmap")
+    let font = "<</Type/Font/Subtype/Type0/BaseFont/Some/Encoding/Identity-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/Some/DW 600>>]/ToUnicode 6 0 R>>"
+    assert text_in(font, [map.clone()], "<0001000200030004>").markdown == "Hiabc\n"
+    assert text_in(font, [map], "<00050006>").markdown == "中😀\n"
+}
+
+test "words without a letter, wherever they stand" {
+    let map = stream_of("", "begincmap 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <7A> <200B> endbfchar 1 beginbfrange <20> <79> <0020> endbfrange endcmap")
+    let font = "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode 7 0 R>>>>"
+    let link = "/Annots[<</Subtype/Link/Rect[70 690 74 712]/A<</URI(http://a.example)>>>>]"
+    // Alone, at the start of a page under a link, and as the last cell of a table.
+    let first = put("F", 10, 72, 700, "zzHello")
+    let table = ""
+    for i in 0u64..5 { for j in 0u64..4 { table.push(put("F", 10, 72 + 90 * j, 700 - 14 * i, if i == 4 && j == 3 { "z" } else if j == 0 { "Row $i" } else { "${i * 7 + j}.5" })) } }
+    let doc = read_whole(pages_with([put("F", 10, 72, 700, "z"), first, table], [map], font, link))
+    assert doc.pages == 3 && doc.markdown.contains("Hello") && doc.markdown.contains("Row 4")
+}
+
+test "CJK text without a map" {
+    let kid = "/DescendantFonts[<</Type/Font/Subtype/CIDFontType0/BaseFont/Ryumin/CIDSystemInfo<</Registry(Adobe)/Ordering(Japan1)/Supplement 2>>>>]"
+    assert text_in("<</Type/Font/Subtype/Type0/BaseFont/Ryumin/Encoding/90ms-RKSJ-H$kid>>", [], "<93FA967B>").markdown == "日本\n"
+    assert text_in("<</Type/Font/Subtype/Type0/BaseFont/Ryumin/Encoding/UniJIS-UTF16-H$kid>>", [], "<65E5672C>").markdown == "日本\n"
+}
+
+test "letters no one can name are not guessed" {
+    let font = "<</Type/Font/Subtype/Type0/BaseFont/Some/Encoding/Identity-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/Some/DW 600>>]>>"
+    let doc = text_in(font, [], "<000100020003000400050006000700080009000A000B000C000D000E000F0010001100120013001400150016>")
+    assert doc.markdown == ""
+    assert doc.needs_ocr.len() == 1 && doc.warning.contains("do not say which letters they show")
+    // A line in another font on the same page is read.
+    let content = "BT /F 10 Tf 72 700 Td <000100020003000400050006000700080009000A000B000C000D000E000F0010001100120013001400150016> Tj ET BT /G 10 Tf 72 640 Td (Filed here) Tj ET"
+    doc = read_whole(pdf_of(["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Count 1/Kids[3 0 R]>>", "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F 5 0 R/G 6 0 R>>>>>>",
+        stream_of("", content), font, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"], ""))
+    assert doc.markdown == "Filed here\n"
+    assert doc.needs_ocr.len() == 1 && doc.warning.contains("most of its text is missing")
+}
+
+test "glyphs that kept their numbers in one of Office's fonts" {
+    // Calibri, with one glyph for the two t's of "Transmitter".
+    let calibri = "<</Type/Font/Subtype/Type0/BaseFont/ABCDEF+Calibri/Encoding/Identity-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/ABCDEF+Calibri/W[100[487]258[479]286[498]349[229]373[799 525]396[349]400[391]425[660]]>>]>>"
+    assert text_in(calibri, [], "<0064018C0102017601900175015D01A9011E018C>").markdown == "Transmitter\n"
+    // Acrobat's names for the glyphs of a font that has none.
+    assert text_in("<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+Cambria/FirstChar 2/Widths[653 504 488 414]/Encoding<</Differences[2/g18/g152/g135/g148]>>>>", [], "(\\002\\003\\004\\005)").markdown == "Over\n"
+    // Numbers of a subset's own, whose widths do not fit Arial's letters.
+    let own = "<</Type/Font/Subtype/Type0/BaseFont/ABCDEF+ArialMT/Encoding/Identity-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/ABCDEF+ArialMT/W[36[222 833 556 278 222 722 278 500 556 833 222 667 278 944 500 222 611 278 556 222]]>>]>>"
+    assert text_in(own, [], "<002400250026002700280029002A002B002C002D002E002F003000310032003300340035003600370024>").markdown == ""
+}
+
+test "names that Matplotlib and Windows' fonts give their glyphs" {
+    let drawn = "<</Type/Font/Subtype/Type3/FontMatrix[0.001 0 0 0.001 0 0]/FontBBox[0 0 1000 1000]/FirstChar 65/LastChar 66/Widths[600 600]/CharProcs<<>>/Encoding<</Differences[65/uni00000024/uni00000025]>>>>"
+    assert text_in(drawn, [], "(AB)").markdown == "AB\n"
+    assert text_in("<</Type/Font/Subtype/TrueType/BaseFont/ABCDEF+TimesNewRoman/Encoding<</Differences[1/afii62760]>>>>", [], "(\\001)").markdown == "ا\n"
+}
+
+test "the signs of old journal fonts" {
+    assert text_in("<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+CMSY10/Encoding<</Differences[0/minus 20/lessequal 49/infinity]>>>>", [], "(\\000\\0241)").markdown == "−≤∞\n"
+    assert text_in("<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+AdvPi1/Encoding<</Differences[1/H11005/H11002/H11021]>>>>", [], "(\\001\\002\\003)").markdown == "=−<\n"
+}
+
+test "signs that nothing confirms count as missing letters" {
+    let missing = "Some letters on one page are missing, because its fonts do not say what they are."
+    let pi = text_in("<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+MathematicalPi-One/Encoding<</Differences[1/H11001/H9255/H11009]>>>>", [], "(\\001\\002\\003\\002)")
+    assert pi.markdown == "+\n"
+    assert pi.warning == missing
+    // Not the letters that have the codes of these parts of a brace.
+    let brace = text_in("<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+CMEX10/Encoding<</BaseEncoding/WinAnsiEncoding/Differences[122/bracehtipdownleft/bracehtipdownright/bracehtipupleft/bracehtipupright]>>>>", [], "(z{|})")
+    assert brace.markdown == ""
+    assert brace.warning.contains("letters")
+    assert text_in("<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+MSBM10/Encoding<</Differences[1/notsubsetoreql/subsetornoteql/notsubseteql]>>>>", [], "(\\001\\002\\003)").markdown == "⊊⫋⊈\n"
+}
+
+test "the signs of Office's formula font" {
+    // Word writes glyph numbers, spaces and zeros for the characters it does not know.
+    let map = stream_of("", "1 begincodespacerange <0000> <FFFF> endcodespacerange 4 beginbfchar <0372> <0030> <0BB8> <0020> <0D46> <0D46> <0D4C> <0000> endbfchar 1 beginbfrange <0723> <073C> <D835DC34> endbfrange")
+    let font = "<</Type/Font/Subtype/Type0/BaseFont/ABCDEF+CambriaMath/Encoding/Identity-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/ABCDEF+CambriaMath/CIDToGIDMap/Identity/DW 600>>]/ToUnicode 6 0 R>>"
+    assert text_in(font, [map], "<07230BB807240D4C0D460372>").markdown == "𝐴≤𝐵=−0\n"
+}
+
+test "Acrobat's doubled letters of formulas" {
+    let map = stream_of("", "1 begincodespacerange <0000> <FFFF> endcodespacerange 3 beginbfchar <0001> <D835DC5AD835DC5A> <0002> <D835DC5AD835DC5B> <0003> <006C006C> endbfchar")
+    let font = "<</Type/Font/Subtype/Type0/BaseFont/ABCDEF+CambriaMath/Encoding/Identity-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/ABCDEF+CambriaMath/DW 600>>]/ToUnicode 6 0 R>>"
+    assert text_in(font, [map], "<000100020003>").markdown == "𝑚𝑚𝑛ll\n"
+}
+
+test "the pictures of Microsoft's fonts" {
+    // By the code, by private characters in a map, and by the number of the glyph where there is no map.
+    let simple = "<</Type/Font/Subtype/TrueType/BaseFont/ABCDEF+Wingdings-Regular/FirstChar 32/Widths[600]>>"
+    assert text_in(simple, [], "(x\\340\\374\\373)").markdown == "⌧→✔✘\n"
+    let map = stream_of("", "1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar <01> <F0FC> <02> <F0E0> endbfchar")
+    assert text_in("<</Type/Font/Subtype/TrueType/BaseFont/ABCDEF+Wingdings/ToUnicode 6 0 R/FirstChar 1/Widths[600 600]>>", [map], "(\\001\\002)").markdown == "- ✔→\n"
+    let by_glyph = "<</Type/Font/Subtype/Type0/BaseFont/ABCDEF+Wingdings-Regular/Encoding/Identity-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/ABCDEF+Wingdings-Regular/CIDToGIDMap/Identity/DW 600>>]>>"
+    assert text_in(by_glyph, [], "<003900C60038>").markdown == "- ✔→✘\n"
+}
+
+test "the signs of OpenOffice's symbol font" {
+    let map = stream_of("", "1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfrange <01> <04> <E084> endbfrange")
+    assert text_in("<</Type/Font/Subtype/TrueType/BaseFont/ABCDEF+OpenSymbol/ToUnicode 6 0 R/FirstChar 1/Widths[600 600 600 600]>>", [map], "(\\001\\002\\003\\004)").markdown == "<>≤≥\n"
+}
+
+test "Hebrew comes in the order it is read" {
+    let map = stream_of("", "1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfrange <61> <7B> <05D0> endbfrange")
+    // Drawn from left to right, as programs without a sense for it do: the last letter first.
+    let doc = text_in("<</Type/Font/Subtype/Type1/BaseFont/Some/ToUnicode 6 0 R/FirstChar 97/Widths[500 500 500 500 500 500 500 500 500 500 500 500 500 500 500 500 500 500 500 500 500 500 500 500 500 500 500]>>", [map], "(nfmz)")
+    assert doc.markdown == "שלום\n"
+}
+
+/// A file with most kinds of fonts, for the test that breaks files.
+priv const FONT_SAMPLE: str = "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</A 5 0 R/B 6 0 R/D 7 0 R/E 8 0 R>>>>>>endobj\n4 0 obj<</Length 190>>stream\nBT /A 10 Tf 72 700 Td (ABCa) Tj /B 12 Tf 0 -20 Td <0001000200050006> Tj /D 9 Tf 0 -20 Td [<93FA967B>-300(a b)] TJ T* /E 10 Tf 90 Tz 1 Tc 2 Tw 3 Ts 14 TL (abc) ' 1 2 (ab c) \" ET q 1 0 0 1 9 9 cm Q\nendstream endobj\n5 0 obj<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+CMSY10/FirstChar 60/LastChar 99/Widths[500 600 700]/Encoding<</BaseEncoding/WinAnsiEncoding/Differences[65/alpha/fi/uni20AC 97/T_h]>>>>endobj\n6 0 obj<</Type/Font/Subtype/Type0/BaseFont/Some/Encoding/Identity-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/Some/DW 600/W[1[500 600]3 9 700]/CIDToGIDMap/Identity>>]/ToUnicode 9 0 R>>endobj\n7 0 obj<</Type/Font/Subtype/Type0/BaseFont/Ryumin/Encoding/90ms-RKSJ-V/DescendantFonts[<</Type/Font/Subtype/CIDFontType0/BaseFont/Ryumin/CIDSystemInfo<</Registry(Adobe)/Ordering(Japan1)/Supplement 2>>>>]>>endobj\n8 0 obj<</Type/Font/Subtype/Type3/FontMatrix[0.01 0 0 0.01 0 0]/FontBBox[0 0 100 100]/FirstChar 97/LastChar 99/Widths[50 60 70]/CharProcs<</a 10 0 R/b 10 0 R>>/Encoding<</Differences[97/a/b/c]>>>>endobj\n9 0 obj<</Length 190>>stream\nbegincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0001> <00480069> endbfchar 2 beginbfrange <0002> <0004> <0061> <0005> <0006> [<4E2D> <D83DDE00>] endbfrange endcmap\nendstream endobj\n10 0 obj<</Length 20>>stream\n50 0 d0 0 0 9 9 re f\nendstream endobj\nxref\n0 1\n0000000000 65535 f \ntrailer<</Root 1 0 R/Size 11>>\nstartxref\n1\n%%EOF"

@@ -1,0 +1,63 @@
+/// Puts small PDFs together for the tests.
+namespace fcb.pdf
+
+/// A PDF of these objects, numbered from 1. The first is the catalogue.
+priv fn pdf_of(objects: Vec<str>, more: str) -> Vec<u8> {
+    let out = "%PDF-1.7\n"
+    let places: Vec<u64> = []
+    for i in 0..objects.len() {
+        places.push(out.len())
+        out.push("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let at = out.len()
+    out.push("xref\n0 ${places.len() + 1}\n0000000000 65535 f \n")
+    for p in places { let n = "$p"; for _ in n.len()..10 { out.push("0") }; out.push("$n 00000 n \n") }
+    out.push("trailer\n<</Size ${places.len() + 1}/Root 1 0 R$more>>\nstartxref\n$at\n%%EOF\n")
+    std.bytes.of_str(out)
+}
+
+priv fn stream_of(dict: str, content: str) -> str { "<<$dict/Length ${content.len()}>>stream\n$content\nendstream" }
+
+/// The fonts of every sample: F, its bold B, its slanted I, and C with letters of one width.
+priv const SAMPLE_FONTS: str = "/Font<</F 3 0 R/B 4 0 R/I 5 0 R/C 6 0 R>>"
+
+/// A PDF with one page for each content, after `extra` objects numbered from 7. `own` goes into every page.
+priv fn pages_with(contents: Vec<str>, extra: Vec<str>, resources: str, own: str) -> Vec<u8> {
+    let objects: Vec<str> = ["<</Type/Catalog/Pages 2 0 R>>", ""]
+    for name in ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Courier"] { objects.push("<</Type/Font/Subtype/Type1/BaseFont/$name/Encoding/WinAnsiEncoding>>") }
+    for x in extra { objects.push(x.clone()) }
+    let kids = ""
+    for c in contents {
+        let n = objects.len() + 1
+        kids.push("$n 0 R ")
+        objects.push("<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents ${n + 1} 0 R/Resources<<$SAMPLE_FONTS$resources>>$own>>")
+        objects.push(stream_of("", c))
+    }
+    objects[1] = "<</Type/Pages/Count ${contents.len()}/Kids[$kids]>>"
+    pdf_of(objects, "")
+}
+
+priv fn page_of(content: str) -> Vec<u8> { pages_with([content.clone()], [], "", "") }
+
+/// Text at a place: `font` is one of F, B, I and C, and `y` counts from the bottom.
+priv fn put(font: str, size: u64, x: u64, y: u64, text: str) -> str { "BT /$font $size Tf 1 0 0 1 $x $y Tm ($text) Tj ET\n" }
+
+priv fn rule_of(x0: u64, y0: u64, x1: u64, y1: u64) -> str { "$x0 $y0 m $x1 $y1 l S\n" }
+
+/// Lines of running text, 12 points apart.
+priv fn some_text(x: u64, y: u64, lines: u64) -> str {
+    let out = ""
+    for i in 0..lines { out.push(put("F", 10, x, y - 12 * i, if i + 1 == lines { "and here the paragraph ends." } else { "Some words that fill a line of the text and go on" })) }
+    out
+}
+
+priv fn read_whole(d: [u8]) -> fcb.doc.Document {
+    match convert(d, fcb.doc.Limits {}) {
+        .Done(doc) => doc,
+        .Refused { message, .. } => { assert message == ""; fcb.doc.Document {} },
+    }
+}
+
+priv fn text_from(content: str) -> str { read_whole(page_of(content)).markdown }
+
+priv fn refusal_of(d: [u8], limits: fcb.doc.Limits) -> Option<fcb.doc.Reason> { match convert(d, limits) { .Done(_) => .None, .Refused { reason, .. } => .Some(reason) } }

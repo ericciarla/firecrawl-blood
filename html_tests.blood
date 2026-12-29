@@ -107,3 +107,22 @@ test "a page that leaves out its </head> is read from where the content starts" 
 test "a head that is closed ends there, whatever strays into it" {
     assert to_markdown("<head><title>T</title>--><div>stray</div></head><body><p>Hello</p></body>", "https://e.com/", true).markdown == "Hello"
 }
+
+test "references count as browsers read them, with and without a semicolon" {
+    for (text, want) in [
+        ("it&#146;s &#x80;5 &#133;", "it’s €5 …"), ("&#169 2026 &#8211; &#x2014x", "© 2026 – —x"), ("&copy 2026&nbsp&AMP; caf&eacute&lt;", "© 2026 & café<"),
+        ("&copyright &Not x &Gt y &div z &unknown; &#; &#x; &#xfffffffff; &;&", "&copyright &Not x &Gt y &div z &unknown; &#; &#x; &#xfffffffff; &;&"), ("&notin; &frac12 &#55296;", "∉ ½ \u{fffd}"),
+    ] { assert decode_entities(text) == want }
+    assert decode_entities("?a=1&copy=2&amp;b=3&reg_id=4") == "?a=1&copy=2&b=3&reg_id=4"
+}
+
+test "a head inside another element is a stray tag" {
+    for page in ["<div><head></div>x", "<div><head>x</div>", "<table><head>x</table>", "<html><div><head>x</div>", "<div><html></div><div><head>x</div>", "<html><ul><li><head>x<li></ul>"] {
+        assert to_markdown(page, "https://e.com/", true).markdown.contains("x")
+    }
+    assert to_markdown("<html><head><title>T</title></head><p>x</p>", "https://e.com/", true).title == "T"
+}
+
+test "a select inside another only ends it" {
+    assert to_markdown("<p>a<select><option>b<select>c</p>", "https://e.com/", true).markdown == "ac"
+}

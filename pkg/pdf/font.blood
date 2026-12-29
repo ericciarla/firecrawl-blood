@@ -1,0 +1,733 @@
+/// Fonts: how to split a string into character codes, what each code stands for, and how wide it is.
+namespace fcb.pdf
+
+/// How a composite font chooses glyphs.
+@derive(Copy, Eq)
+priv enum Scheme {
+    /// One byte a character, by a 256-entry table.
+    Simple
+    /// Two bytes, which are the CID.
+    Identity
+    /// Two bytes, or four for a surrogate pair, which are Unicode.
+    Utf16
+    /// Four bytes, which are Unicode.
+    Utf32
+    /// A national encoding, by one of the tables in tables.blood.
+    ShiftJis
+    EucJp
+    Jis
+    Gbk
+    Big5
+    Hkscs
+    Uhc
+    /// A CMap inside the file.
+    Own
+    /// A CMap this package has no table for.
+    Missing
+}
+
+/// CIDs `lo` to `hi` are `w` wide, in ems.
+@derive(Copy)
+priv struct Wide { lo: u32, hi: u32, w: f32 }
+
+priv struct Font {
+    num: u32 = 0
+    /// `BaseFont` without the prefix of a subset.
+    name: str = ""
+    scheme: Scheme = .Simple
+    /// A simple font's characters by code: 0 unknown, `LONG` and up an entry of `to_unicode.longs`.
+    chars: Vec<u32> = []
+    /// Widths by code, in ems.
+    widths: Vec<f32> = []
+    to_unicode: Cmap
+    own: Cmap
+    collection: Collection = .Unknown
+    /// Single bytes choose proportional glyphs and not the half-width ones the table names.
+    proportional: bool = false
+    wide: Vec<Wide> = []
+    /// Widths by character, for schemes that never name a CID.
+    wide_chars: Vec<(u32, f32)> = []
+    normal: f32 = 1.0
+    inside: Inside
+    cid_to_gid: Vec<u8> = []
+    /// Which numbers its glyphs have, where they are known to be those of one of Office's fonts.
+    order: Order = .None
+    /// Whether this is Office's formula font, with its glyphs under their own numbers.
+    formula: bool = false
+    vertical: bool = false
+    bold: bool = false
+    italic: bool = false
+    mono: bool = false
+    type3: bool = false
+    /// The size of the letters over the size the page asks for; not 1 only in Type 3 fonts.
+    em: f32 = 1.0
+    /// How wide its space is, in ems, or 0 when nothing says.
+    space: f32 = 0.0
+    /// Height above and depth below the baseline, in ems.
+    ascent: f32 = 0.8
+    descent: f32 = 0.2
+}
+
+priv const K_TYPE: u64 = k("Type")
+priv const K_SUBTYPE: u64 = k("Subtype")
+priv const K_ENCODING: u64 = k("Encoding")
+priv const K_WIDTHS: u64 = k("Widths")
+
+/// `BaseFont` in lower case without `ABCDEF+`.
+@overflow(wrap)
+priv fn font_name(name: [u8]) -> str {
+    let from: u64 = 0
+    if name.len() > 7 && name[6] == '+' {
+        from = 7
+        for i in 0..6 { if name[i] < 'A' || name[i] > 'Z' { from = 0 } }
+    }
+    let out: str = ""
+    for b in cut(name, from, from + 200) { if b > 32 && b < 127 { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) } }
+    out
+}
+
+priv fn load_font(mut f: File, o: Obj, num: u32) -> Font {
+    let font = Font { num, to_unicode: Cmap {}, own: Cmap {}, inside: Inside {} }
+    let subtype = name_key(get(mut f, o, K_SUBTYPE))
+    let base = get(mut f, o, k("BaseFont"))
+    font.name = font_name(text_of(f.arena, base))
+    let map = get(mut f, o, k("ToUnicode"))
+    if is_stream(map) {
+        let d = stream_part(mut f, map, 8_000_000)
+        font.to_unicode = read_cmap(d, mut f.budget)
+    } else if map is .Name { .. } {
+        font.to_unicode.ranges.push(Range { lo: 0, hi: 0xffff, to: 0 })
+    }
+    if subtype == k("Type0") {
+        load_composite(mut f, o, mut font)
+        return font
+    }
+    font.type3 = subtype == k("Type3")
+    let descriptor = get(mut f, o, k("FontDescriptor"))
+    read_descriptor(mut f, descriptor, mut font)
+    if is_chinese(text_of(f.arena, base)) {
+        // Old Chinese programs write GBK through fonts that claim to be Latin.
+        font.scheme = .Gbk
+        font.collection = .Gb1
+        font.wide.push(Wide { lo: 814, hi: 939, w: 0.5 })
+        return font
+    }
+    load_simple(mut f, o, descriptor, mut font)
+    if font.chars[32] == 32 { font.space = font.widths[32] }
+    font
+}
+
+/// Whether a font is named, in GBK, for one of the standard Chinese typefaces.
+priv fn is_chinese(name: [u8]) -> bool {
+    for n in CHINESE_NAMES { if find(name, 0, n) < name.len() { return true } }
+    name.ends_with(b"_GB2312") && at(name, 0) >= 0x80
+}
+/// Song, Hei, Kai and Fang Song.
+priv const CHINESE_NAMES: [[u8; 4]; 4] = [b"\xcb\xce\xcc\xe5", b"\xba\xda\xcc\xe5", b"\xbf\xac\xcc\xe5", b"\xb7\xc2\xcb\xce"]
+
+/// Weight, slant and height from the descriptor and the name.
+priv fn read_descriptor(mut f: File, d: Obj, mut font: Font) {
+    let flags = natural(get(mut f, d, k("Flags")), 0)
+    font.mono = flags & 1 != 0
+    font.italic = flags & 64 != 0
+    font.bold = flags & 0x40000 != 0 || num(get(mut f, d, k("FontWeight")), 0.0) >= 600.0
+    let up = num(get(mut f, d, k("Ascent")), 0.0)
+    let down = num(get(mut f, d, k("Descent")), 0.0)
+    if up > 300.0 && up < 1500.0 { font.ascent = (up / 1000.0).to_f32() }
+    if down < -50.0 && down > -800.0 { font.descent = (0.0 - down / 1000.0).to_f32() }
+    let n = font.name
+    for s in BOLD_NAMES { if n.contains(s) { font.bold = true } }
+    for s in ITALIC_NAMES { if n.contains(s) { font.italic = true } }
+    if n.contains("cour") || n.contains("mono") || n.contains("consol") || n.contains("cmtt") { font.mono = true }
+    if n.starts_with("cmb") || n.starts_with("sfb") || n.starts_with("ecb") || n.starts_with("cmssb") { font.bold = true }
+    if n.starts_with("cmti") || n.starts_with("cmsl") || n.starts_with("cmmi") || n.starts_with("sfti") { font.italic = true }
+}
+priv const BOLD_NAMES: [str; 7] = ["bold", "black", "heavy", "-medi", "demi", "extrabd", "-bd"]
+priv const ITALIC_NAMES: [str; 4] = ["italic", "oblique", "-ital", "slanted"]
+
+/// The table for one of the encodings a font may name.
+priv fn encoding_named(key: u64) -> Option<Table> {
+    if key == k("WinAnsiEncoding") { return .Some(WINANSI) }
+    if key == k("MacRomanEncoding") { return .Some(MACROMAN) }
+    if key == k("MacExpertEncoding") { return .Some(MACEXPERT) }
+    if key == k("StandardEncoding") { return .Some(STANDARD) }
+    .None
+}
+
+priv fn font_program(mut f: File, descriptor: Obj) -> Vec<u8> {
+    for key in [k("FontFile2"), k("FontFile3"), k("FontFile")] {
+        let s = get(mut f, descriptor, key)
+        if is_stream(s) { return stream_part(mut f, s, 40_000_000) }
+    }
+    []
+}
+
+@overflow(wrap)
+priv fn load_simple(mut f: File, o: Obj, descriptor: Obj, mut font: Font) {
+    let n = font.name.clone()
+    let symbol = n.contains("symbol") && !n.contains("segoe")
+    let dingbats = n.contains("dingbat")
+    let encoding = get(mut f, o, K_ENCODING)
+    let named = encoding_named(name_key(encoding))
+    if is_dict(encoding) { named = encoding_named(name_key(get(mut f, encoding, k("BaseEncoding")))) }
+    for _ in 0..256 { font.chars.push(0) }
+    // What the file says a code stands for comes first, but for a few fonts whose maps are wrong.
+    let kind = naming_of(n)
+    let told: u64 = 0
+    for code in 0..256 {
+        if mapped(font.to_unicode, code.to_u32()) is .Some(x) {
+            // Some programs write the code of a glyph they cannot name.
+            let c = if x < 32 && x != 9 && x != 10 && x != 13 { 0 } else { x }
+            if kind == .Pi && c < 10_000 { for add in [0u32, 10_000, 20_000] { let sign = pi_char(c + add); if sign != 0 { c = sign; break } } }
+            font.chars[code] = c
+            if c != 0 { told += 1 }
+        }
+    }
+    let differences = get(mut f, encoding, k("Differences"))
+    let code: u64 = 0
+    let numbered: Vec<Numbered> = []
+    // Whether some of those numbers can only be hexadecimal.
+    let lettered = false
+    let odd: u64 = 0
+    // Names that are nothing but a number, and how many of the numbers can be characters.
+    let bare: Vec<(u64, u64)> = []
+    let likely: u64 = 0
+    let chosen = [false; 256]
+    for i in 0..count(differences) {
+        if !spend(mut f.budget, 1) { break }
+        let v = elem(mut f, differences, i)
+        if v is .Name { .. } {
+            if code < 256 {
+                chosen[code] = true
+                let name = text_of(f.arena, v)
+                let sign = symbol_of(kind, name)
+                if sign != 0 { font.chars[code] = sign; code += 1; continue }
+                // `a65` is a dingbat only in the font of that name.
+                let c = if !dingbats && name.len() > 1 && name[0] == 'a' && is_digit(name[1]) { 0 } else { char_of_name(name) }
+                // Matplotlib names glyphs without a name by their numbers, under the codes of their characters.
+                if c == 0 && font.type3 && name.len() == 11 && name.starts_with(b"uni0000") && code >= 32 { c = word(WINANSI, code) }
+                if c == 0 && counted(name, code) { c = tex_char(code) }
+                if c == 0 && name.len() > 0 && !name.starts_with(b".") {
+                    odd += 1
+                    if name.len() < 4 && plain_number(name) is .Some(x) { bare.push((code, x)); if x > 32 && x < 256 && x != code { likely += 1 } }
+                    else if number_in(name, code.to_u32()) is .Some(x) { numbered.push(x); if x.decimal == 0 { lettered = true } }
+                }
+                if font.chars[code] == 0 { font.chars[code] = c }
+            }
+            code += 1
+        } else if number_of(v) is .Some(_) { code = natural(v, 256) }
+    }
+    if kind == .Signs || kind == .Slanted { for c in 33..127 { if !chosen[c] { font.chars[c] = if kind == .Signs { SIGNS[c] } else { slanted(c) } } } }
+    let embedded = !is_null(raw(f.arena, descriptor, k("FontFile"))) || !is_null(raw(f.arena, descriptor, k("FontFile2"))) || !is_null(raw(f.arena, descriptor, k("FontFile3")))
+    // A map that leaves out codes the font has widths for does not say everything.
+    let gaps = false
+    if told > 0 && embedded && named is .None {
+        let widths = get(mut f, o, K_WIDTHS)
+        let from = natural(get(mut f, o, k("FirstChar")), 0)
+        // Some programs leave out code 0, though the text uses it.
+        gaps = from > 0 && from < 32 && font.chars[0] == 0
+        for i in 0..lesser(count(widths), 256) {
+            let c = from.saturating_add(i)
+            if c < 256 && c != 32 && font.chars[c] == 0 && num(elem(mut f, widths, i), 0.0) > 0.0 { gaps = true; break }
+        }
+    }
+    if (told == 0 || gaps) && embedded && (named is .None || odd > 0) {
+        let d = font_program(mut f, descriptor)
+        font.inside = look_inside(d, mut f.budget)
+        for c in 0..256 { if font.chars[c] == 0 && (!chosen[c] || odd > 0) { font.chars[c] = entry(font.inside.by_code, c) } }
+    }
+    // Glyphs named for their codes, such as `c65`, `G41` and `C4b`.
+    if odd > 0 {
+        let decimal: u64 = 0
+        let hex: u64 = 0
+        for x in numbered { if x.code == x.decimal { decimal += 1 }; if x.code == x.hex { hex += 1 } }
+        // One typesetting system names every glyph `C` and the decimal code it would have in Latin 1.
+        let latin = !lettered && n.starts_with("adv") && !n.contains("mt_") && !n.starts_with("advp")
+        for n in numbered {
+            let c = if decimal * 2 > odd || latin { n.decimal } else if hex * 2 > odd || lettered { n.hex } else { 0 }
+            if c >= 32 && c < 256 && font.chars[n.code.to_u64()] == 0 { font.chars[n.code.to_u64()] = word(WINANSI, c.to_u64()) }
+        }
+    }
+    // Distiller names glyphs that have no name `g` and their number in the font.
+    let at: u64 = 0
+    let order: Order = if odd > 0 { order_named(n) } else { .None }
+    if order != .None {
+        for i in 0..count(differences) {
+            if !spend(mut f.budget, 1) { break }
+            let v = elem(mut f, differences, i)
+            if v is .Name { .. } {
+                if at < 256 && font.chars[at] == 0 {
+                    let name = text_of(f.arena, v)
+                    if name.starts_with(b"g") && number_in(name, 0) is .Some(x) { font.chars[at] = char_in(order, x.decimal) }
+                }
+                at += 1
+            } else if number_of(v) is .Some(_) { at = natural(v, 256) }
+        }
+    }
+    if bare.len() > 4 && likely * 10 >= bare.len() * 9 { for (c, x) in bare { if font.chars[c] == 0 { font.chars[c] = word(WINANSI, x) } } }
+    let fallback = if named is .Some(t) { t } else if dingbats { DINGBATS } else if symbol { SYMBOL } else if embedded && is_truetype(mut f, o) { WINANSI } else { STANDARD }
+    if named is .Some(t) && odd > 0 && numbered.len() == 0 { for c in 0..256 { if font.chars[c] == 0 { font.chars[c] = word(t, c) } } }
+    if !font.type3 {
+        for c in 0..256 { if font.chars[c] == 0 && !chosen[c] { font.chars[c] = word(fallback, c) } }
+        if named is .None && !symbol && !dingbats { for c in 0..256 { if font.chars[c] == 0 && !chosen[c] { font.chars[c] = word(WINANSI, c) } } }
+    }
+    // Without a map, the codes of a picture font are its own.
+    if is_picture_font(n) { for c in 0..256 { if !chosen[c] && mapped(font.to_unicode, c.to_u32()) is .None { font.chars[c] = 0xf000 | c.to_u32() } } }
+    for c in 0..256 { font.chars[c] = if font.chars[c] == NAMELESS { 0 } else { tidy_char(font.chars[c], n, c.to_u32()) } }
+    load_widths(mut f, o, descriptor, mut font, symbol, dingbats)
+}
+
+priv fn is_truetype(mut f: File, o: Obj) -> bool { name_key(get(mut f, o, K_SUBTYPE)) == k("TrueType") }
+
+/// Whether a glyph is named by its code plus 360 in base 36, which is how Distiller names the
+/// glyphs of TeX's bitmap fonts: `BT` is 65.
+@overflow(wrap)
+priv fn counted(name: [u8], code: u64) -> bool {
+    if name.len() != 2 { return false }
+    let x: u64 = 0
+    for b in name {
+        if is_digit(b) { x = x * 36 + (b - '0').to_u64() } else if b >= 'A' && b <= 'Z' { x = x * 36 + (b - 'A' + 10).to_u64() } else { return false }
+    }
+    x == code + 360
+}
+
+/// The characters of TeX's text fonts, which leave ASCII in a few places.
+priv const TEX_LOW: [u32; 32] = [
+    0x393, 0x394, 0x398, 0x39b, 0x39e, 0x3a0, 0x3a3, 0x3a5, 0x3a6, 0x3a8, 0x3a9, 0xfb00, 0xfb01, 0xfb02, 0xfb03, 0xfb04,
+    0x131, 0x237, 0x60, 0xb4, 0x2c7, 0x2d8, 0xaf, 0x2da, 0xb8, 0xdf, 0xe6, 0x153, 0xf8, 0xc6, 0x152, 0xd8,
+]
+priv fn tex_char(code: u64) -> u32 {
+    if code < 32 { return TEX_LOW[code] }
+    if code == 0x22 { return 0x201d }
+    if code == 0x5c { return 0x201c }
+    if code == 0x7b { return 0x2013 }
+    if code == 0x7c { return 0x2014 }
+    if code < 127 { code.to_u32() } else { 0 }
+}
+
+/// What the digits in a glyph name such as `g65` or `G4B` spell; `decimal` is 0 when they are not
+/// all decimal.
+@derive(Copy)
+priv struct Numbered { code: u32, decimal: u32, hex: u32 }
+
+/// The number that a name of digits alone spells.
+@overflow(wrap)
+priv fn plain_number(name: [u8]) -> Option<u64> {
+    if name.len() == 0 || name.len() > 5 { return .None }
+    let x: u64 = 0
+    for b in name { if !is_digit(b) { return .None }; x = x * 10 + (b - '0').to_u64() }
+    .Some(x)
+}
+
+@overflow(wrap)
+priv fn number_in(name: [u8], code: u32) -> Option<Numbered> {
+    // One letter, or a word and then digits.
+    let i: u64 = 1
+    if name.len() > 3 && !is_digit(name[1]) && hex_of(name[1]) > 15 { while i < name.len() && !is_digit(name[i]) { i += 1 } }
+    if i >= name.len() || name.len() - i > 5 { return .None }
+    let x = Numbered { code, decimal: 0, hex: 0 }
+    let decimal = true
+    for b in name[i..] {
+        if hex_of(b) > 15 { return .None }
+        if !is_digit(b) { decimal = false }
+        x.decimal = x.decimal * 10 + (b - '0').to_u32()
+        x.hex = (x.hex << 4) | hex_of(b).to_u32()
+    }
+    if !decimal { x.decimal = 0 }
+    .Some(x)
+}
+
+/// Replaces what only means something in one font: private characters and control codes.
+priv fn tidy_char(c: u32, font: str, code: u32) -> u32 {
+    if c >= PACKED { return c }
+    if is_picture_font(font) { return if c == 0 { 0 } else { picture(c, font) } }
+    if c >> 8 == 0xf0 {
+        let s = word(SYMBOL, (c & 0xff).to_u64())
+        if s != 0 && !(s >= 'a' && s <= 'z') { return s }
+        return c & 0xff
+    }
+    if c >= 0xf8e5 && c < 0xf8ff { return BRACKET_PARTS[(c - 0xf8e5).to_u64()] }
+    if c > 0xf720 && c < 0xf800 { return plain_variant(c) }
+    if c >> 8 == 0xe0 && (font.contains("opensymbol") || font.contains("starsymbol")) { return star_sign(c) }
+    // Private characters mean something in their own font only.
+    if c >= 0xe000 && c < 0xf900 { return 0 }
+    if c < 32 || c == 127 || c == 0xad && code != 0xad { return if c == 9 || c == 10 || c == 13 { 32 } else if c == 0xad { '-' } else { 0 } }
+    if c == 0xa0 { return 32 }
+    c
+}
+
+/// The parts of tall brackets and a few signs, from 0xf8e5 on, which Adobe numbered before Unicode had
+/// them. What only makes a bracket longer counts as a space.
+priv const BRACKET_PARTS: [u32; 26] = [
+    0x203e, 0x23d0, 0x23af, 0xae, 0xa9, 0x2122, 0x239b, 32, 0x239d, 0x23a1, 32, 0x23a3, 0x23a7,
+    0x23a8, 0x23a9, 32, 0x23ae, 0x239e, 32, 0x23a0, 0x23a4, 32, 0x23a6, 0x23ab, 0x23ac, 0x23ad,
+]
+
+/// Adobe's small capitals and old-style figures, as the letters and figures they show.
+@inline priv fn plain_variant(c: u32) -> u32 { if c > 0xf720 && c < 0xf800 { c & 0xff } else { c } }
+
+@overflow(wrap)
+priv fn load_widths(mut f: File, o: Obj, descriptor: Obj, mut font: Font, symbol: bool, dingbats: bool) {
+    let scale: f64 = 0.001
+    if font.type3 {
+        let m = get(mut f, o, k("FontMatrix"))
+        scale = sane(num(elem(mut f, m, 0), 0.001))
+        if scale < 0.0 { scale = 0.0 - scale }
+        font.ascent = 0.75
+    }
+    let list = get(mut f, o, K_WIDTHS)
+    let first = natural(get(mut f, o, k("FirstChar")), 0)
+    let missing = num(get(mut f, descriptor, k("MissingWidth")), 0.0)
+    let n = count(list)
+    for _ in 0..256 { font.widths.push((sane(missing) * scale).to_f32()) }
+    if n > 0 {
+        for i in 0..lesser(n, 256) { if first + i < 256 { font.widths[first + i] = sane(num(elem(mut f, list, i), 0.0) * scale).to_f32() } }
+        if font.type3 { font.em = letter_size(font.widths, font.chars) }
+        return
+    }
+    let name = font.name
+    let mono = name.contains("cour") || font.mono
+    let serif = name.contains("times") || name.contains("serif") && !name.contains("sans") || name.contains("roman")
+    let table = if serif {
+        if font.bold { if font.italic { SERIF_BOLD_ITALIC } else { SERIF_BOLD } } else if font.italic { SERIF_ITALIC } else { SERIF }
+    } else if font.bold { SANS_BOLD } else { SANS }
+    for i in 0..256 {
+        let c = font.chars[i]
+        if c == 0 { continue }
+        let w = if mono { 600 } else if symbol { standard_width(SYMBOLS, SYMBOLS_WIDTH, c) } else if dingbats { standard_width(ORNAMENTS, ORNAMENTS_WIDTH, c) } else { standard_width(LATIN, table, c) }
+        font.widths[i] = if w == 0 { 0.5 } else { (w.to_f64() / 1000.0).to_f32() }
+    }
+}
+
+/// The size of letters whose average width this is: most fonts average about half an em, and the
+/// letters of East Asia fill it.
+priv fn letter_size(widths: Vec<f32>, chars: Vec<u32>) -> f32 {
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    for i in 0..widths.len() {
+        let w = widths[i]
+        let c = entry(chars, i)
+        if w > 0.0 { sum += w; n += if c >= 0x2e80 && c < 0xd7b0 || c >= 0xf900 && c < 0xfb00 { 1.8 } else { 1.0 } }
+    }
+    if n == 0.0 || sum <= 0.0 { 1.0 } else { sum / n * 1.9 }
+}
+
+@derive(Copy)
+priv struct Predefined { scheme: Scheme, collection: Collection, proportional: bool }
+
+/// A CMap every reader is expected to know, by its name without `-H` or `-V`.
+priv fn predefined(name: [u8]) -> Predefined {
+    let n = if name.ends_with(b"-H") || name.ends_with(b"-V") { cut(name, 0, name.len() - 2) } else { name }
+    let key = key_of(n)
+    let p = Predefined { scheme: .Missing, collection: .Unknown, proportional: false }
+    if key == k("Identity") { p.scheme = .Identity; return p }
+    p.collection = if n.starts_with(b"UniGB") || n.starts_with(b"GB") { .Gb1 }
+        else if n.starts_with(b"UniCNS") || n.starts_with(b"B5") || n.starts_with(b"ETen") || n.starts_with(b"HK") || n.starts_with(b"CNS") { .Cns1 }
+        else if n.starts_with(b"UniKS") || n.starts_with(b"KSC") { .Korea1 }
+        else if n.starts_with(b"UniAKR") { .Kr }
+        else { .Japan1 }
+    if n.starts_with(b"Uni") { p.scheme = if n.ends_with(b"UTF8") { .Missing } else if n.ends_with(b"UTF32") { .Utf32 } else { .Utf16 }; return p }
+    if n.starts_with(b"GBT") { return p }
+    p.proportional = key == k("90msp-RKSJ") || key == k("90pv-RKSJ") || key == k("83pv-RKSJ") || key == k("GBKp-EUC") || key == k("GBpc-EUC") || key == k("ETenms-B5") || key == k("B5pc") || key == k("KSCpc-EUC")
+    if find(n, 0, b"RKSJ") < n.len() { p.scheme = .ShiftJis }
+    else if key == k("EUC") || name.starts_with(b"EUC-") { p.scheme = .EucJp }
+    else if key == k("H") || key == k("V") || key == k("Ext") || key == k("Add") { p.scheme = .Jis }
+    else if p.collection == .Gb1 { p.scheme = .Gbk }
+    else if n.starts_with(b"HK") { p.scheme = .Hkscs }
+    else if n.starts_with(b"CNS") { p.scheme = .Missing }
+    else if p.collection == .Cns1 { p.scheme = .Big5 }
+    else if p.collection == .Korea1 { p.scheme = if n.ends_with(b"Johab") { .Missing } else { .Uhc } }
+    p
+}
+
+@overflow(wrap)
+priv fn load_composite(mut f: File, o: Obj, mut font: Font) {
+    let kids = get(mut f, o, k("DescendantFonts"))
+    let kid = if is_dict(kids) { kids } else { elem(mut f, kids, 0) }
+    let descriptor = get(mut f, kid, k("FontDescriptor"))
+    read_descriptor(mut f, descriptor, mut font)
+    let encoding = get(mut f, o, K_ENCODING)
+    font.scheme = .Identity
+    if encoding is .Name { .. } {
+        let name = text_of(f.arena, encoding).to_vec()
+        let p = predefined(name)
+        font.scheme = p.scheme
+        font.collection = p.collection
+        font.proportional = p.proportional
+        font.vertical = name.view_of().ends_with(b"-V") || name.len() == 1 && name[0] == 'V'
+    } else if is_stream(encoding) {
+        let d = stream_part(mut f, encoding, 8_000_000)
+        font.own = read_cmap(d, mut f.budget)
+        font.vertical = font.own.vertical
+        font.scheme = .Own
+        // Many files embed a copy of Identity-H.
+        if font.own.spaces.len() == 1 && font.own.spaces[0].bytes == 2 && font.own.ranges.len() == 1 && font.own.ranges[0].lo == 0 && font.own.ranges[0].to == 0 { font.scheme = .Identity }
+        if font.own.ranges.len() == 0 { font.scheme = .Identity }
+    }
+    let info = get(mut f, kid, k("CIDSystemInfo"))
+    let ordering = collection_of(text_of(f.arena, get(mut f, info, k("Ordering"))))
+    if ordering != .Unknown { font.collection = ordering }
+    font.normal = (sane(num(get(mut f, kid, k("DW")), 1000.0)) / 1000.0).to_f32()
+    read_cid_widths(mut f, kid, mut font)
+    if font.scheme == .Identity && font.collection == .Unknown { find_order(mut font) }
+    if font.to_unicode.ranges.len() == 0 && font.collection == .Unknown && font.scheme != .Utf16 && font.scheme != .Utf32 {
+        let d = font_program(mut f, descriptor)
+        font.inside = look_inside(d, mut f.budget)
+        let gids = get(mut f, kid, k("CIDToGIDMap"))
+        if is_stream(gids) { font.cid_to_gid = stream_part(mut f, gids, 131_072) }
+        if font.inside.by_glyph.len() == 0 && font.order == .None { guess_order(mut font) }
+    }
+    if (font.scheme == .Utf16 || font.scheme == .Utf32) && font.collection != .Unknown {
+        let tried: u64 = 0
+        for r in font.wide {
+            tried += (r.hi - r.lo).to_u64() + 1
+            if tried > 200_000 { break }
+            for cid in r.lo..(lesser(r.hi.to_u64(), r.lo.to_u64() + 30_000).to_u32() + 1) {
+                let c = char_of_cid(font.collection, cid)
+                if c != 0 && font.wide_chars.len() < 60_000 { font.wide_chars.push((c, r.w)) }
+            }
+        }
+        font.wide_chars.sort_by { x, y => x.0.cmp(y.0) }
+    }
+    if font.scheme == .Identity && font.name.contains("cambriamath") && !is_stream(get(mut f, kid, k("CIDToGIDMap"))) {
+        // Fonts numbered anew have no glyphs as high as this.
+        for r in font.to_unicode.ranges { if r.hi >= 0x370 && r.hi < 0xffff { font.formula = true; break } }
+    }
+    // The code of the space, in the maps that say what codes stand for.
+    for r in font.to_unicode.ranges {
+        if r.to <= 32 && r.to + (r.hi - r.lo) >= 32 { font.space = cid_width(font, r.lo + 32 - r.to); break }
+    }
+    if font.space > 0.6 { font.space = 0.0 }
+}
+
+/// About how many bytes the tables of a font take.
+priv fn size_of_tables(f: Font) -> u64 {
+    let maps = f.to_unicode.ranges.len() + f.own.ranges.len() + f.to_unicode.longs.len() + f.own.longs.len()
+    let short = f.to_unicode.text.len() + f.own.text.len() + f.chars.len() + f.widths.len() + f.inside.by_glyph.len() + f.inside.by_code.len()
+    (maps + f.wide.len() + f.wide_chars.len()) * 12 + short * 4 + f.cid_to_gid.len()
+}
+
+/// The `W` array: `first [w w w]` and `first last w`, mixed.
+@overflow(wrap)
+priv fn read_cid_widths(mut f: File, kid: Obj, mut font: Font) {
+    let w = get(mut f, kid, k("W"))
+    let i: u64 = 0
+    let n = count(w)
+    while i + 1 < n && font.wide.len() < 200_000 && spend(mut f.budget, 1) {
+        let first = natural(elem(mut f, w, i), 0).to_u32()
+        let next = elem(mut f, w, i + 1)
+        if is_array(next) {
+            for j in 0..lesser(count(next), 65_536) {
+                if !spend(mut f.budget, 1) { break }
+                let x = (sane(num(elem(mut f, next, j), 1000.0)) / 1000.0).to_f32()
+                let cid = first + j.to_u32()
+                let last = font.wide.len()
+                if last > 0 && font.wide[last - 1].hi + 1 == cid && font.wide[last - 1].w == x { font.wide[last - 1].hi = cid }
+                else { font.wide.push(Wide { lo: cid, hi: cid, w: x }) }
+            }
+            i += 2
+        } else {
+            let x = (sane(num(elem(mut f, w, i + 2), 1000.0)) / 1000.0).to_f32()
+            let last = natural(next, 0).to_u32()
+            if last >= first { font.wide.push(Wide { lo: first, hi: last, w: x }) }
+            i += 3
+        }
+    }
+    let sorted = for j in 1..font.wide.len() { if font.wide[j].lo < font.wide[j - 1].lo { break false } } else { true }
+    if !sorted { font.wide.sort_by { x, y => x.lo.cmp(y.lo) } }
+}
+
+/// Notes whether the glyphs have the numbers that a font of this name gives them.
+@overflow(wrap)
+priv fn find_order(mut font: Font) {
+    let order = order_named(font.name)
+    if order == .None { return }
+    let have: Vec<(u32, f64)> = []
+    for r in font.wide {
+        for cid in r.lo..(lesser(r.hi.to_u64(), r.lo.to_u64() + 300).to_u32() + 1) { if have.len() < 2000 { have.push((cid, r.w.to_f64())) } }
+    }
+    if keeps_order(order, have) { font.order = order }
+}
+
+/// Most fonts keep ASCII together, in order, at one distance or another from the start. When
+/// nothing says what a font's glyphs are, but their widths rise and fall just as those of a
+/// standard font do at one distance, that is where ASCII is.
+@overflow(wrap)
+priv fn guess_order(mut font: Font) {
+    let have: Vec<(u32, f64)> = []
+    for r in font.wide {
+        if r.lo > 200 || have.len() > 400 { continue }
+        for cid in r.lo..(lesser(r.hi.to_u64(), 200).to_u32() + 1) { if r.w > 0.0 { have.push((cid, r.w.to_f64())) } }
+    }
+    if have.len() < 14 { return }
+    let best: f64 = 0.0
+    let second: f64 = 0.0
+    let shift: u32 = 0
+    for by in 0..64 {
+        let score: f64 = 0.0
+        for t in [SANS, SERIF, SANS_BOLD, SERIF_BOLD] { score = fmax(score, likeness(have, by.to_u32(), t)) }
+        if score > best { second = best; best = score; shift = by.to_u32() } else if score > second { second = score }
+    }
+    if best < 0.9 || best - second < 0.1 { return }
+    for c in shift.to_u64()..127 { if c >= 32 { note_glyph(mut font.inside.by_glyph, c - shift.to_u64(), c.to_u32()) } }
+    font.cid_to_gid.clear()
+}
+
+/// How well widths at `cid` go with a standard font's widths at `cid + by`, from -1 to 1.
+@overflow(wrap)
+priv fn likeness(have: Vec<(u32, f64)>, by: u32, t: Table) -> f64 {
+    let n: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sxx: f64 = 0.0
+    let syy: f64 = 0.0
+    let sxy: f64 = 0.0
+    for (cid, x) in have {
+        let c = cid + by
+        if c < 33 || c > 126 { continue }
+        let y = standard_width(LATIN, t, c).to_f64() / 1000.0
+        n += 1.0
+        sx += x
+        sy += y
+        sxx += x * x
+        syy += y * y
+        sxy += x * y
+    }
+    if n < 14.0 { return 0.0 }
+    let vx = sxx - sx * sx / n
+    let vy = syy - sy * sy / n
+    if vx < 0.01 || vy < 0.01 { return 0.0 }
+    (sxy - sx * sy / n) / std.f64.sqrt(vx * vy)
+}
+
+@overflow(wrap)
+priv fn cid_width(font: Font, cid: u32) -> f32 {
+    let lo: u64 = 0
+    let hi = font.wide.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if font.wide[mid].hi < cid { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < font.wide.len() && font.wide[lo].lo <= cid { font.wide[lo].w } else { font.normal }
+}
+
+@overflow(wrap)
+priv fn char_width(font: Font, c: u32) -> f32 {
+    let lo: u64 = 0
+    let hi = font.wide_chars.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if font.wide_chars[mid].0 < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < font.wide_chars.len() && font.wide_chars[lo].0 == c { font.wide_chars[lo].1 } else { font.normal }
+}
+
+@derive(Copy)
+priv struct Glyph {
+    /// The character, 0 when nothing says which, or `LONG` and up for several.
+    c: u32
+    width: f32
+    bytes: u64
+    /// Whether word spacing applies: the single byte 32.
+    space: bool
+}
+
+/// The glyph at `i` of a string. `i` is in range.
+priv fn glyph_at(font: Font, s: [u8], i: u64) -> Glyph {
+    let b = s[i]
+    if font.scheme == .Simple { return Glyph { c: font.chars[b.to_u64()], width: font.widths[b.to_u64()], bytes: 1, space: b == 32 } }
+    composite_glyph(font, s, i, b.to_u32())
+}
+
+@overflow(wrap)
+priv fn composite_glyph(font: Font, s: [u8], i: u64, b: u32) -> Glyph {
+    let code: u32 = b
+    let bytes: u64 = 1
+    let cid: u32 = 0
+    let c: u32 = 0
+    let two = if i + 1 < s.len() { (b << 8) | s[i + 1].to_u32() } else { b << 8 }
+    match font.scheme {
+        .Simple | .Identity => { code = two; bytes = 2; cid = two },
+        // Its codes name no glyph that is known here: only the file's own map can say what they are.
+        .Missing => { code = two; bytes = 2 },
+        .Utf32 => { code = code_value(cut(s, i, i + 4)); bytes = 4; c = code },
+        .Utf16 => {
+            code = two
+            bytes = 2
+            c = two
+            if two >= 0xd800 && two < 0xdc00 && i + 3 < s.len() {
+                let low = be16(s, i + 2).to_u32()
+                c = 0x10000 + ((two - 0xd800) << 10) + (low & 0x3ff)
+                code = (two << 16) | low
+                bytes = 4
+            }
+        },
+        .ShiftJis => {
+            if b < 0x81 || b >= 0xa0 && b < 0xe0 { cid = cid_in(RKSJ, b) } else { code = two; bytes = 2; cid = cid_in(RKSJ, two) }
+        },
+        .EucJp => {
+            if b == 0x8e { code = two; bytes = 2; cid = cid_in(RKSJ, two & 0xff) }
+            else if b < 0x80 { cid = cid_in(RKSJ, b) }
+            else { code = two; bytes = 2; cid = cid_in(RKSJ, shifted(two & 0x7f7f)) }
+        },
+        .Jis => { code = two; bytes = 2; cid = cid_in(RKSJ, shifted(two)) },
+        .Gbk => { if b < 0x81 { cid = cid_in(GBK, b) } else if two & 0xff >= 0x30 && two & 0xff < 0x3a { code = code_value(cut(s, i, i + 4)); bytes = 4 } else { code = two; bytes = 2; cid = cid_in(GBK, two) } },
+        .Big5 => { if b < 0x81 { cid = cid_in(BIG5, b) } else { code = two; bytes = 2; cid = cid_in(BIG5, two) } },
+        .Hkscs => { if b < 0x81 { cid = cid_in(HKSCS, b) } else { code = two; bytes = 2; cid = cid_in(HKSCS, two) } },
+        .Uhc => { if b < 0x81 { cid = cid_in(UHC, b) } else { code = two; bytes = 2; cid = cid_in(UHC, two) } },
+        .Own => {
+            bytes = code_length(font.own, s, i)
+            code = code_value(cut(s, i, i + bytes))
+            cid = if mapped(font.own, code) is .Some(x) { x } else { 0 }
+        },
+    }
+    if font.proportional && bytes == 1 && b >= 32 { cid = b - 31 }
+    let width = if font.scheme == .Utf16 || font.scheme == .Utf32 { char_width(font, c) } else { cid_width(font, cid) }
+    if mapped(font.to_unicode, code) is .Some(x) { if x != 0 { c = x } }
+    if c == 0 { c = char_of_cid(font.collection, cid) }
+    if c == 0 {
+        let g = if font.cid_to_gid.len() > 0 { be16(font.cid_to_gid, cid.to_u64() * 2) } else { cid.to_u64() }
+        c = entry(font.inside.by_glyph, g)
+        if c == 0 { c = char_in(font.order, cid) }
+        if c == 0 && is_picture_font(font.name) { return Glyph { c: picture_at(g.to_u32(), font.name), width, bytes, space: false } }
+    }
+    if font.formula && (c <= 32 || c == 0xa0 || c == 0xfffd || c == cid) { let sign = math_sign(cid); if sign != 0 { c = sign } }
+    if c < 32 || c == 0xa0 || c == 0xad || c >= 0xe000 && c < 0xf900 || c < 256 && is_picture_font(font.name) { c = tidy_char(c, font.name, code) }
+    Glyph { c, width, bytes, space: bytes == 1 && b == 32 }
+}
+
+/// A JIS X 0208 code as Shift-JIS.
+@overflow(wrap)
+priv fn shifted(jis: u32) -> u32 {
+    let row = jis >> 8
+    let cell = jis & 0xff
+    if row < 0x21 || row > 0x7e || cell < 0x21 || cell > 0x7e { return 0 }
+    let lead = if row < 0x5f { ((row + 1) >> 1) + 0x70 } else { ((row + 1) >> 1) + 0xb0 }
+    let trail = if row & 1 == 1 { cell + (if cell > 0x5f { 0x20 } else { 0x1f }) } else { cell + 0x7e }
+    (lead << 8) | trail
+}
+
+/// How many bytes the next code of an embedded CMap takes.
+priv fn code_length(m: Cmap, s: [u8], i: u64) -> u64 {
+    let shortest: u64 = 4
+    for r in m.spaces { shortest = lesser(shortest, larger(r.bytes.to_u64(), 1)) }
+    if m.spaces.len() == 0 { return 2 }
+    for n in 1..5 {
+        if i + n > s.len() { break }
+        let code = code_value(cut(s, i, i + n))
+        for r in m.spaces { if r.bytes.to_u64() == n && in_space(r, code) { return n } }
+    }
+    shortest
+}
+
+/// Each byte of a code must lie between those of the space's ends.
+@overflow(wrap)
+priv fn in_space(r: Space, code: u32) -> bool {
+    let sh: u32 = 0
+    for _ in 0..r.bytes {
+        let b = (code >> sh) & 0xff
+        if b < (r.lo >> sh) & 0xff || b > (r.hi >> sh) & 0xff { return false }
+        sh += 8
+    }
+    true
+}

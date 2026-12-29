@@ -1,0 +1,247 @@
+/// The symbol fonts of journals, whose maps to Unicode are missing or wrong: `¼` for `=`, `þ` for
+/// `+`, and nothing at all for `<`. Their glyphs have names, and those can be told apart.
+///
+/// The signs of TeX's fonts, Mathematical Pi and Cambria Math were checked one by one against the
+/// glyphs drawn in public PDFs and the maps in those files.
+namespace fcb.pdf
+
+/// How a font names its glyphs, by the name of the font.
+@derive(Copy, Eq)
+priv enum Naming {
+    Usual
+    /// By their codes in TeX's symbol font, `C0` to `C127`.
+    Signs
+    /// By their codes in TeX's font of slanted letters.
+    Slanted
+    /// By their codes in Adobe's symbol font.
+    Symbols
+    /// `H` and a number, which comes back as a character no text uses where a file has a map.
+    Pi
+}
+
+priv fn naming_of(font: str) -> Naming {
+    if font.contains("mathematicalpi") || font.contains("mathpi") { return .Pi }
+    if font.contains("mathssymbols") || font.contains("maths_symbols") { return .Signs }
+    if font.contains("mathsitalic") || font.contains("maths_italic") { return .Slanted }
+    if !font.starts_with("adv") { return .Usual }
+    if font.contains("advp4c4e74") || font.contains("advp40271b") || font.contains("advmt_sy") { return .Signs }
+    if font.contains("advp4c4e51") || font.contains("advp3edaa1") || font.contains("advmt_mi") { return .Slanted }
+    if font.contains("advpssym") { return .Symbols }
+    .Usual
+}
+
+/// TeX's symbol font by code; its script capitals are plain ones here.
+priv const SIGNS: [u32; 128] = [
+    0x2212, 0xb7, 0xd7, 0x2a, 0xf7, 0x22c4, 0xb1, 0x2213, 0x2295, 0x2296, 0x2297, 0x2298, 0x2299, 0x25cb, 0x25e6, 0x2022,
+    0x224d, 0x2261, 0x2286, 0x2287, 0x2264, 0x2265, 0x2aaf, 0x2ab0, 0x223c, 0x2248, 0x2282, 0x2283, 0x226a, 0x226b, 0x227a, 0x227b,
+    0x2190, 0x2192, 0x2191, 0x2193, 0x2194, 0x2197, 0x2198, 0x2243, 0x21d0, 0x21d2, 0x21d1, 0x21d3, 0x21d4, 0x2196, 0x2199, 0x221d,
+    0x2032, 0x221e, 0x2208, 0x220b, 0x25b3, 0x25bd, 0x338, 0x21a6, 0x2200, 0x2203, 0xac, 0x2205, 0x211c, 0x2111, 0x22a4, 0x22a5,
+    0x2135, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 0x222a, 0x2229, 0x228e, 0x2227, 0x2228,
+    0x22a2, 0x22a3, 0x230a, 0x230b, 0x2308, 0x2309, 123, 125, 0x27e8, 0x27e9, 124, 0x2225, 0x2195, 0x21d5, 92, 0x2240,
+    0x221a, 0x2210, 0x2207, 0x222b, 0x2294, 0x2293, 0x2291, 0x2292, 0xa7, 0x2020, 0x2021, 0xb6, 0x2663, 0x2662, 0x2661, 0x2660,
+]
+
+/// TeX's font of slanted letters by code, as far as it is not ASCII.
+priv const SLANTED: [u32; 48] = [
+    0x393, 0x394, 0x398, 0x39b, 0x39e, 0x3a0, 0x3a3, 0x3a5, 0x3a6, 0x3a8, 0x3a9, 0x3b1, 0x3b2, 0x3b3, 0x3b4, 0x3b5,
+    0x3b6, 0x3b7, 0x3b8, 0x3b9, 0x3ba, 0x3bb, 0x3bc, 0x3bd, 0x3be, 0x3c0, 0x3c1, 0x3c3, 0x3c4, 0x3c5, 0x3c6, 0x3c7,
+    0x3c8, 0x3c9, 0x3b5, 0x3d1, 0x3d6, 0x3f1, 0x3c2, 0x3c6, 0x21bc, 0x21bd, 0x21c0, 0x21c1, 0, 0, 0x25b7, 0x25c1,
+]
+priv const SLANTED_MARKS: [(u64, u32); 15] = [
+    (58, '.'), (59, ','), (61, '/'), (63, 0x22c6), (64, 0x2202), (91, 0x266d), (92, 0x266e), (93, 0x266f), (94, 0x2323), (95, 0x2322), (96, 0x2113), (123, 0x131), (124, 0x237), (125, 0x2118),
+    (126, 0x20d7),
+]
+
+/// Mathematical Pi, by the number after the `H`: the glyphs seen drawn in public PDFs. The others count
+/// as letters that are missing.
+priv const PI: [(u32, u32); 39] = [
+    (9003, 0x393), (9004, 0x394), (9251, 0x3b1), (9252, 0x3b2), (9253, 0x3b3), (9254, 0x3b4), (9262, 0x3bc), (9263, 0x3bd), (9274, 0x3c8), (9275, 0x3c9),
+    (11001, '+'), (11002, 0x2212), (11003, 0xd7), (11005, '='), (11006, 0xb1), (11007, 0x2213), (11008, 0x221d), (11011, 0x223c), (11015, 0x2248),
+    (11021, '<'), (11022, '>'), (11032, 0x2032), (11229, 0x2243), (11349, 0x2264), (11350, 0x2265), (11546, 0x2212), (12135, 0x25c6), (12331, 0x25c7),
+    (17074, 0x25bc), (17188, 0x2207), (20648, 0x2016), (20841, '|'), (20849, '('), (20850, ')'), (20851, '['), (20852, ']'), (20856, 0x27e9),
+    (20885, 0x222b), (22073, 0x25a1),
+]
+
+/// The character a glyph of Mathematical Pi shows, or 0.
+priv fn pi_char(n: u32) -> u32 {
+    for (from, to) in PI { if from == n { return to } }
+    0
+}
+
+/// What a glyph shows by its name in a font of this kind, or 0 when that is left to its map.
+@overflow(wrap)
+priv fn symbol_of(kind: Naming, name: [u8]) -> u32 {
+    if name.len() < 2 && kind == .Usual { return 0 }
+    let x: u32 = 0
+    let counted = name.len() > 1 && name.len() < 7
+    for b in cut(name, 1, 8) { if is_digit(b) { x = x * 10 + (b - '0').to_u32() } else { counted = false } }
+    if counted && name[0] == 'H' && x > 6_000 { return pi_char(x) }
+    if kind == .Usual || kind == .Pi { return 0 }
+    if counted && name[0] == 'C' {
+        if kind == .Symbols { return word(SYMBOL, x.to_u64()) }
+        if kind == .Slanted { return slanted(x.to_u64()) }
+        if x < 128 { return SIGNS[x.to_u64()] }
+        return if x == 255 { 0x2212 } else if x == 135 { '+' } else if x == 138 { ']' } else { 0 }
+    }
+    if kind == .Symbols { return 0 }
+    if kind == .Signs {
+        let key = key_of(name)
+        if key == k("onequarter") { return '=' }
+        if key == k("onehalf") { return '[' }
+        if key == k("thorn") { return '+' }
+        if key == k("eth") { return '(' }
+        if key == k("Thorn") { return ')' }
+    }
+    // The name is that of the ASCII character with the same code.
+    let c = listed(key_of(name)).to_u64()
+    if c < 32 || c > 126 { return 0 }
+    if kind == .Signs { SIGNS[c] } else { slanted(c) }
+}
+
+priv fn slanted(c: u64) -> u32 {
+    if c < 48 { return SLANTED[c] }
+    for (from, to) in SLANTED_MARKS { if from == c { return to } }
+    if c < 127 { c.to_u32() } else { 0 }
+}
+
+/// What the private characters of OpenOffice's symbol font show, from U+E080 on, as far as they
+/// are signs of their own. As in Apache OpenOffice's fontcvt.cxx (Apache License 2.0).
+priv const STAR: [u32; 94] = [
+    0x2030, 0, 0, '+', '<', '>', 0x2264, 0x2265, 0, 0x2208, 0x192, 0x2026, 0x2192, 0x221a, 0x221a, 0x221a,
+    0, '^', 0x2c7, 0x2d8, 0xb4, '`', 0x2dc, 0xaf, 0, 0, 0, 0, 0, 0, '(', ')',
+    0x2220, 0, 0, 0, 0, 0, 0x2032, '|', '/', '\\', 0, '|', 0x393, 0x394, 0x398, 0x39b,
+    0x39e, 0x3a0, 0x3a3, 0x3a5, 0x3a6, 0x3a8, 0x3a9, 0x3b1, 0x3b2, 0x3b3, 0x3b4, 0x3b5, 0x3b6, 0x3b7, 0x3b8, 0x3b9,
+    0x3ba, 0x3bb, 0x3bc, 0x3bd, 0x3be, 0x3bf, 0x3c0, 0x3c1, 0x3c3, 0x3c4, 0x3c5, 0x3c6, 0x3c7, 0x3c8, 0x3c9, 0x3b5,
+    0x3d1, 0x3d6, 0, 0x3c2, 0x3d5, 0x2202, 0x131, 0, 0, 0, 0, 0x2190, 0x2191, 0x2193,
+]
+
+priv fn star_sign(c: u32) -> u32 { if c >= 0xe080 && c < 0xe080 + STAR.len().to_u32() { STAR[(c - 0xe080).to_u64()] } else { 0 } }
+
+/// Glyphs `first` to `first + n - 1` of Cambria Math show `to` and what follows it, or all show `to`
+/// where `same` says so: the sizes of a bracket.
+@derive(Copy)
+priv struct Shown { first: u32, n: u32, to: u32, same: bool = false }
+
+/// What the glyphs of Office's formula font show. Office writes the number of a glyph, or a space,
+/// in place of a character it does not know. In the order of the numbers.
+priv const MATH: [Shown; 96] = [
+    Shown { first: 0x4, n: 26, to: 'A' }, Shown { first: 0x83, n: 26, to: 'a' }, Shown { first: 0x1e1, n: 1, to: ',' }, Shown { first: 0x1e2, n: 1, to: ';' },
+    Shown { first: 0x1e3, n: 1, to: ':' }, Shown { first: 0x1e4, n: 1, to: '.' }, Shown { first: 0x1e5, n: 1, to: 0x2026 }, Shown { first: 0x200, n: 1, to: '/' },
+    Shown { first: 0x201, n: 1, to: '|' }, Shown { first: 0x202, n: 1, to: 0x2013 }, Shown { first: 0x334, n: 1, to: '_' }, Shown { first: 0x372, n: 10, to: '0' },
+    Shown { first: 0x3a8, n: 1, to: '%' }, Shown { first: 0x3be, n: 1, to: 0x221a }, Shown { first: 0x3c2, n: 1, to: 0x220f }, Shown { first: 0x3c3, n: 1, to: 0x2211 },
+    Shown { first: 0x522, n: 1, to: 0x2032 }, Shown { first: 0x530, n: 1, to: 0x210f }, Shown { first: 0x539, n: 1, to: 0x211d },
+    Shown { first: 0x55c, n: 1, to: 0x2192 }, Shown { first: 0x55d, n: 1, to: 0x2193 }, Shown { first: 0x59c, n: 1, to: 0x21d2 },
+    Shown { first: 0x5ce, n: 1, to: 0x2205 }, Shown { first: 0x5cf, n: 1, to: 0x2207 }, Shown { first: 0x5d0, n: 1, to: 0x2208 },
+    Shown { first: 0x5db, n: 2, to: 0x2217 }, Shown { first: 0x5e1, n: 1, to: 0x2220 }, Shown { first: 0x5ec, n: 1, to: 0x222b },
+    Shown { first: 0x5ef, n: 1, to: 0x222e }, Shown { first: 0x5fd, n: 1, to: 0x223c }, Shown { first: 0x606, n: 1, to: 0x2245 },
+    Shown { first: 0x630, n: 1, to: 0x2273 }, Shown { first: 0x663, n: 1, to: 0x22a5 }, Shown { first: 0x684, n: 1, to: 0x22c5 },
+    Shown { first: 0x6ad, n: 2, to: 0x22ee }, Shown { first: 0x6b0, n: 1, to: 0x22f1 }, Shown { first: 0x6c7, n: 6, to: 0x239b },
+    Shown { first: 0x6e6, n: 2, to: 0x27e8 }, Shown { first: 0x723, n: 52, to: 0x1d434 }, Shown { first: 0x7d9, n: 17, to: 0x1d6fc },
+    Shown { first: 0x7ea, n: 1, to: 0x1d70e }, Shown { first: 0x7eb, n: 1, to: 0x1d70d }, Shown { first: 0x7ec, n: 7, to: 0x1d70f },
+    Shown { first: 0x7f6, n: 1, to: 0x1d719 }, Shown { first: 0x8e6, n: 1, to: 0x2112 }, Shown { first: 0x8e9, n: 1, to: 0x1d4aa },
+    Shown { first: 0x8ed, n: 1, to: 0x1d4ae }, Shown { first: 0x974, n: 1, to: 0x1d540 }, Shown { first: 0xb34, n: 10, to: '0' }, Shown { first: 0xb3e, n: 1, to: '+' },
+    Shown { first: 0xb3f, n: 1, to: 0x2212 }, Shown { first: 0xb40, n: 1, to: '=' }, Shown { first: 0xb45, n: 26, to: 'A' }, Shown { first: 0xb5f, n: 26, to: 'a' },
+    Shown { first: 0xbb6, n: 1, to: 0x221e }, Shown { first: 0xbb7, n: 1, to: 0x2260 }, Shown { first: 0xbb8, n: 2, to: 0x2264 },
+    Shown { first: 0xbba, n: 52, to: 0x1d434 }, Shown { first: 0xc08, n: 17, to: 0x1d6fc }, Shown { first: 0xc19, n: 1, to: 0x1d70e },
+    Shown { first: 0xc1a, n: 1, to: 0x1d70d }, Shown { first: 0xc1b, n: 7, to: 0x1d70f }, Shown { first: 0xc2c, n: 10, to: '0' }, Shown { first: 0xc36, n: 1, to: '+' },
+    Shown { first: 0xc37, n: 1, to: 0x2212 }, Shown { first: 0xc38, n: 1, to: '=' }, Shown { first: 0xc3d, n: 26, to: 'A' }, Shown { first: 0xc57, n: 26, to: 'a' },
+    Shown { first: 0xcb2, n: 52, to: 0x1d434 }, Shown { first: 0xd37, n: 1, to: 0x2218 }, Shown { first: 0xd45, n: 1, to: '+' }, Shown { first: 0xd46, n: 1, to: 0x2212 },
+    Shown { first: 0xd47, n: 1, to: 0xb1 }, Shown { first: 0xd48, n: 1, to: 0xd7 }, Shown { first: 0xd49, n: 1, to: 0xb7 }, Shown { first: 0xd4a, n: 1, to: 0xf7 },
+    Shown { first: 0xd4c, n: 1, to: '=' }, Shown { first: 0xd4d, n: 1, to: 0x2260 }, Shown { first: 0xd4e, n: 1, to: 0x2248 }, Shown { first: 0xd4f, n: 1, to: '<' },
+    Shown { first: 0xd50, n: 1, to: '>' }, Shown { first: 0xd51, n: 2, to: 0x2264 }, Shown { first: 0xd5b, n: 4, to: '{', same: true },
+    Shown { first: 0xd5f, n: 4, to: '}', same: true }, Shown { first: 0xd63, n: 4, to: '[', same: true }, Shown { first: 0xd67, n: 4, to: ']', same: true },
+    Shown { first: 0xd6b, n: 4, to: '(', same: true }, Shown { first: 0xd6f, n: 4, to: ')', same: true }, Shown { first: 0xda5, n: 6, to: 0x221a, same: true },
+    Shown { first: 0xdb0, n: 1, to: 0x222b }, Shown { first: 0xdcd, n: 1, to: 0x2211 }, Shown { first: 0xdd1, n: 1, to: 0x220f },
+    Shown { first: 0xddc, n: 6, to: 0x302, same: true }, Shown { first: 0xde4, n: 5, to: 0x303, same: true }, Shown { first: 0x122c, n: 1, to: 0x20d7 },
+    Shown { first: 0x1236, n: 2, to: 0x307 },
+]
+
+/// The brackets from glyph 0x123a on, and the larger ones from 0x1240 on, which come round again.
+priv const BRACKETS: str = "(){}[]()[]{}()[]{}()[]{}"
+
+@overflow(wrap)
+priv fn math_sign(glyph: u32) -> u32 {
+    if glyph >= 0x123a && glyph < 0x1252 { return BRACKETS.byte((glyph - 0x123a).to_u64()).to_u32() }
+    for x in MATH {
+        if glyph < x.first { break }
+        if glyph - x.first >= x.n { continue }
+        let c = if x.same { x.to } else { x.to + glyph - x.first }
+        return if c == 0x1d455 { 0x210e } else { c }
+    }
+    find_run(ORDER_FORMULA[..], glyph)
+}
+
+/// The signs of Wingdings that are shown as the ones most fonts have, by their codes. Most are bullets.
+priv const COMMON: [(u32, u32); 11] = [
+    (0x28, 0x260e), (0x2a, 0x2709), (0x6c, 0x25cf), (0x6d, 0x274d), (0x6e, 0x25a0), (0x6f, 0x25a1), (0x73, 0x2b27), (0xa8, 0x25fb), (0xe8, 0x2794), (0xfb, 0x2718), (0xfc, 0x2714),
+]
+
+/// The same for signs of all these fonts, by what they are: the many sizes of dots, squares and triangles.
+priv const PLAINER: [(u32, u32); 16] = [
+    (0x22c5, 0x2022), (0x2299, 0x29bf), (0x2717, 0x2718), (0x2981, 0x25cf), (0x2b1d, 0x25aa), (0x2b58, 0x26aa), (0x2bc0, 0x25a0), (0x2bc1, 0x25c6),
+    (0x2bc5, 0x25b2), (0x2bc6, 0x25bc), (0x2bc7, 0x25c0), (0x2bc8, 0x25b6), (0x1f78c, 0x25aa), (0x1f78d, 0x25a0), (0x1f797, 0x2b29), (0x1f798, 0x2b29),
+]
+
+/// Left, up, right and down, and between them from the upper left on: the order in which Unicode lists arrows.
+priv const WAYS: [u32; 8] = [0x2190, 0x2191, 0x2192, 0x2193, 0x2196, 0x2197, 0x2198, 0x2199]
+
+/// The common sign for one that few fonts have. Arrows of all weights are plain ones.
+priv fn plain_sign(c: u32) -> u32 {
+    if c >= 0x1f800 && c < 0x1f850 || c >= 0x1f890 && c < 0x1f89c { return WAYS[(c & 3).to_u64()] }
+    if c >= 0x1f850 && c < 0x1f858 || c >= 0x1f860 && c < 0x1f888 { return WAYS[(c & 7).to_u64()] }
+    if c >= 0x1f8a0 && c < 0x1f8ac { return WAYS[(c & 1).to_u64() * 2] }
+    if c >= 0x2b00 && c < 0x2b04 { return [0x2197u32, 0x2196, 0x2198, 0x2199][(c - 0x2b00).to_u64()] }
+    if c == 0x1f858 || c == 0x2b64 || c == 0x2b04 { return 0x2194 }
+    if c == 0x1f859 || c == 0x2b65 { return 0x2195 }
+    // Figures in circles, in the plainer of two styles.
+    if c >= 0x2780 && c < 0x278a { return c - 0x2780 + 0x2460 }
+    if c >= 0x278a && c < 0x2794 { return c - 0x278a + 0x2776 }
+    for (from, to) in PLAINER { if from == c { return to } }
+    c
+}
+
+/// The codes of the glyphs of Wingdings in the order of the font, from the third one on, read from the fonts and maps in public PDFs.
+priv const WINGDINGS_ORDER: [u8; 223] = [
+    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+    0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+    0x50, 0x51, 0x52, 0x53, 0x54, 0xfb, 0xfc, 0xfd, 0xfe, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63,
+    0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x7d, 0x7e, 0x7b, 0x7c, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x78, 0x79, 0x7a, 0x80,
+    0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x9e, 0x9f, 0x6c,
+    0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0x6d, 0xa0, 0xa7, 0x6e, 0xa8, 0x6f, 0x70, 0x72, 0x71, 0x77, 0x75, 0x73, 0x74, 0xa9, 0xaa, 0xab, 0xac, 0xad,
+    0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0x76, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4,
+    0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc,
+    0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4,
+    0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff,
+]
+
+/// What a glyph of a picture font shows, by its number in the whole font: programs often keep these
+/// numbers and leave out what they stand for. A bullet when the font is not known.
+@overflow(wrap)
+priv fn picture_at(glyph: u32, font: str) -> u32 {
+    if glyph < 3 { return 0 }
+    let i = (glyph - 3).to_u64()
+    let code: u32 = if font.starts_with("wingdings2") || font.starts_with("wingdings3") { if i < 95 { glyph + 29 } else { glyph + 30 } }
+    else if font.starts_with("webdings") { if i < 95 { glyph + 29 } else { 0 } }
+    else if font.starts_with("wingdings") && i < WINGDINGS_ORDER.len() { WINGDINGS_ORDER[i].to_u32() } else { 0 }
+    if code == 0 || code > 255 { 0x2022 } else { picture(code, font) }
+}
+
+/// Whether a font has pictures under the codes of letters.
+priv fn is_picture_font(font: str) -> bool { font.contains("wingdings") || font.contains("webdings") }
+
+/// What a glyph of a picture font shows. `c` is the character its code is said to stand for: that of
+/// the glyph's own code in the font, or already a sign.
+priv fn picture(c: u32, font: str) -> u32 {
+    let own = if c >> 8 == 0xf0 { c & 0xff } else if c < 256 { c } else { 0 }
+    // Codes that are no letters in Latin 1 are some in Windows.
+    if own == 0 && c != 0x2022 { for i in 0x80..0xa0 { if word(WINANSI, i) == c { own = i.to_u32() } } }
+    if own == 0 { return c }
+    if own <= 32 { return 32 }
+    if font.contains("webdings") { return shown_as(fcb.doc.picture(.Webdings, own)) }
+    if font.contains("wingdings2") { return shown_as(fcb.doc.picture(.Wingdings2, own)) }
+    if font.contains("wingdings3") { return shown_as(fcb.doc.picture(.Wingdings3, own)) }
+    for (code, sign) in COMMON { if code == own { return sign } }
+    shown_as(fcb.doc.picture(.Wingdings, own))
+}
+
+priv fn shown_as(sign: u32) -> u32 { if sign == 0 { 0x2022 } else { plain_sign(sign) } }

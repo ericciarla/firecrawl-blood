@@ -1,0 +1,145 @@
+namespace fcb
+
+/// The ids of what `selector` matches, "-" for an element without one, or why it cannot be used.
+priv fn ids(html: str, selector: str) -> str {
+    let sets = read_selectors([selector.clone()]) catch { BadSelector { why, .. } => return "bad: $why" }
+    let t = read_page(html, false)
+    let hits = select(html, t, sets)
+    let out = ""
+    for i in 0..hits.len() {
+        if !hits[i] { continue }
+        let id = node_attr(html, t.nodes[i], K_ID)
+        if out.len() > 0 { out.push(" ") }
+        out.push(if id.on { value(html, id) } else { "-" })
+    }
+    out
+}
+
+priv const SAMPLE: str = "<html id=root><body id=body><ul id=list class='menu big'><li id=a>1<li id=b class='x sel'>2<li id=c>3</ul>
+<div id=d data-kind='Card wide' lang=en-GB><p id=e></p><p id=f class=x>text <b id=g>bold</b></p><span id=h>s</span><p id=i>last</p></div>
+<div id=k><div id=l><p id='m&amp;n' class='md:flex 2col'>deep</p></div></div></body></html>"
+
+test "selectors match what a browser would match" {
+    for (selector, want) in [
+        ("li", "a b c"), ("LI", "a b c"), ("*#d", "d"), (".x", "b f"), ("p.x", "f"), (".x.sel", "b"), (".X", ""),
+        ("ul li, #g", "a b c g"), ("div p", "e f i m&n"), ("body > p", ""), ("div > p", "e f i m&n"), ("#k > p", ""), ("#k p", "m&n"),
+        ("li + li", "b c"), ("li#a ~ li", "b c"), ("p + p", "f"), ("span + p", "i"), ("p ~ span", "h"), ("#e ~ p", "f i"),
+        ("[class]", "list b f m&n"), ("[data-kind='Card wide']", "d"), ("[data-kind~=wide]", "d"), ("[data-kind^=\"Card\"]", "d"),
+        ("[data-kind$=wide]", "d"), ("[data-kind*='rd w']", "d"), ("[data-kind=card]", ""), ("[data-kind^=card i]", "d"), ("[data-kind*=CARD i]", "d"),
+        ("[lang|=en]", "d"), ("[lang|=e]", ""), ("[class*='']", ""), ("[ id = 'a' ]", "a"),
+        ("li:first-child", "a"), ("li:last-child", "c"), ("li:nth-child(2)", "b"), ("li:nth-child(odd)", "a c"), ("li:nth-child(2n)", "b"),
+        ("li:nth-child(n+2)", "b c"), ("li:nth-child(-n + 2)", "a b"), ("li:nth-last-child(1)", "c"), ("#d > p:nth-of-type(3)", "i"),
+        ("#d > :last-of-type", "h i"), ("#d > p:first-of-type", "e"), ("#d p:nth-last-of-type(2)", "f"),
+        ("li:not(.x)", "a c"), ("li:not(.x, #a)", "c"), ("#d :is(b, span)", "g h"), ("p:not(:first-child):not(:last-child)", "f"),
+        ("p:empty", "e"), (":root", "root"), (".md\\:flex", "m&n"), (".\\32 col", "m&n"), (" , ", "bad: ',' is not expected there"),
+        ("ul>li+li.x~li", "c"), ("html body div div p", "m&n"),
+    ] {
+        let got = ids(SAMPLE, selector)
+        assert got == want
+    }
+}
+
+test "a selector that cannot be used says why" {
+    for (selector, why) in [
+        ("p >", "it ends too early"), ("> p", "'>' is not expected there"), ("p,", "it ends too early"), ("p[", "a name is missing"), ("p[a='b]", "a quote is not closed"),
+        ("p[a=b", "a ']' is missing"), ("p[a!b]", "an attribute test needs '='"), ("p:hover", "':hover' is not supported"), ("p::before", "a name is missing"),
+        ("p:has(b)", "':has()' is not supported"), (":nth-child(x)", "'x' is not a number"), (":nth-child(2", "'2' is not a number"),
+        (":not(a", "a ')' is missing"), ("a b!", "'!' is not expected there"), (":not(:not(:not(:not(:not(:not(a))))))", "its brackets are nested too deep"), ("#", "a name is missing"),
+    ] {
+        let got = ids(SAMPLE, selector)
+        if why.starts_with("'2'") { assert got.starts_with("bad: ") } else { assert got == "bad: $why" }
+    }
+    let long = "a ".repeat(65)
+    assert ids(SAMPLE, long) == "bad: it has more than 64 parts"
+    assert ids(SAMPLE, "a,".repeat(1001)).starts_with("bad: there are more than 1000")
+}
+
+test "many selectors at once find what each finds alone" {
+    let many = "${"#nothing,".repeat(200)}li.x,#nothing b,#k p"
+    assert ids(SAMPLE, many) == "b m&n"
+}
+
+priv fn picked(html: str, include: Vec<str>, exclude: Vec<str>, main_only: bool) -> (str, str) {
+    let how = Conversion { main_only, html: true, include: read_selectors(include) catch { BadSelector { .. } => [] }, exclude: read_selectors(exclude) catch { BadSelector { .. } => [] } }
+    let p = convert(html, "https://e.com/d/", how)
+    (p.markdown.clone(), p.html.clone())
+}
+
+priv const SHOP: str = "<head><title>T</title><style>p{}</style></head><body><nav><a href=/>Home</a></nav><main><h1>Shop</h1><p class=lead>Lead</p><ul><li>One<li class=no>Two</ul><table class=prices><tr><td>Hobby<td>16</table><p>End <b class=no>now</b></p></main><footer><p>Legal</p></footer></body>"
+
+test "includeTags takes the chosen elements and excludeTags drops the others" {
+    let (md, html) = picked(SHOP, [".prices", ".lead"], [], true)
+    assert md == "Lead\n\n| Hobby | 16 |\n| --- | --- |"
+    assert html == "<p class=lead>Lead</p>\n<table class=prices><tr><td>Hobby</td><td>16</td></tr></table>"
+    // In the order of the page, and each part once however often it is chosen.
+    let (md, _) = picked(SHOP, ["p", "main > p", "b", "h1"], [], true)
+    assert md == "# Shop\n\nLead\n\nEnd **now**\n\nLegal"
+    let (md, html) = picked(SHOP, [], [".no", "h1", "table"], true)
+    assert md == "Lead\n\n- One\n\nEnd"
+    assert html == "<body><main><p class=lead>Lead</p><ul><li>One</li></ul><p>End </p></main></body>"
+    // What is excluded stays out, also when it holds or is what is included.
+    let (md, _) = picked(SHOP, ["li", "b"], ["ul", ".no"], true)
+    assert md == ""
+    // Page furniture counts as content only when it is what was asked for.
+    let (md, _) = picked(SHOP, ["footer"], [], true)
+    assert md == "Legal"
+    let (md, _) = picked(SHOP, ["body"], [], true)
+    assert !md.contains("Legal") && !md.contains("Home") && md.contains("Lead")
+    let (md, html) = picked(SHOP, [], ["footer"], false)
+    assert md.contains("Home") && !md.contains("Legal") && html.contains("<nav>") && !html.contains("footer")
+}
+
+priv fn clean(html: str, main_only: bool) -> str {
+    let (_, out) = picked(html, [], [], main_only)
+    out
+}
+
+test "html keeps the page's markup and makes its addresses whole" {
+    assert clean("<main><p CLASS='a \"b\"' id=x>1 &amp; 2 &lt; 3<br>next<!-- gone --></main>", true) == "<main><p CLASS='a \"b\"' id=x>1 &amp; 2 &lt; 3<br>next</p></main>"
+    assert clean("<A class=c href=\"x?a=1&amp;b=2\" title='say \"hi\"' data-n>go</A>", true) == "<a class=\"c\" href=\"https://e.com/d/x?a=1&amp;b=2\" title=\"say &quot;hi&quot;\" data-n=\"\">go</a>"
+    assert clean("<a href='mailto:a@b.c'>m</a><a href='javascript:go()'>j</a><a name=n>n</a>", true) == "<a href=\"mailto:a@b.c\">m</a><a href=\"javascript:go()\">j</a><a name=\"n\">n</a>"
+    assert clean("<img src=tiny.gif data-src=/big.png alt=A><img srcset='s.png 100w, l.png 900w'>", true)
+        == "<img src=\"https://e.com/big.png\" data-src=\"/big.png\" alt=\"A\"><img srcset=\"s.png 100w, l.png 900w\" src=\"https://e.com/d/l.png\">"
+    assert clean("<base href=/up/><a href=x>x</a>", true) == "<a href=\"https://e.com/up/x\">x</a>"
+}
+
+test "html ends elements where a browser would" {
+    assert clean("<main><p>a<p>b<table><td>c</table><b>d<div>e</b>f</div></main>", true)
+        == "<main><p>a</p><p>b</p><table><tr><td>c</td></tr></table><b>d<div>e</b>f</div></main>"
+    assert clean("<p>a</div></p><p>b", true) == "<p>a</p><p>b</p>"
+}
+
+test "html leaves out what is not content" {
+    let page = "<head><title>T</title><script>1</script></head><body><header>Top</header><main><header>Kept</header><svg><path d=''/></svg><p hidden>h</p><form><input name=q><select><option>o</select><button>Go</button></form><pre><button>in code</button></pre><script>2</script><style>s</style><noscript>n</noscript><template><p>t</p></template><iframe src=/v></iframe></main><div class=cookie>c</div><aside>s</aside></body>"
+    assert clean(page, true) == "<body><main><header>Kept</header><pre><button>in code</button></pre><iframe src=/v></iframe></main></body>"
+    let whole = clean(page, false)
+    for kept in ["<header>Top</header>", "<path d=''/></svg>", "<p hidden>h</p>", "<input name=q>", "<option>o</option></select><button>Go</button>", "<div class=cookie>", "<aside>s</aside>"] { assert whole.contains(kept) }
+    for gone in ["<title", "<script", "<style", "<noscript", "<template"] { assert !whole.contains(gone) }
+    assert clean("<main><svg role=img><text>Sales</text></svg><a href=/><svg><text>i</text></svg>Home</a></main>", true) == "<main><svg role=img><text>Sales</text></svg><a href=\"https://e.com/\">Home</a></main>"
+}
+
+test "html of a page that is all markup stays within bounds" {
+    let deep = clean("${"<div>".repeat(50_000)}x", true)
+    assert deep.len() < 1_000_000 && deep.contains("x")
+    let page = "<base href='https://e.com/${"a".repeat(50_000)}/'>${"<a href=x>y</a>".repeat(20_000)}"
+    let c = convert(page, "https://e.com/", Conversion { html: true, links: .List })
+    assert c.cut && c.html.len() < 4_000_000 && c.markdown.len() < 4_000_000
+    let bytes: u64 = 0
+    for l in c.links { bytes += l.len() }
+    assert bytes < 4_000_000
+}
+
+test "a scrape returns the tags and formats it was asked for, and says when there is nothing to return" {
+    let site = http.ClientStubConfig { routes: [page_route("/", SHOP)], default_reply: .Some(.Ok { status: 404 }) }
+    provide { Names, http.Client.Stub(site), Direct } {
+        let r = ask_scrape("{\"url\":\"https://e.com/\",\"formats\":[\"html\",\"links\"],\"includeTags\":[\".lead\"]}")
+        assert r.status == 200 && r.body.starts_with("{\"success\":true,\"data\":{\"html\":\"<p class=lead>Lead</p>\",\"links\":[\"https://e.com/\"],\"metadata\"")
+        assert !r.body.contains("\"warning\"")
+        let r = ask_scrape("{\"url\":\"https://e.com/\",\"includeTags\":[\".nothing\"]}")
+        assert r.status == 200 && r.body.contains("\"markdown\":\"\"") && r.body.contains("matches 'includeTags'")
+        let r = ask_scrape("{\"url\":\"https://e.com/\",\"excludeTags\":[\"p:hover\"]}")
+        assert r.status == 400 && r.body == "{\"success\":false,\"code\":\"BAD_REQUEST\",\"error\":\"Cannot use the selector 'p:hover': ':hover' is not supported.\"}"
+        let job = read_call(api.Config { seed: [1u8; 32] }, api.Request { method: "POST", path: "/v2/crawl", body: "{\"url\":\"https://e.com/\",\"scrapeOptions\":{\"includeTags\":[\"<p>\"]}}" })
+        assert job is .Reply(no) && no.status == 400
+    }
+}

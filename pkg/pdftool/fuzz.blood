@@ -1,0 +1,86 @@
+/// Breaks PDF files in many ways and reads what is left: `pdftool --fuzz FROM COUNT FILE...`.
+namespace fcb.pdftool
+
+/// What damage in a PDF is made of: words of the format, and numbers that are too large, too small or no numbers.
+priv const PARTS: [str; 96] = [
+    " 0 R", " obj", "endobj", "stream\n", "\nendstream", "xref", "trailer", "startxref", "%%EOF", "<<", ">>", "[", "]", "(", ")", "<", ">", "{", "}", "/", "%", "\\", "null", "true", "false",
+    "0", "-1", "1", "65535", "65536", "4294967295", "4294967296", "9223372036854775807", "18446744073709551616", "-9223372036854775808", "99999999999999999999999999", "1e308", "0.0000000001", "-.5", "1.2.3", "--7", "+", ".",
+    "/Type", "/Pages", "/Page", "/Kids", "/Count", "/Parent", "/Contents", "/Resources", "/Font", "/XObject", "/Subtype", "/Type0", "/Type3", "/Widths", "/W", "/FirstChar", "/LastChar", "/ToUnicode", "/Encoding", "/Differences", "/DescendantFonts",
+    "/FontMatrix", "/CharProcs", "/Length", "/Filter", "/FlateDecode", "/LZWDecode", "/ASCII85Decode", "/RunLengthDecode", "/DecodeParms", "/Predictor", "/Columns", "/ObjStm", "/First", "/N", "/Prev", "/XRefStm", "/Encrypt", "/StructTreeRoot", "/K",
+    " BT ", " ET ", " q ", " Q ", " cm ", " Tm ", " Tf ", " Tj ", " TJ ", " Do ", " re f ", " beginbfrange ", " begincmap "]
+
+/// A copy of a file with one to eight things wrong. The same seed always breaks it in the same way.
+@overflow(wrap)
+priv fn broken(data: [u8], seed: u64) -> Vec<u8> {
+    let r = std.rand.seeded(seed)
+    let d = data.to_vec()
+    let times = 1 + r.below(8)
+    if r.below(40) == 0 { d = []; for _ in 0..r.below(4000) { d.push(r.below(256).to_u8()) } }
+    for _ in 0..times {
+        let n = d.len()
+        if n < 16 { break }
+        let at = r.below(n)
+        match r.below(14) {
+            0 | 1 => { d[at] = d[at] ^ (1u8 << r.below(8).to_u8()) },
+            2 => { d[at] = r.below(256).to_u8() },
+            3 => { d = spliced(d, at, lesser(n, at + 1 + r.below(200)), []) },
+            4 => { let from = r.below(n); d = spliced(d, at, at, d[from..lesser(n, from + r.below(3000))].to_vec()) },
+            5 | 6 => { d = spliced(d, at, at, std.bytes.of_str(PARTS[r.below(PARTS.len)])) },
+            7 | 8 | 9 => {
+                // Another number in the place of one.
+                let i = at
+                while i < n && !(d[i] >= '0' && d[i] <= '9') { i += 1 }
+                let e = i
+                while e < n && d[e] >= '0' && d[e] <= '9' { e += 1 }
+                let new = match r.below(4) { 0 => std.bytes.of_str("${r.below(40)}"), 1 => std.bytes.of_str("${r.below(100_000)}"), 2 => std.bytes.of_str(PARTS[25 + r.below(18)]), _ => std.bytes.of_str("${r.next()}") }
+                d = spliced(d, i, e, new)
+            },
+            10 => {
+                // Another name in the place of one.
+                let i = at
+                while i < n && d[i] != '/' { i += 1 }
+                let e = lesser(n, i + 1)
+                while e < n && (d[e] | 32) >= 'a' && (d[e] | 32) <= 'z' { e += 1 }
+                d = spliced(d, i, e, std.bytes.of_str(PARTS[43 + r.below(41)]))
+            },
+            11 => { d.truncate(at) },
+            12 => {
+                // The same few bytes again and again.
+                let some = d[at..lesser(n, at + 1 + r.below(12))].to_vec()
+                let all: Vec<u8> = []
+                for _ in 0..r.below(3000) { all.push_bytes(some) }
+                d = spliced(d, at, at, all)
+            },
+            _ => { for i in at..lesser(n, at + r.below(64)) { d[i] = r.below(256).to_u8() } },
+        }
+    }
+    d
+}
+
+priv fn lesser(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// `d` with `new` in the place of `from..to`.
+priv fn spliced(d: Vec<u8>, from: u64, to: u64, new: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len() + new.len())
+    out.push_bytes(d[0..from])
+    out.push_bytes(new)
+    out.push_bytes(d[to..])
+    out
+}
+
+/// Runs `count` cases and says which one runs before it starts, so that the last line names the one that ended the program.
+priv fn fuzz(paths: Vec<str>, from: u64, count: u64, ms: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let files: Vec<Vec<u8>> = []
+    for p in paths { files.push(std.sys.Fs.read(p) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read $p"); return 2 } }) }
+    for seed in from..from + count {
+        let which = seed % files.len()
+        std.sys.Stdio.eprintln("case $seed ${paths[which]}")
+        let d = broken(files[which], seed)
+        let start = std.perf.now_ns()
+        let limits = fcb.doc.Limits { deadline_ns: start + ms * 1_000_000 }
+        let what = match fcb.pdf.convert(d, limits) { .Refused { message, .. } => message, .Done(x) => "${x.pages} pages, ${x.markdown.len()} bytes" }
+        let took = (std.perf.now_ns() - start) / 1_000_000
+        if took > 300 { std.sys.Stdio.eprintln("slow $seed $took ms: $what") }
+    }
+    0
+}

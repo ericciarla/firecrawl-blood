@@ -1,0 +1,363 @@
+namespace fcb.pdf
+
+test "lines of a paragraph become one line, and a gap begins the next paragraph" {
+    let c = some_text(72, 700, 3)
+    c.push(some_text(72, 640, 2))
+    assert text_from(c) == "Some words that fill a line of the text and go on Some words that fill a line of the text and go on and here the paragraph ends.\n\nSome words that fill a line of the text and go on and here the paragraph ends.\n"
+}
+
+test "a word cut at the end of a line is whole again" {
+    let c = put("F", 10, 72, 700, "This line of the text ends with a word that is hyphen-")
+    c.push(put("F", 10, 72, 688, "ated, and the one after it goes on with the rest of the"))
+    c.push(put("F", 10, 72, 676, "sentence."))
+    assert text_from(c).contains("a word that is hyphenated, and")
+}
+
+test "large lines are headings, by size" {
+    let c = put("B", 24, 72, 740, "The Title")
+    c.push(put("B", 16, 72, 700, "First Part"))
+    c.push(some_text(72, 680, 6))
+    c.push(put("B", 16, 72, 580, "Second Part"))
+    c.push(some_text(72, 560, 6))
+    let md = text_from(c)
+    assert md.starts_with("# The Title\n\n## First Part\n\nSome words")
+    assert md.contains("\n\n## Second Part\n\nSome words")
+}
+
+test "bold and slanted words" {
+    let c = put("F", 10, 72, 700, "This text has")
+    c.push(put("B", 10, 137, 700, "bold"))
+    c.push(put("F", 10, 162, 700, "and"))
+    c.push(put("I", 10, 182, 700, "slanted"))
+    c.push(put("F", 10, 219, 700, "words in it."))
+    c.push(some_text(72, 660, 8))
+    assert text_from(c).starts_with("This text has **bold** and *slanted* words in it.\n\n")
+}
+
+test "lists" {
+    let c = some_text(72, 740, 4)
+    c.push(put("F", 10, 72, 680, "\\225 one thing"))
+    c.push(put("F", 10, 72, 666, "\\225 another thing"))
+    c.push(put("F", 10, 72, 640, "1. first"))
+    c.push(put("F", 10, 72, 626, "2. second"))
+    let md = text_from(c)
+    assert md.contains("- one thing\n- another thing\n")
+    assert md.contains("1. first\n2. second\n")
+}
+
+test "two columns are read one after the other" {
+    let c = ""
+    for i in 0u64..20 {
+        c.push(put("F", 10, 72, 700 - 12 * i, "left column line with words ${i + 10}"))
+        c.push(put("F", 10, 330, 700 - 12 * i, "right column line with words ${i + 10}"))
+    }
+    let md = text_from(c)
+    let last_left = find(std.bytes.of_str(md), 0, b"left column line with words 29")
+    let first_right = find(std.bytes.of_str(md), 0, b"right column line with words 10")
+    assert last_left < first_right && first_right < md.len()
+}
+
+test "a drawn table" {
+    let c = some_text(72, 760, 2)
+    for i in 0u64..4 { c.push(rule_of(72, 700 - 20 * i, 372, 700 - 20 * i)); c.push(rule_of(72 + 100 * i, 640, 72 + 100 * i, 700)) }
+    let cells = ["Name", "Size", "Price", "Apple", "small", "1.20", "Melon", "large", "3 | 4"]
+    for i in 0u64..9 { c.push(put("F", 10, 78 + 100 * (i % 3), 686 - 20 * (i / 3), cells[i])) }
+    assert text_from(c).contains("\n\n|Name|Size|Price|\n|---|---|---|\n|Apple|small|1.20|\n|Melon|large|3 \\| 4|\n")
+}
+
+test "a table without lines" {
+    let c = some_text(72, 760, 3)
+    let rows: Vec<Vec<str>> = [["Country", "2021", "2022", "2023"], ["France", "12.1", "13.0", "14.2"], ["Germany", "15.3", "16.9", "17.0"], ["Spain", "9.8", "10.4", "11.1"], ["Italy", "8.7", "9.1", "9.9"]]
+    for i in 0..rows.len() { for j in 0u64..4 { c.push(put("F", 10, 72 + 90 * j, 700 - 14 * i, rows[i][j])) } }
+    assert text_from(c).contains("|Country|2021|2022|2023|\n|---|---|---|---|\n|France|12.1|13.0|14.2|\n|Germany|15.3|16.9|17.0|\n|Spain|9.8|10.4|11.1|\n|Italy|8.7|9.1|9.9|\n")
+}
+
+test "programs keep their lines" {
+    let c = some_text(72, 740, 4)
+    c.push(put("C", 10, 72, 680, "fn main\\(\\) {"))
+    c.push(put("C", 10, 96, 668, "print\\(1\\)"))
+    c.push(put("C", 10, 72, 656, "}"))
+    c.push(some_text(72, 620, 4))
+    assert text_from(c).contains("```\nfn main() {\n    print(1)\n}\n```\n")
+}
+
+test "contents pages are one entry a line" {
+    let c = put("B", 16, 72, 740, "Contents")
+    for i in 1u64..9 { c.push(put("F", 10, 72, 720 - 14 * i, "$i Part number $i ..............................................${i * 7}")) }
+    let md = text_from(c)
+    assert md.starts_with("# Contents\n")
+    for i in 1u64..8 { assert md.contains("\n$i Part number $i ....") && md.contains("...${i * 7}\n") }
+}
+
+test "lines that come back on every page are left out, except on the first" {
+    let pages: Vec<str> = []
+    for i in 1u64..7 {
+        let c = put("F", 8, 72, 770, "Annual report of the company")
+        c.push(some_text(72, 700, 8))
+        c.push(put("F", 10, 72, 560, "This is what page number $i says."))
+        c.push(put("F", 8, 300, 30, "Page $i of 6"))
+        pages.push(c)
+    }
+    let md = read_whole(pages_with(pages, [], "", "")).markdown
+    assert md.split("Annual report of the company").len() <= 2
+    assert !md.contains("Page 3 of 6")
+    for i in 1u64..7 { assert md.contains("This is what page number $i says.") }
+}
+
+test "pages that lie on their side" {
+    let d = pages_with([some_text(72, 500, 3)], [], "", "/Rotate 90")
+    assert read_whole(d).markdown.starts_with("Some words that fill a line")
+    let c = ""
+    for i in 0u64..4 { c.push("BT /F 10 Tf 0 1 -1 0 ${200 + 12 * i} 100 Tm (Words that run up the page and go on) Tj ET\n") }
+    assert text_from(c).starts_with("Words that run up the page and go on Words that run up")
+}
+
+test "links" {
+    let c = some_text(72, 740, 3)
+    c.push(put("F", 10, 72, 680, "See"))
+    c.push(put("F", 10, 93, 680, "the site"))
+    c.push(put("F", 10, 131, 680, "for more."))
+    let d = pages_with([c], [], "", "/Annots[<</Subtype/Link/Rect[92 677 128 690]/A<</S/URI/URI(https://example.com/a_b)>>>><</Subtype/Link/Rect[72 737 90 750]/A<</S/URI/URI(javascript:alert\\(1\\))>>>>]")
+    let md = read_whole(d).markdown
+    assert md.contains("See [the site](https://example.com/a_b) for more.")
+    assert !md.contains("javascript")
+}
+
+test "signs of Markdown in the text are only signs" {
+    let md = text_from(put("F", 10, 72, 700, "# not a heading, *not slanted*, [no](link), <b>, a_b"))
+    assert md.starts_with("\\# not a heading, \\*not slanted\\*")
+    assert !md.contains("<b>") || md.contains("\\<b>")
+}
+
+test "text outside of what is shown is not read" {
+    let c = some_text(72, 740, 3)
+    c.push("q 60 600 200 60 re W n\n")
+    c.push(put("F", 10, 72, 640, "Within the clip"))
+    c.push(put("F", 10, 300, 640, "beside the clip"))
+    c.push(put("F", 10, 72, 560, "below the clip"))
+    c.push("Q\n")
+    c.push(put("F", 10, 72, 540, "After the clip"))
+    c.push("q 1 0 0 1 72 400 cm /X Do Q\n")
+    let form = stream_of("/Type/XObject/Subtype/Form/BBox[0 0 200 50]/Resources<<$SAMPLE_FONTS>>", "${put("F", 10, 0, 20, "Within the box")}${put("F", 10, 0, 80, "above the box")}")
+    let md = read_whole(pages_with([c], [form], "/XObject<</X 7 0 R>>", "")).markdown
+    assert md.contains("Within the clip") && md.contains("After the clip") && md.contains("Within the box")
+    assert !md.contains("beside the clip") && !md.contains("below the clip") && !md.contains("above the box")
+}
+
+test "unseen text is read where shapes show it" {
+    let c = some_text(72, 740, 4)
+    // Two letters drawn as shapes, with their text unseen over them.
+    c.push("72 640 m 76 648 l 80 640 l f 84 640 m 88 648 l 92 640 l f\n")
+    c.push("BT 3 Tr /F 10 Tf 1 0 0 1 72 640 Tm (x=) Tj 0 Tr ET\n")
+    c.push("BT 3 Tr /F 10 Tf 1 0 0 1 72 560 Tm (a note no one sees) Tj 0 Tr ET\n")
+    let md = text_from(c)
+    assert md.contains("x=") && !md.contains("a note no one sees")
+}
+
+test "the braces of a program are no column" {
+    let c = some_text(72, 740, 4)
+    let lines: Vec<(u64, str)> = [(72, "int add\\(int a, int b\\)"), (72, "{"), (96, "int sum = a + b;"), (96, "if \\(sum > 10\\)"), (96, "{"), (120, "sum = 10;"), (96, "}"), (96, "return sum;"), (72, "}")]
+    for i in 0..lines.len() { c.push(put("C", 10, lines[i].0, 680 - 12 * i, lines[i].1)) }
+    assert text_from(c).contains("```\nint add(int a, int b)\n{\n    int sum = a + b;\n    if (sum > 10)\n    {\n        sum = 10;\n    }\n    return sum;\n}\n```")
+}
+
+test "a page of text between two lines is no table" {
+    // Lines that are the same on every page would be left out.
+    let trees = ["Oaks", "Elms", "Firs", "Limes", "Yews", "Pines", "Birches"]
+    let pages: Vec<str> = []
+    for i in 1u64..5 {
+        let c = "${rule_of(72, 750, 540, 750)}${rule_of(72, 60, 540, 60)}"
+        for j in 0u64..12 {
+            c.push(put("F", 10, 72, 730 - 54 * j, "[$j]"))
+            c.push(put("F", 10, 110, 730 - 54 * j, "${trees[(i * j + i + j) % 7]} are in a list whose words fill a line of the page and then go on to"))
+            c.push(put("F", 10, 110, 718 - 54 * j, "the next line, which is as long as the first one was and has no end of its"))
+            c.push(put("F", 10, 110, 706 - 54 * j, "own, like ${trees[(i + j) % 7]}."))
+        }
+        pages.push(c)
+    }
+    // The first page can't tell that its lines come back.
+    let md = read_whole(pages_with(pages, [], "", "")).markdown
+    for i in 2u64..5 { for j in 0u64..12 { assert md.contains("\n[$j] ${trees[(i * j + i + j) % 7]} are in a list whose words fill a line of the page and then go on to the next line, which is as long as the first one was and has no end of its own, like ${trees[(i + j) % 7]}.\n") } }
+}
+
+test "a grey strip beside a table does not hide its rows" {
+    let c = "0.9 g 72 600 128 100 re f 0.8 g 72 500 128 100 re f 0 g ${rule_of(72, 700, 540, 700)}${rule_of(72, 500, 540, 500)}${rule_of(72, 500, 72, 700)}${rule_of(540, 500, 540, 700)}${rule_of(200, 500, 200, 700)}${rule_of(360, 500, 360, 700)}"
+    let names = ["Oak", "Elm", "Fir", "Lime", "Yew"]
+    for i in 0u64..5 { c.push("${put("F", 10, 210, 680 - 40 * i, names[i])}${put("F", 10, 370, 680 - 40 * i, "${i * 7 + 11}")}") }
+    let md = text_from(c)
+    for i in 0u64..5 { assert md.contains("${names[i]}|${i * 7 + 11}|\n") }
+}
+
+test "a label of three lines stands beside its numbers" {
+    let c = "${rule_of(72, 700, 540, 700)}${rule_of(72, 680, 540, 680)}${rule_of(72, 560, 540, 560)}${rule_of(72, 560, 72, 700)}${rule_of(300, 560, 300, 700)}${rule_of(420, 560, 420, 700)}${rule_of(540, 560, 540, 700)}"
+    c.push("${put("F", 10, 76, 686, "Trees")}${put("F", 10, 310, 686, "2023")}${put("F", 10, 430, 686, "2024")}")
+    let y: u64 = 666
+    for (a, n) in [("Oaks", 11u64), ("Elms of the northern", 27u64), ("Firs", 35u64), ("Limes", 41u64)] {
+        c.push(put("F", 10, 76, y, a))
+        if n == 27 { c.push("${put("F", 10, 86, y - 12, "woods and hills, with")}${put("F", 10, 86, y - 24, "those of the parks")}"); y -= 24 }
+        c.push("${put("F", 10, 310, y, "$n")}${put("F", 10, 430, y, "${n + 2}")}")
+        y -= 18
+    }
+    let md = text_from(c)
+    assert md.contains("|Oaks|11|13|\n|Elms of the northern woods and hills, with those of the parks|27|29|\n|Firs|35|37|\n|Limes|41|43|\n")
+}
+
+test "a name between two rows of numbers does not join them" {
+    let c = ""
+    for i in 0u64..4 { c.push(put("F", 10, 100 + 100 * i, 700, ["Name", "Size", "Hours", "Tons"][i])) }
+    for i in 0u64..3 {
+        let y = 684 - 30 * i
+        c.push(put("F", 10, 100, y - 6, ["Oak", "Elm", "Fir"][i]))
+        for j in 0u64..2 { c.push("${put("F", 10, 200, y - 12 * j, "${10 + i * 4 + j}B")}${put("F", 10, 300, y - 12 * j, "${300 + i * 40 + j * 7}")}${put("F", 10, 400, y - 12 * j, "${20 + i * 9 + j * 3}")}") }
+    }
+    let md = text_from(c)
+    for i in 0u64..3 { for j in 0u64..2 { assert md.contains("|${10 + i * 4 + j}B|${300 + i * 40 + j * 7}|${20 + i * 9 + j * 3}|\n") } }
+}
+
+test "slanted words under a chart come after the text, and a stamp on every page only once" {
+    let trees = ["Oaks", "Elms", "Firs"]
+    let pages: Vec<str> = []
+    for i in 0u64..3 {
+        let c = "${put("F", 10, 72, 700, "The trees of ${trees[i]} Street are counted here, and a chart shows how many there are")}BT /F 20 Tf 0.7 0.7 -0.7 0.7 200 300 Tm (Not for sale) Tj ET\n"
+        for j in 0u64..3 { c.push("BT /F 8 Tf 0.5 0.866 -0.866 0.5 ${100 + 40 * j} 100 Tm (${trees[i]} ${2021 + j}) Tj ET\n") }
+        pages.push(c)
+    }
+    let md = read_whole(pages_with(pages, [], "", "")).markdown
+    for i in 0u64..3 { for j in 0u64..3 { assert md.contains("${trees[i]} ${2021 + j}") } }
+    let at = find(std.bytes.of_str(md), 0, b"Not for sale")
+    assert at < md.len() && find(std.bytes.of_str(md), at + 1, b"Not for sale") == md.len()
+}
+
+test "a table of coloured boxes that go back to their first corner" {
+    let c = "0.3 0.5 0.7 rg\n"
+    for (x, y) in [(72u64, 360u64), (216, 360), (72, 324), (216, 324)] { c.push("$x ${y + 36} m ${x + 144} ${y + 36} l ${x + 144} $y l $x $y l $x ${y + 36} l h f*\n") }
+    c.push("0 g ${put("F", 18, 79, 375, "Name")}${put("F", 18, 223, 375, "Tons")}${put("F", 18, 79, 339, "Aurora")}${put("F", 18, 223, 339, "12")}")
+    assert text_from(c) == "|Name|Tons|\n|---|---|\n|Aurora|12|\n"
+}
+
+test "bold words over the columns are the head, though they start left of the numbers" {
+    let c = "${put("B", 11, 55, 700, "Name")}${put("B", 11, 103, 700, "Tons")}${put("B", 11, 151, 700, "Arrived")}${put("B", 11, 199, 700, "Paid")}"
+    for i in 0u64..4 { c.push("${put("F", 11, 55, 685 - 15 * i, ["Aurora", "Bella", "Cora", "Dora"][i])}${put("F", 11, 138, 685 - 15 * i, "${12 + 7 * i}")}${put("F", 11, 185, 685 - 15 * i, "${31 + i}")}${put("F", 11, 222, 685 - 15 * i, "${200 + 9 * i}")}") }
+    assert text_from(c).starts_with("|Name|Tons|Arrived|Paid|\n|---|---|---|---|\n|Aurora|12|31|200|\n")
+}
+
+test "a running line goes whether its parts stand in one line or in two" {
+    let trees = ["Oaks", "Elms", "Firs", "Limes", "Yews", "Pines", "Birches", "Alders"]
+    let pages: Vec<str> = []
+    for i in 0u64..8 {
+        let c = ""
+        for j in 0u64..4 { c.push("${put("F", 10, 72, 700 - 12 * j, "${trees[(i + j) % 8]} stand here in rows")}${put("F", 10, 320, 700 - 12 * j, "and ${trees[(i * 3 + j) % 8]} stand over there")}") }
+        c.push("${put("F", 10, 72, 40, "${i + 1}")}${put("F", 10, if i % 3 == 0 { 110 } else { 400 }, 40, "The Book of Trees")}")
+        pages.push(c)
+    }
+    let md = read_whole(pages_with(pages, [], "", "")).markdown
+    let at = find(std.bytes.of_str(md), 0, b"The Book of Trees")
+    assert at == md.len() || find(std.bytes.of_str(md), at + 1, b"The Book of Trees") == md.len()
+}
+
+test "the articles of a law are headings" {
+    let c = ""
+    for i in 0u64..3 { c.push("${put("B", 10, 72, 740 - 90 * i, "Article ${i + 1}.")}${some_text(72, 720 - 90 * i, 4)}") }
+    assert text_from(c).contains("# Article 2.\n")
+}
+
+test "accounts with lines only over and under the numbers are one table, and the signs stand with their numbers" {
+    let c = "${put("F", 10, 72, 750, "The sums of the year follow here, and they are told in millions of dollars, as they were before.")}"
+    for i in 0u64..2 { c.push(put("B", 9, 428 + 90 * i, 712, ["2023", "2022"][i])) }
+    for i in 0u64..4 {
+        let y = 698 - 12 * i
+        c.push(put("F", 10, 72, y, ["Railroads", "Ships and boats", "Lorries", "All together"][i]))
+        for j in 0u64..2 {
+            if i % 3 == 0 { c.push(put("F", 10, 400 + 90 * j, y, "$$")) }
+            c.push(put("F", 10, 440 + 90 * j, y, "${120 + 101 * i + 7 * j}"))
+        }
+    }
+    for y in [709u64, 660, 657] { for j in 0u64..2 { c.push("0.5 w ${398 + 90 * j} $y m ${460 + 90 * j} $y l S\n") } }
+    assert text_from(c).contains("||2023|2022|\n|---|---|---|\n|Railroads|$$ 120|$$ 127|\n|Ships and boats|221|228|\n|Lorries|322|329|\n|All together|$$ 423|$$ 430|\n")
+}
+
+test "rows go on below the last line of a table" {
+    let c = "0.5 w "
+    for i in 0u64..3 { c.push("72 ${712 - 16 * i} m 372 ${712 - 16 * i} l S\n") }
+    for i in 0u64..4 { c.push("${72 + 100 * i} 712 m ${72 + 100 * i} 680 l S\n") }
+    for i in 0u64..4 { for j in 0u64..3 { c.push(put("F", 10, 78 + 100 * j, 700 - 16 * i, if j == 0 { ["Oak", "Elm", "Fir", "Yew"][i] } else { "${10 + 7 * i + 40 * j}" })) } }
+    let md = text_from(c)
+    assert md.contains("|Fir|64|104|\n|Yew|71|111|\n") && find(std.bytes.of_str(md), 0, b"\n\n") == md.len()
+}
+
+test "letters drawn twice, one by one or on the edge of two tiles, are there once" {
+    let c = ""
+    for i in 0u64..5 { for j in 0u64..2 { c.push("BT /F 12 Tf 1 0 0 1 ${72 + 9 * i}.${3 * j} 700 Tm (${["R", "H", "O", "N", "E"][i]}) Tj ET\n") } }
+    // An o is 5.56 points wide at 10, and an s is 5.
+    c.push("BT /F 10 Tf 1 0 0 1 72 660 Tm (soso) Tj ET\nBT /F 10 Tf 1 0 0 1 87.56 660 Tm (osos) Tj ET\n")
+    assert text_from(c) == "# RHONE\n\nsososos\n"
+}
+
+test "rows of a tiny table stay apart" {
+    let c = "0.1 w "
+    for i in 0u64..13 { c.push("72 ${700 - 3 * i} m 192 ${700 - 3 * i} l S\n") }
+    for i in 0u64..4 { c.push("${72 + 40 * i} 700 m ${72 + 40 * i} 664 l S\n") }
+    for i in 0u64..12 { for j in 0u64..3 { c.push(put("F", 2, 74 + 40 * j, 698 - 3 * i, "${100 + 17 * i + 301 * j}")) } }
+    assert text_from(c).contains("|117|418|719|\n|134|435|736|\n|151|452|753|\n")
+}
+
+test "titles at the top of pages stay though they look alike, and headers whose number is the page's go" {
+    let pages: Vec<str> = []
+    let titles: Vec<str> = []
+    let n: u64 = 1
+    for p in 0..12 {
+        let c = put("F", 9, 230, 760, "GAZETTE OF THE HARBOUR")
+        c.push(put("F", 8, 280, 30, "Page ${p + 1}"))
+        let y: u64 = 720
+        for i in 0..2 + p % 3 {
+            c.push(put("B", 10, 72, y, "Article $n."))
+            c.push(put("F", 10, 72, y - 18, "The harbour master keeps ledger $n in the tower for as many as ${n * 7} years, and"))
+            c.push(put("F", 10, 72, y - 30, "whoever asks for page ${n * 3} of it may read it there on the first day of the week."))
+            titles.push("Article $n.")
+            y -= 90
+            n += 1
+        }
+        pages.push(c)
+    }
+    let doc = read_whole(pages_with(pages, [], "", ""))
+    for t in titles { assert doc.markdown.contains(t) }
+    // The first page may keep its header.
+    let rest = doc.markdown.replace("GAZETTE OF THE HARBOUR\n\n# Article 1.", "")
+    assert !doc.markdown.contains("Page ") && !rest.contains("GAZETTE")
+}
+
+test "a numbered paragraph with an indented first line stays whole" {
+    let text = ""
+    text.push(put("F", 10, 90, 700, "1. Every vessel that enters the harbour shall give its name, its port and the"))
+    text.push(put("F", 10, 72, 688, "weight of its cargo to the harbour master, who enters them into the ledger on the"))
+    text.push(put("F", 10, 72, 676, "day of arrival, as long as the ledger remains open to the public."))
+    text.push(put("F", 10, 90, 660, "2. The master of the vessel pays the fee within a week."))
+    let out = text_from(text)
+    assert out.contains("its port and the weight of its cargo") && out.contains("into the ledger on the day of arrival")
+    assert out.contains("public.\n") && out.contains("2. The master of the vessel")
+}
+
+test "a paragraph whose title is set in small capitals stays whole" {
+    let text = ""
+    for (head, y) in [("REIMBURSEMENTS FROM HARBOUR FUNDS", 700u64), ("TEMPORARY EXEMPTIONS OF VESSELS", 660)] {
+        text.push("BT /F 14 Tf 72 $y Td (\\(2\\) ) Tj /F 9.8 Tf ($head) Tj /F 14 Tf (. The fee made by) Tj ET\n")
+        text.push(put("F", 14, 72, y - 15, "section four shall apply to every vessel that enters the harbour"))
+    }
+    let out = text_from(text)
+    assert out.contains("The fee made by section four shall apply") && !out.contains("The fee made by\n")
+}
+
+test "small raised figures belong to the line they rise from" {
+    let menu = ""
+    for (name, whole, cents, y) in [("Herring", "3", "29", 700u64), ("Smoked eel", "7", "85", 688), ("Rye bread", "2", "49", 676), ("Apple cake", "4", "69", 664)] {
+        menu.push(put("F", 9, 72, y, "$name ........................................"))
+        menu.push("BT /F 7.6 Tf 330 ${y + 2}.5 Td ($) Tj ET BT /F 12.8 Tf 334.5 $y Td ($whole) Tj ET BT /F 8.8 Tf 341.6 $y Td (.) Tj ET BT /F 7.6 Tf 343.5 ${y + 3}.2 Td ($cents) Tj ET\n")
+    }
+    let out = text_from(menu)
+    for price in ["$3.29", "$7.85", "$2.49", "$4.69"] { assert out.contains(price) }
+    // After a sum in running text such figures are the number of a note.
+    let note = put("F", 10, 72, 700, "The median wealth was about $24,000.")
+    note.push("BT /F 6.5 Tf 246.6 704 Td (46) Tj ET\n")
+    note.push(put("F", 10, 72, 688, "For other families it was much less than that."))
+    assert text_from(note).contains("$24,000.\u{2074}\u{2076}")
+}

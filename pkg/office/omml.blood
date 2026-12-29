@@ -1,0 +1,326 @@
+/// Office Math as LaTeX. RTF's formulas mirror these elements, with a property's value as its text.
+namespace fcb.office
+
+@derive(Copy, Eq)
+priv enum MathMode {
+    Plain
+    /// Inside a function's name, where text such as `sin` becomes a command.
+    Name
+    /// Inside a row of an equation array, where `&` marks an alignment point.
+    Row
+}
+
+priv fn m(name: str) -> u64 { q(NS_M, name) }
+
+priv const M_T: u64 = m("t")
+priv const M_E: u64 = m("e")
+priv const M_SUB: u64 = m("sub")
+priv const M_SUP: u64 = m("sup")
+priv const M_VAL: u64 = m("val")
+priv const M_OMATH: u64 = m("oMath")
+
+/// One formula, without its delimiters.
+priv fn omath(x: Xml, n: u32) -> str {
+    let t = Tex {}
+    math_kids(x, n, mut t, .Plain)
+    t.finish()
+}
+
+/// The formulas of a math paragraph, a line each.
+priv fn omath_lines(x: Xml, n: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = x.find(n, M_OMATH)
+    while c != 0 {
+        let t = omath(x, c)
+        if t.len() > 0 { out.push(t) }
+        c = x.find_after(c, n, M_OMATH)
+    }
+    if out.len() == 0 {
+        let t = omath(x, n)
+        if t.len() > 0 { out.push(t) }
+    }
+    out
+}
+
+priv fn math_kids(x: Xml, n: u32, mut t: Tex, mode: MathMode) {
+    let c = x.kid(n)
+    while c != 0 { if !x.is_text(c) { math_elem(x, c, mut t, mode) }; c = x.sib(c, n) }
+}
+
+/// A child converted on its own.
+priv fn part(x: Xml, n: u32, key: u64, mode: MathMode) -> Tex {
+    let t = Tex {}
+    let c = x.find(n, key)
+    if c != 0 { math_kids(x, c, mut t, mode) }
+    t
+}
+
+/// The text directly inside an element, without its children's.
+priv fn own_text(x: Xml, n: u32) -> str {
+    let out: str = ""
+    let c = x.kid(n)
+    while c != 0 { if x.is_text(c) { out.push(x.str_of(c)) }; c = x.sib(c, n) }
+    out
+}
+
+/// A property's value, or `.None` when the property is not there.
+priv fn math_prop(x: Xml, n: u32, group: u64, key: u64) -> Option<str> {
+    let g = x.find(n, group)
+    if g == 0 { return .None }
+    let p = x.find(g, key)
+    if p == 0 { return .None }
+    .Some(math_value(x, p))
+}
+
+priv fn math_value(x: Xml, p: u32) -> str {
+    match x.attr(p, M_VAL) {
+        .Some(v) => own(v),
+        .None => own(trimmed(own_text(x, p))),
+    }
+}
+
+priv fn is_off(s: str) -> bool { s == "0" || s == "off" || s == "false" }
+
+/// The first character of a property, `otherwise` when the property is not there, 0 when empty.
+priv fn math_char(x: Xml, n: u32, group: u64, key: u64, otherwise: u32) -> u32 {
+    match math_prop(x, n, group, key) {
+        .Some(v) => if v.len() == 0 { 0 } else { scalar(v, 0).to_u32() },
+        .None => otherwise,
+    }
+}
+
+priv fn math_elem(x: Xml, n: u32, mut t: Tex, mode: MathMode) {
+    let k = x.key(n)
+    if (k >> 56) != NS_M {
+        // Marks of revisions and bookmarks from the document around the formula.
+        let l = k & LOCAL
+        if l == q(0, "del") || l == q(0, "moveFrom") || l == q(0, "rPr") || l == q(0, "pPr") { return }
+        math_kids(x, n, mut t, mode)
+        return
+    }
+    if k == m("r") { math_run(x, n, mut t, mode) }
+    else if k == M_T { t.math(x.text_of(n)) }
+    else if k == m("f") { math_fraction(x, n, mut t) }
+    else if k == m("sSup") || k == m("sSub") || k == m("sSubSup") {
+        t.base(part(x, n, M_E, .Plain))
+        if k != m("sSup") { t.put("_"); t.group(part(x, n, M_SUB, .Plain)) }
+        if k != m("sSub") { t.put("^"); t.group(part(x, n, M_SUP, .Plain)) }
+    }
+    else if k == m("sPre") {
+        t.put("{}_")
+        t.group(part(x, n, M_SUB, .Plain))
+        t.put("^")
+        t.group(part(x, n, M_SUP, .Plain))
+        t.group(part(x, n, M_E, .Plain))
+    }
+    else if k == m("rad") {
+        let deg = part(x, n, m("deg"), .Plain)
+        t.cmd("\\sqrt")
+        let hide = match math_prop(x, n, m("radPr"), m("degHide")) { .Some(v) => !is_off(v), .None => false }
+        if !hide && deg.out.len() > 0 { t.put("["); t.tex(deg); t.put("]") }
+        t.group(part(x, n, M_E, .Plain))
+    }
+    else if k == m("d") { math_delimited(x, n, mut t) }
+    else if k == m("nary") { math_nary(x, n, mut t) }
+    else if k == m("func") {
+        let f = x.find(n, m("fName"))
+        if f != 0 { math_kids(x, f, mut t, .Name) }
+        t.group(part(x, n, M_E, .Plain))
+    }
+    else if k == m("acc") {
+        let a = accent(math_char(x, n, m("accPr"), m("chr"), 0x302))
+        t.call(if a.len() > 0 { a } else { "\\hat" }, part(x, n, M_E, .Plain))
+    }
+    else if k == m("bar") {
+        let top = math_prop(x, n, m("barPr"), m("pos")) is .Some(v) && v == "top"
+        t.call(if top { "\\overline" } else { "\\underline" }, part(x, n, M_E, .Plain))
+    }
+    else if k == m("borderBox") { t.call("\\boxed", part(x, n, M_E, .Plain)) }
+    else if k == m("phant") || k == m("box") {
+        let hidden = k == m("phant") && math_prop(x, n, m("phantPr"), m("show")) is .Some(v) && is_off(v)
+        if hidden { t.call("\\phantom", part(x, n, M_E, .Plain)) } else { t.group(part(x, n, M_E, mode)) }
+    }
+    else if k == m("groupChr") {
+        let chr = math_char(x, n, m("groupChrPr"), m("chr"), 0x23df)
+        let a = accent(chr)
+        let body = part(x, n, M_E, .Plain)
+        if a.len() > 0 { t.call(a, body) }
+        else {
+            let top = math_prop(x, n, m("groupChrPr"), m("pos")) is .Some(v) && v == "top"
+            let mark = Tex {}
+            if chr != 0 { mark.one(chr) }
+            t.cmd(if top { "\\overset" } else { "\\underset" })
+            t.group(mark)
+            t.group(body)
+        }
+    }
+    else if k == m("limLow") || k == m("limUpp") {
+        let upper = k == m("limUpp")
+        let base = part(x, n, M_E, mode)
+        let lim = part(x, n, m("lim"), .Plain)
+        if mode == MathMode.Name {
+            t.tex(base)
+            t.put(if upper { "^" } else { "_" })
+            t.group(lim)
+        } else {
+            t.cmd(if upper { "\\overset" } else { "\\underset" })
+            t.group(lim)
+            t.group(base)
+        }
+    }
+    else if k == m("m") {
+        t.put("\\begin{matrix}")
+        let row = x.find(n, m("mr"))
+        let first = true
+        while row != 0 {
+            if !first { t.put(" \\\\") }
+            first = false
+            let c = x.find(row, M_E)
+            let lead = " "
+            while c != 0 {
+                t.put(lead)
+                lead = " & "
+                let inner = Tex {}
+                math_kids(x, c, mut inner, .Plain)
+                t.tex(inner)
+                c = x.find_after(c, row, M_E)
+            }
+            row = x.find_after(row, n, m("mr"))
+        }
+        t.put(" \\end{matrix}")
+    }
+    else if k == m("eqArr") {
+        let rows: Vec<Tex> = []
+        let c = x.find(n, M_E)
+        while c != 0 {
+            let inner = Tex {}
+            math_kids(x, c, mut inner, .Row)
+            rows.push(inner)
+            c = x.find_after(c, n, M_E)
+        }
+        let env: str = "gathered"
+        for r in rows { if r.out.contains("&") { env = "aligned" } }
+        t.put("\\begin{$env}")
+        for i in 0..rows.len() {
+            if i > 0 { t.put(" \\\\") }
+            t.put(" ")
+            t.tex(rows[i])
+        }
+        t.put(" \\end{$env}")
+    }
+    else if !is_props(k) { math_kids(x, n, mut t, mode) }
+}
+
+/// Whether an element only holds properties: the ones whose name ends in `Pr`.
+priv fn is_props(k: u64) -> bool {
+    for p in MATH_PROPS { if p == k { return true } }
+    false
+}
+
+priv const MATH_PROPS: [u64; 21] = [
+    m("rPr"), m("fPr"), m("radPr"), m("dPr"), m("naryPr"), m("accPr"), m("barPr"), m("phantPr"), m("groupChrPr")
+    m("ctrlPr"), m("oMathParaPr"), m("argPr"), m("borderBoxPr"), m("boxPr"), m("eqArrPr"), m("funcPr"), m("limLowPr")
+    m("limUppPr"), m("mPr"), m("sPrePr"), m("sSubSupPr")
+]
+
+priv fn math_run(x: Xml, n: u32, mut t: Tex, mode: MathMode) {
+    let text: str = ""
+    let c = x.find(n, M_T)
+    let has_t = c != 0
+    while c != 0 { x.push_text(c, mut text); c = x.find_after(c, n, M_T) }
+    if !has_t { text = own_text(x, n); if blank(text) { return } }
+    if text.len() == 0 { return }
+    let pr = x.find(n, m("rPr"))
+    if run_prop(x, n, pr, m("nor")) is .Some(v) && !is_off(v) { t.literal(text); return }
+    if mode == MathMode.Name {
+        let f = function_name(text)
+        if f.len() > 0 { t.cmd(f); return }
+    }
+    let inner = Tex {}
+    if mode == MathMode.Row {
+        let first = true
+        for p in split_at(text, '&') { if !first { inner.put(" & ") }; first = false; inner.math(p) }
+    } else { inner.math(text) }
+    let scr = run_prop(x, n, pr, m("scr")) ?? ""
+    let font: str = if scr == "script" || scr == "1" { "\\mathcal" }
+        else if scr == "fraktur" || scr == "2" { "\\mathfrak" }
+        else if scr == "double-struck" || scr == "3" { "\\mathbb" }
+        else if scr == "sans-serif" || scr == "4" { "\\mathsf" }
+        else if scr == "monospace" || scr == "5" { "\\mathtt" }
+        else {
+            let sty = run_prop(x, n, pr, m("sty")) ?? ""
+            if sty == "p" || sty == "0" { "\\mathrm" }
+                else if sty == "b" || sty == "1" { "\\mathbf" }
+                else if sty == "bi" || sty == "3" { "\\boldsymbol" }
+                else { "" }
+        }
+    if font.len() > 0 { t.call(font, inner) } else { t.tex(inner) }
+}
+
+/// A run's property, from its property element or, as RTF has it, from the run itself.
+priv fn run_prop(x: Xml, n: u32, pr: u32, key: u64) -> Option<str> {
+    let p: u32 = if pr != 0 { x.find(pr, key) } else { 0 }
+    if p == 0 { p = x.find(n, key) }
+    if p == 0 { .None } else { .Some(math_value(x, p)) }
+}
+
+priv fn math_fraction(x: Xml, n: u32, mut t: Tex) {
+    let num = part(x, n, m("num"), .Plain)
+    let den = part(x, n, m("den"), .Plain)
+    let kind = math_prop(x, n, m("fPr"), m("type")) ?? ""
+    if kind == "lin" { t.group(num); t.put("/"); t.group(den) }
+    else if kind == "skw" { t.put("{}^"); t.group(num); t.put("/_"); t.group(den) }
+    else if kind == "noBar" {
+        t.put("{")
+        t.tex(num)
+        t.cmd("\\atop")
+        t.tex(den)
+        t.put("}")
+    }
+    else { t.cmd("\\frac"); t.group(num); t.group(den) }
+}
+
+priv fn math_delimited(x: Xml, n: u32, mut t: Tex) {
+    let beg = math_char(x, n, m("dPr"), m("begChr"), '(')
+    let end = math_char(x, n, m("dPr"), m("endChr"), ')')
+    let sep = math_char(x, n, m("dPr"), m("sepChr"), '|')
+    t.cmd("\\left")
+    t.put(if beg == 0 { "." } else { delimiter(beg) })
+    let c = x.find(n, M_E)
+    let first = true
+    while c != 0 {
+        if !first { if sep != 0 { t.cmd("\\middle"); t.put(delimiter(sep)) } else { t.put(",") } }
+        first = false
+        let inner = Tex {}
+        math_kids(x, c, mut inner, .Plain)
+        t.tex(inner)
+        c = x.find_after(c, n, M_E)
+    }
+    t.cmd("\\right")
+    t.put(if end == 0 { "." } else { delimiter(end) })
+}
+
+priv fn math_nary(x: Xml, n: u32, mut t: Tex) {
+    let pr = m("naryPr")
+    let chr = math_char(x, n, pr, m("chr"), 0x222b)
+    if chr == 0 { chr = 0x222b }
+    let named = false
+    if lookup(SYMBOLS, chr) is .Some(i) && SYMBOLS[i].1.starts_with("\\") { t.cmd(SYMBOLS[i].1); named = true }
+    if !named {
+        t.cmd("\\operatorname*")
+        let inner = Tex {}
+        inner.one(chr)
+        t.group(inner)
+    }
+    let integral = (chr >= 0x222b && chr <= 0x2230) || chr == 0x2a0c
+    let loc = math_prop(x, n, pr, m("limLoc")) ?? ""
+    if loc == "undOvr" && integral { t.cmd("\\limits") }
+    if loc == "subSup" && !integral { t.cmd("\\nolimits") }
+    let hidden = match math_prop(x, n, pr, m("subHide")) { .Some(v) => !is_off(v), .None => false }
+    let sub = part(x, n, M_SUB, .Plain)
+    if !hidden && sub.out.len() > 0 { t.put("_"); t.group(sub) }
+    hidden = match math_prop(x, n, pr, m("supHide")) { .Some(v) => !is_off(v), .None => false }
+    let sup = part(x, n, M_SUP, .Plain)
+    if !hidden && sup.out.len() > 0 { t.put("^"); t.group(sup) }
+    t.group(part(x, n, M_E, .Plain))
+}

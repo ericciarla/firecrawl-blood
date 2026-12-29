@@ -1,0 +1,573 @@
+/// A page as a flat list of its elements and texts, in document order. An element whose end tag is
+/// missing ends where a browser would end it. Nothing recurses, and the work is linear in the page.
+namespace fcb
+
+/// An element or, with `tag` 0, the text `at..after`. Node 0 stands for the document.
+@derive(Copy) priv struct Node {
+    tag: u64 = 0
+    /// Where its start tag is, where the attributes in that tag start and where its content starts.
+    at: u32 = 0
+    attrs: u32 = 0
+    after: u32 = 0
+    /// The first node after it that is not inside it.
+    end: u32 = 0
+    parent: u32 = 0
+    what: u32 = 0
+}
+
+priv struct Tree {
+    nodes: Vec<Node>
+    /// The tags that metadata is read from.
+    notes: Vec<u32> = []
+    /// The pre, code and math elements, and the main elements.
+    codes: Vec<u32> = []
+    mains: Vec<u32> = []
+    title: u32 = 0
+    base: u32 = 0
+    /// Bytes inside noscript elements, when they were not read as part of the page.
+    noscript: u64 = 0
+    /// Whether the page has more nodes than are kept.
+    cut: bool = false
+}
+
+priv const NODES_MAX: u64 = 4_000_000
+/// As deep as browsers go.
+priv const DEPTH_MAX: u64 = 512
+
+priv const W_VOID: u32 = 1
+priv const W_RAW: u32 = 2
+/// Stands on lines of its own.
+priv const W_BLOCK: u32 = 4
+/// The standard's "special" elements: an unmatched end tag inside one ends nothing around it.
+priv const W_SPECIAL: u32 = 8
+priv const W_ENDS_P: u32 = 16
+/// No end tag inside one ends anything around it.
+priv const W_SCOPE: u32 = 32
+/// Bold, links and the like, which may end while a block that started inside them goes on.
+priv const W_FORMAT: u32 = 64
+/// Holds nothing to read.
+priv const W_SKIP: u32 = 128
+/// Ends an svg or math element that it appears in.
+priv const W_BREAKOUT: u32 = 256
+priv const W_IN_HEAD: u32 = 512
+priv const W_HEADING: u32 = 1024
+priv const W_CELL: u32 = 2048
+priv const W_TABLE: u32 = 4096
+priv const W_NOTE: u32 = 8192
+priv const W_CODE: u32 = 16384
+priv const W_LIST: u32 = 32768
+priv const W_ROWS: u32 = 65536
+/// In an svg or math element, where none of the above holds.
+priv const W_FOREIGN: u32 = 131072
+
+/// Names, by their keys, and what each one is marked with.
+priv struct Tags {
+    keys: [u64; 512]
+    what: [u32; 512]
+}
+
+@inline priv fn tag_slot(t: u64) -> u64 { t.wrapping_mul(0x9e3779b97f4a7c15) >> 55 }
+
+priv fn set_tags(mut t: Tags, names: str, what: u32) {
+    for name in names.split(" ") {
+        let x = k(name)
+        let i = tag_slot(x)
+        while t.keys[i] != 0 && t.keys[i] != x { i = (i + 1) & 511 }
+        t.keys[i] = x
+        t.what[i] = t.what[i] | what
+    }
+}
+
+priv fn all_tags() -> Tags {
+    let t = Tags { keys: [0; 512], what: [0; 512] }
+    set_tags(mut t, "br img hr meta link input source track area base col embed param wbr basefont bgsound frame keygen", W_VOID)
+    set_tags(mut t, "script style title textarea noscript iframe xmp noembed noframes", W_RAW | W_SKIP)
+    set_tags(mut t, "head svg canvas object embed select audio video map math button dialog template", W_SKIP)
+    set_tags(mut t, "html head body title script style noscript template meta link base basefont bgsound noframes", W_IN_HEAD)
+    set_tags(mut t, "html body p div section article main header footer aside nav figure figcaption address details summary dl dt dd form fieldset center hgroup caption search menu dir listing legend", W_BLOCK)
+    set_tags(mut t, "h1 h2 h3 h4 h5 h6", W_BLOCK | W_HEADING | W_NOTE)
+    set_tags(mut t, "ul ol", W_BLOCK | W_LIST)
+    set_tags(mut t, "li blockquote pre table hr", W_BLOCK)
+    set_tags(mut t, "table", W_TABLE)
+    set_tags(mut t, "td th", W_BLOCK | W_CELL)
+    set_tags(mut t, "tr", W_BLOCK)
+    set_tags(mut t, "tbody thead tfoot", W_BLOCK | W_ROWS)
+    set_tags(mut t, "address applet area article aside base basefont bgsound blockquote body br button caption center col colgroup dd details dir div dl dt embed fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html iframe img input keygen li link listing main marquee menu meta nav noembed noframes noscript object ol p param plaintext pre script search section select source style summary table tbody td template textarea tfoot th thead title tr track ul wbr xmp", W_SPECIAL)
+    set_tags(mut t, "address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header hgroup main menu nav ol p search section summary ul h1 h2 h3 h4 h5 h6 pre listing form li dd dt plaintext hr xmp table", W_ENDS_P)
+    set_tags(mut t, "applet caption html table td th marquee object template", W_SCOPE)
+    set_tags(mut t, "a b big code em font i nobr s small strike strong tt u form", W_FORMAT)
+    set_tags(mut t, "b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var", W_BREAKOUT)
+    set_tags(mut t, "html meta link", W_NOTE)
+    set_tags(mut t, "pre code math", W_CODE)
+    t
+}
+
+priv const TAGS: Tags = all_tags()
+
+@inline priv fn what_is(t: u64) -> u32 { flags_of(TAGS, t) }
+
+/// The marks of a name on a list, or 0 when it is not on it.
+@inline priv fn flags_of(names: Tags, x: u64) -> u32 {
+    let i = tag_slot(x)
+    while names.keys[i] != x {
+        if names.keys[i] == 0 { return 0 }
+        i = (i + 1) & 511
+    }
+    names.what[i]
+}
+
+/// An element whose end has not come yet.
+@derive(Copy) priv struct Open {
+    tag: u64 = 0
+    what: u32 = 0
+    node: u32 = 0
+    /// How deep the innermost of these is that a start tag here would end, or 0: a paragraph, a list
+    /// item, a term and a link, in 16 bits each.
+    near: u64 = 0
+    /// How deep the innermost table is.
+    table: u32 = 0
+    pre: bool = false
+    /// Whether what is inside it is svg or math.
+    foreign: bool = false
+}
+
+priv const NEAR_P: u64 = 0;
+priv const NEAR_ITEM: u64 = 16;
+priv const NEAR_TERM: u64 = 32;
+priv const NEAR_LINK: u64 = 48;
+
+@inline priv fn near(o: Open, which: u64) -> u64 { (o.near >> which) & 0xffff }
+
+priv struct Builder {
+    t: Tree
+    /// `open[1..=depth]`; the first stands for the document.
+    open: Vec<Open>
+    depth: u64 = 0
+    /// Elements that were too deep to be kept open.
+    deeper: u64 = 0
+    /// Steps left for end tags that look for their element.
+    hunt: u64
+    /// How deep the open head is, or 0; whether the page is past its head; and the first node in the
+    /// open head that belongs in no head.
+    head: u64 = 0
+    past_head: bool = false
+    stray: u32 = 0
+    html: bool = false
+    body: bool = false
+    after_block: bool = true
+    /// Whether noscript elements are read as part of the page.
+    unscripted: bool = false
+}
+
+priv const K_ANNOTATION: u64 = k("annotation-xml");
+priv const K_BUTTON: u64 = k("button");
+priv const K_CAPTION: u64 = k("caption");
+priv const K_COL: u64 = k("col");
+priv const K_COLGROUP: u64 = k("colgroup");
+priv const K_DD: u64 = k("dd");
+priv const K_DESC: u64 = k("desc");
+priv const K_DT: u64 = k("dt");
+priv const K_FOREIGN: u64 = k("foreignobject");
+priv const K_NOSCRIPT: u64 = k("noscript");
+priv const K_OPTGROUP: u64 = k("optgroup");
+priv const K_OPTION: u64 = k("option");
+priv const K_SELECT: u64 = k("select");
+priv const K_SVG: u64 = k("svg");
+priv const K_TEMPLATE: u64 = k("template");
+
+/// How `tag` stands inside `up`, at `depth`.
+@inline priv fn opened(up: Open, depth: u64, node: u32, tag: u64, what: u32) -> Open {
+    let foreign = tag == K_SVG || tag == K_MATH || (up.foreign && tag != K_FOREIGN && tag != K_DESC && tag != K_TITLE && tag != K_ANNOTATION)
+    let table = if up.foreign { 0u32 } else { up.table }
+    if tag == K_DIV || what & (W_SPECIAL | W_SCOPE | W_FORMAT) == 0 { return Open { tag, what, node, near: up.near, table, pre: up.pre, foreign } }
+    let all = up.near
+    if what & W_SCOPE != 0 { all = all & 0x0000_ffff_ffff_0000 }
+    if what & W_SPECIAL != 0 && tag != K_P && tag != K_ADDRESS { all = all & 0xffff_0000_0000_ffff }
+    if tag == K_P { all = (all & ~0xffffu64) | depth }
+    else if tag == K_LI { all = all | (depth << NEAR_ITEM) }
+    else if tag == K_A { all = (all & 0xffff_ffff_ffff) | (depth << NEAR_LINK) }
+    else if tag == K_DD || tag == K_DT { all = all | (depth << NEAR_TERM) }
+    else if tag == K_BUTTON { all = all & ~0xffffu64 }
+    else if tag == K_TABLE { table = depth.to_u32() }
+    else if tag == K_TEMPLATE { table = 0 }
+    Open { tag, what, node, near: all, table, pre: up.pre || tag == K_PRE, foreign }
+}
+
+priv const K_ADDRESS: u64 = k("address");
+
+priv fn add(mut b: Builder, node: Node) -> u32 {
+    let i = b.t.nodes.len().to_u32()
+    b.t.nodes.push(Node { end: i + 1, parent: b.open[b.depth].node, ..node })
+    i
+}
+
+/// Ends the open elements deeper than `to`.
+priv fn leave(mut b: Builder, to: u64) {
+    let n = b.t.nodes.len().to_u32()
+    while b.depth > to {
+        let x = b.open[b.depth].node.to_u64()
+        b.t.nodes[x].end = n
+        b.depth -= 1
+    }
+}
+
+/// Ends the open element at `d` alone; what is open inside it goes on.
+priv fn drop_open(mut b: Builder, d: u64) {
+    let x = b.open[d].node.to_u64()
+    b.t.nodes[x].end = b.t.nodes.len().to_u32()
+    b.depth -= 1
+    for i in d..=b.depth {
+        let o = b.open[i + 1]
+        b.open[i] = opened(b.open[i - 1], i, o.node, o.tag, o.what)
+    }
+}
+
+/// Ends the bold, link or form at `d`: with all that is open inside it, unless a block is.
+priv fn end_format(mut b: Builder, d: u64) {
+    let i = b.depth
+    while i > d {
+        if b.open[i].what & W_SPECIAL != 0 { drop_open(mut b, d); return }
+        i -= 1
+    }
+    leave(mut b, d - 1)
+}
+
+/// How deep the innermost open `tag` is, or 0 when an element with a mark in `wall` comes first.
+priv fn find_open(mut b: Builder, tag: u64, wall: u32) -> u64 {
+    let d = b.depth
+    while d > 0 && b.hunt > 0 {
+        let o = b.open[d]
+        if o.tag == tag { return d }
+        if o.what & wall != 0 { return 0 }
+        b.hunt -= 1
+        d -= 1
+    }
+    0
+}
+
+/// Ends the open head before the first node that does not belong in it.
+priv fn end_head(mut b: Builder) {
+    let d = b.head
+    if d > 0 {
+        let x = b.open[d].node
+        if b.stray == 0 { leave(mut b, d - 1) } else {
+            drop_open(mut b, d)
+            let up = b.t.nodes[x.to_u64()].parent
+            b.t.nodes[x.to_u64()].end = b.stray
+            for i in b.stray.to_u64()..b.t.nodes.len() { if b.t.nodes[i].parent == x { b.t.nodes[i].parent = up } }
+        }
+    }
+    b.head = 0
+    b.past_head = true
+}
+
+/// Opens a row, a cell or another part of a table where it belongs. Outside a table a browser
+/// ignores these tags.
+priv fn table_part(mut b: Builder, node: Node) {
+    let t = b.open[b.depth].table.to_u64()
+    if t == 0 { return }
+    if node.tag == K_COL || node.tag == K_COLGROUP { leave(mut b, t); return }
+    let rows = t
+    if (node.tag == K_TR || node.what & W_CELL != 0) && b.depth > t && b.open[t + 1].what & W_ROWS != 0 { rows = t + 1 }
+    if node.what & W_CELL == 0 { leave(mut b, rows) }
+    else if b.depth > rows && b.open[rows + 1].tag == K_TR { leave(mut b, rows + 1) }
+    else {
+        leave(mut b, rows)
+        enter(mut b, Node { tag: K_TR, at: node.at, attrs: node.at, after: node.at, what: what_is(K_TR) })
+    }
+    enter(mut b, node)
+}
+
+priv fn enter(mut b: Builder, node: Node) {
+    let i = add(mut b, node)
+    if b.depth >= DEPTH_MAX { b.deeper += 1; return }
+    b.depth += 1
+    let d = b.depth
+    let o = opened(b.open[d - 1], d, i, node.tag, node.what)
+    if d < b.open.len() { b.open[d] = o } else { b.open.push(o) }
+}
+
+/// Ends what the start tag of `node` ends, by the standard's rules.
+priv fn make_way(mut b: Builder, node: Node) {
+    let tag = node.tag
+    let o = b.open[b.depth]
+    if tag == K_LI && near(o, NEAR_ITEM) > 0 { leave(mut b, near(o, NEAR_ITEM) - 1) }
+    else if (tag == K_DD || tag == K_DT) && near(o, NEAR_TERM) > 0 { leave(mut b, near(o, NEAR_TERM) - 1) }
+    else if tag == K_TABLE && (o.what & (W_TABLE | W_ROWS) != 0 || o.tag == K_TR) && o.table > 0 { leave(mut b, o.table.to_u64() - 1) }
+    if node.what & W_ENDS_P != 0 { let p = near(b.open[b.depth], NEAR_P); if p > 0 { leave(mut b, p - 1) } }
+    if node.what & W_HEADING != 0 && b.open[b.depth].what & W_HEADING != 0 { let d = b.depth; leave(mut b, d - 1) }
+    if tag == K_A { let d = near(b.open[b.depth], NEAR_LINK); if d > 0 { end_format(mut b, d) } }
+    if (tag == K_OPTION || tag == K_OPTGROUP) && o.tag == K_OPTION { let d = b.depth; leave(mut b, d - 1) }
+    if tag == K_BUTTON {
+        let d = find_open(mut b, tag, W_SCOPE)
+        if d > 0 { leave(mut b, d - 1) }
+    }
+}
+
+/// Takes in a start tag that is not raw text.
+priv fn start_tag(mut b: Builder, node: Node, closed: bool) {
+    let what = node.what
+    if b.open[b.depth].foreign {
+        if what & W_BREAKOUT == 0 {
+            let x = Node { what: W_FOREIGN, ..node }
+            if closed { let _ = add(mut b, x) } else { enter(mut b, x) }
+            return
+        }
+        let d = b.depth
+        while d > 0 && b.open[d].foreign { d -= 1 }
+        leave(mut b, d)
+    }
+    if node.tag == K_HTML {
+        if b.html { return }
+        b.html = true
+    } else if node.tag == K_HEAD {
+        // Inside anything but html it is a stray tag, as in browsers.
+        if b.past_head || b.head > 0 || b.depth > 1 || (b.depth == 1 && b.open[1].tag != K_HTML) { return }
+        enter(mut b, node)
+        b.head = b.depth
+        return
+    } else if node.tag == K_BODY {
+        end_head(mut b)
+        if b.body { return }
+        b.body = true
+    } else if b.head > 0 && b.stray == 0 && what & W_IN_HEAD == 0 { b.stray = b.t.nodes.len().to_u32() }
+    if what & (W_CELL | W_ROWS) != 0 || node.tag == K_TR || node.tag == K_CAPTION || node.tag == K_COL || node.tag == K_COLGROUP {
+        table_part(mut b, node)
+        return
+    }
+    if node.tag == K_SELECT {
+        // One inside another only ends it.
+        let d = find_open(mut b, K_SELECT, W_SCOPE)
+        if d > 0 { leave(mut b, d - 1); return }
+    }
+    if what & (W_SPECIAL | W_FORMAT) != 0 || node.tag == K_OPTION || node.tag == K_OPTGROUP { make_way(mut b, node) }
+    if what & W_VOID != 0 || (closed && (node.tag == K_SVG || node.tag == K_MATH)) { let _ = add(mut b, node) } else { enter(mut b, node) }
+}
+
+priv fn end_tag(mut b: Builder, tag: u64, what: u32, at: u32) {
+    if tag == K_HTML || tag == K_BODY { return }
+    if tag == K_HEAD {
+        if b.head > 0 { let d = b.head; leave(mut b, d - 1); b.head = 0 }
+        b.past_head = true
+        return
+    }
+    if b.deeper > 0 { b.deeper -= 1; return }
+    let o = b.open[b.depth]
+    if o.tag == tag { let d = b.depth; leave(mut b, d - 1); return }
+    if tag == K_P || tag == K_BR {
+        if tag == K_P && near(o, NEAR_P) > 0 { leave(mut b, near(o, NEAR_P) - 1) } else { let _ = add(mut b, Node { tag, at, attrs: at, after: at, what }) }
+        return
+    }
+    if what & W_VOID != 0 || b.depth == 0 { return }
+    if o.foreign {
+        let d = b.depth
+        while d > 0 && (b.open[d].what & W_FOREIGN != 0 || b.open[d].foreign) && b.hunt > 0 {
+            if b.open[d].tag == tag { leave(mut b, d - 1); return }
+            b.hunt -= 1
+            d -= 1
+        }
+    }
+    if what & W_HEADING != 0 {
+        let d = b.depth
+        while d > 0 && b.open[d].what & (W_HEADING | W_SCOPE) == 0 && b.hunt > 0 { b.hunt -= 1; d -= 1 }
+        if d > 0 && b.open[d].what & W_HEADING != 0 { leave(mut b, d - 1) }
+        return
+    }
+    let wall = if what & W_FORMAT != 0 { W_SCOPE }
+        else if tag == K_LI { W_SCOPE | W_LIST }
+        else if what & (W_CELL | W_ROWS | W_TABLE) != 0 || tag == K_TR || tag == K_CAPTION { W_TABLE }
+        else if what & W_SPECIAL != 0 { W_SCOPE }
+        else { W_SPECIAL }
+    let d = find_open(mut b, tag, wall)
+    if d == 0 { return }
+    if what & W_FORMAT != 0 { end_format(mut b, d) } else { leave(mut b, d - 1) }
+}
+
+priv fn add_text(mut b: Builder, h: [u8], s: u64, e: u64) {
+    let i = s
+    while i < e && is_ws(h[i]) { i += 1 }
+    let o = b.open[b.depth]
+    if i == e {
+        // Blanks next to a block make no difference.
+        if b.after_block && !o.pre { return }
+    } else {
+        b.after_block = false
+        if b.head > 0 && b.stray == 0 { b.stray = b.t.nodes.len().to_u32() }
+    }
+    let _ = add(mut b, Node { at: s.to_u32(), after: e.to_u32() })
+}
+
+/// The end of the start tag whose attributes start at `a`: where its `>` is, or the end of the page.
+/// A quote opens a value only after "=". Anywhere else it is a stray character.
+priv fn start_tag_end(h: [u8], a: u64) -> u64 {
+    let n = h.len
+    if a < n && h[a] == '>' { return a }
+    // Where the text after the last value starts, and the quote around the one that is open.
+    let from = a
+    let quote: u8 = 0
+    let at = a
+    while at + 32 <= n {
+        let v = std.simd.u8x32.load_slice(h, at)
+        let twos = (v == std.simd.u8x32.splat('"')).bitmask()
+        let ones = (v == std.simd.u8x32.splat('\'')).bitmask()
+        let ends = (v == std.simd.u8x32.splat('>')).bitmask()
+        let left: u32 = 0xffff_ffff
+        while true {
+            let hits = left & (if quote == 0 { twos | ones | ends } else if quote == '"' { twos } else { ones })
+            if hits == 0 { break }
+            let bit = hits & (0u32).wrapping_sub(hits)
+            let i = at + hits.trailing_zeros().to_u64()
+            left = left & ~(bit | (bit - 1))
+            if quote != 0 { quote = 0; from = i + 1; continue }
+            if h[i] == '>' { return i }
+            let p = i - 1
+            while p > a && is_ws(h[p]) { p -= 1 }
+            if h[p] == '=' { quote = h[i] }
+        }
+        at += 32
+    }
+    last_tag_end(h, a, from)
+}
+
+/// The same near the end of the page, from `from` on.
+priv fn last_tag_end(h: [u8], a: u64, from: u64) -> u64 {
+    let n = h.len
+    let i = from
+    while i < n && h[i] != '>' {
+        i = std.bytes.find_byte3(h, i, n, '>', '"', '\'')
+        if i >= n || h[i] == '>' { break }
+        let p = i - 1
+        while p > a && is_ws(h[p]) { p -= 1 }
+        if h[p] == '=' { i = std.bytes.find_byte(h, i + 1, n, h[i]) }
+        if i < n { i += 1 }
+    }
+    i
+}
+
+/// Takes in one tag or comment starting at `<` and returns the index after it.
+priv fn on_markup(mut b: Builder, h: [u8], at: u64) -> u64 {
+    let n = h.len
+    let b1 = h[at + 1]
+    if b1 == '!' && at + 4 <= n && h[at + 2] == '-' && h[at + 3] == '-' {
+        if at + 4 < n && h[at + 4] == '>' { return at + 5 }
+        let e = std.bytes.find(h, at + 4, n, "-->")
+        return if e >= n { n } else { e + 3 }
+    }
+    if b1 == '!' || b1 == '?' {
+        let data = b1 == '!' && b.open[b.depth].foreign && std.bytes.starts_with(h[at..], "<![CDATA[")
+        let e = if data { std.bytes.find(h, at, n, "]]>") } else { std.bytes.find_byte(h, at, n, '>') }
+        return if e >= n { n } else if data { e + 3 } else { e + 1 }
+    }
+    let closing = b1 == '/'
+    let s = if closing { at + 2 } else { at + 1 }
+    let i = s
+    while i < n && is_name_byte(h[i]) { i += 1 }
+    let tag = key(h, s, i)
+    let what = what_is(tag)
+    if closing {
+        if i > s { end_tag(mut b, tag, what, at.to_u32()) }
+        if what & W_BLOCK != 0 { b.after_block = true }
+        let e = if i < n && h[i] == '>' { i } else { std.bytes.find_byte(h, i, n, '>') }
+        return if e >= n { n } else { e + 1 }
+    }
+    let end = start_tag_end(h, i)
+    // A page cut off inside a tag.
+    if end >= n { return n }
+    let after = end + 1
+    let node = Node { tag, at: at.to_u32(), attrs: i.to_u32(), after: after.to_u32(), what }
+    if what & W_RAW != 0 && !b.open[b.depth].foreign {
+        if tag == K_NOSCRIPT && b.unscripted {
+            node.what = 0
+            start_tag(mut b, node, false)
+            return after
+        }
+        return raw_text(mut b, h, node, i - s)
+    }
+    start_tag(mut b, node, end > i && h[end - 1] == '/')
+    if what & W_BLOCK != 0 { b.after_block = true }
+    if what & (W_NOTE | W_CODE) != 0 || tag == K_BASE || tag == K_MAIN { note(mut b, h, tag, at.to_u32()) }
+    after
+}
+
+/// Puts the node that was just added on the list it belongs on.
+priv fn note(mut b: Builder, h: [u8], tag: u64, at: u32) {
+    let i = b.t.nodes.len() - 1
+    let x = b.t.nodes[i]
+    if x.tag != tag || x.at != at || x.what & W_FOREIGN != 0 { return }
+    if x.what & W_CODE != 0 { b.t.codes.push(i.to_u32()) }
+    else if tag == K_MAIN { b.t.mains.push(i.to_u32()) }
+    else if tag == K_BASE { if b.t.base == 0 && node_attr(h, x, K_HREF).on { b.t.base = i.to_u32() } }
+    else if b.t.notes.len() < NOTES_MAX { b.t.notes.push(i.to_u32()) }
+}
+
+priv const K_HREF: u64 = k("href");
+priv const NOTES_MAX: u64 = 8000
+
+/// An element whose content is text whatever it looks like. Its text is its only child.
+priv fn raw_text(mut b: Builder, h: [u8], node: Node, name_len: u64) -> u64 {
+    let n = h.len
+    let from = node.after.to_u64()
+    if b.head > 0 && b.stray == 0 && node.what & W_IN_HEAD == 0 { b.stray = b.t.nodes.len().to_u32() }
+    let i = add(mut b, node)
+    let to = raw_end(h, node.tag, name_len, from)
+    if to > from {
+        b.t.nodes[i.to_u64()].end = i + 2
+        b.t.nodes.push(Node { at: node.after, after: to.to_u32(), end: i + 2, parent: i })
+    }
+    if node.tag == K_TITLE && b.t.title == 0 { b.t.title = i }
+    if node.tag == K_NOSCRIPT { b.t.noscript += to - from }
+    if node.tag == K_SCRIPT && b.t.notes.len() < NOTES_MAX && std.bytes.find(h, node.attrs.to_u64(), from, "ld+json") < from { b.t.notes.push(i) }
+    if to >= n { return n }
+    let e = std.bytes.find_byte(h, to, n, '>')
+    if e >= n { n } else { e + 1 }
+}
+
+/// Reads a page. With `unscripted`, noscript elements are read as part of it.
+priv fn read_page(html: str, unscripted: bool) -> Tree {
+    let h: [u8] = html
+    let n = h.len
+    let nodes: Vec<Node> = Vec.with_capacity<Node>(n / 128 + 64)
+    nodes.push(Node { end: 1 })
+    let b = Builder { t: Tree { nodes }, open: [Open {}], hunt: n * 4 + 100_000, unscripted }
+    let i: u64 = 0
+    let text_start: u64 = 0
+    while i < n {
+        i = find_near(h, i, n, '<')
+        if i + 1 >= n { break }
+        let nb = h[i + 1]
+        if is_alpha(nb) || nb == '/' || nb == '!' || nb == '?' {
+            if i > text_start { add_text(mut b, h, text_start, i) }
+            if b.t.nodes.len() >= NODES_MAX { b.t.cut = true; break }
+            i = on_markup(mut b, h, i)
+            text_start = i
+        } else {
+            i += 1
+        }
+    }
+    if n > text_start && !b.t.cut { add_text(mut b, h, text_start, n) }
+    if b.head > 0 { end_head(mut b) }
+    leave(mut b, 0)
+    b.t.nodes[0].end = b.t.nodes.len().to_u32()
+    std.mem.replace<Tree>(mut b.t, Tree { nodes: [] })
+}
+
+/// Whether one of the nodes in `list`, which is in order, is inside `i`.
+priv fn holds(t: Tree, list: Vec<u32>, i: u64) -> bool { first_inside(t, list, i).1 > 0 }
+
+/// Where in `list` the first node inside `i` is, and how many are inside: 0, 1, or 2 for more.
+priv fn first_inside(t: Tree, list: Vec<u32>, i: u64) -> (u64, u64) {
+    let end = t.nodes[i].end
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid].to_u64() <= i { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == list.len() || list[lo] >= end { (lo, 0) } else if lo + 1 == list.len() || list[lo + 1] >= end { (lo, 1) } else { (lo, 2) }
+}
+
+/// The value of an attribute, given the key of its name.
+priv fn node_attr(h: [u8], x: Node, name: u64) -> Span {
+    if x.after.to_u64() <= x.attrs.to_u64() + 1 { return Span {} }
+    attr(h, x.attrs.to_u64(), x.after.to_u64() - 1, name)
+}

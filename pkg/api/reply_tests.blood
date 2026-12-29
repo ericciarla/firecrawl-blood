@@ -1,0 +1,35 @@
+namespace fcb.api
+
+test "a document has what was filled in, and the members the API writes itself" {
+    let p = Page { url: "https://e.com/b", content_type: "text/html", source: "local", markdown: .Some("# Hi \"there\"\n"), links: .Some(["https://e.com/c"]), warnings: ["First."] }
+    p.metadata.text("title", "Hi")
+    p.extra.text("screenshot", "data:")
+    let spec = ScrapeSpec { warnings: ["Second."] }
+    assert document("https://e.com/a", spec, p) == "{\"markdown\":\"# Hi \\\"there\\\"\\n\",\"links\":[\"https://e.com/c\"],\"screenshot\":\"data:\",\"warning\":\"First. Second.\",\"metadata\":{\"title\":\"Hi\",\"sourceURL\":\"https://e.com/a\",\"url\":\"https://e.com/b\",\"statusCode\":200,\"contentType\":\"text/html\",\"engine\":\"local-fetch\",\"creditsUsed\":0},\"source\":\"local\"}"
+    assert document("https://e.com/a", ScrapeSpec {}, Page {}) == "{\"metadata\":{\"sourceURL\":\"https://e.com/a\",\"url\":\"https://e.com/a\",\"statusCode\":200,\"engine\":\"local-fetch\",\"creditsUsed\":0}}"
+}
+
+test "a document that is JSON already keeps its own warning" {
+    let spec = ScrapeSpec { warnings: ["Ours."] }
+    assert scrape_reply("https://e.com/", spec, .Document { json: "{\"markdown\":\"x\",\"warning\":\"Theirs.\"}" }).body == "{\"success\":true,\"data\":{\"markdown\":\"x\",\"warning\":\"Theirs. Ours.\"}}"
+    assert scrape_reply("https://e.com/", ScrapeSpec {}, .Document { json: "{\"a\":1}" }).body == "{\"success\":true,\"data\":{\"a\":1}}"
+}
+
+test "faults carry their status" {
+    let r = scrape_reply("https://e.com/", ScrapeSpec {}, .Failed(Fault { code: "SCRAPE_TIMEOUT", error: "The scrape timed out." }))
+    assert r.status == 408 && r.body == "{\"success\":false,\"code\":\"SCRAPE_TIMEOUT\",\"error\":\"The scrape timed out.\"}"
+    assert status_of("SOMETHING_ELSE") == 502
+}
+
+test "a map's reply" {
+    assert map_reply([], []).body == "{\"success\":true,\"links\":[]}"
+    assert map_reply(["https://a/", "https://b/"], ["Note."]).body == "{\"success\":true,\"links\":[{\"url\":\"https://a/\"},{\"url\":\"https://b/\"}],\"warning\":\"Note.\"}"
+}
+
+test "every reply is JSON, whatever a page wrote" {
+    let p = Page { markdown: .Some("\u{0}\u{1f}\u{7f}\u{2028}é\\\"") }
+    p.metadata.text("a\"b\\", "\n")
+    let v = std.json.Value.parse(scrape_reply("https://e.com/", ScrapeSpec {}, .Page(p)).body)?
+    assert (v.get("data")?.get("markdown")?.as_str() ?? "") == "\u{0}\u{1f}\u{7f}\u{2028}é\\\""
+    assert (v.get("data")?.get("metadata")?.get("a\"b\\")?.as_str() ?? "") == "\n"
+}

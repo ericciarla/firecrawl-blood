@@ -1,0 +1,235 @@
+/// `officefuzz STATE SEED CASES FILE...`: converts damaged versions of real documents. Archives
+/// are unpacked first and packed again without compression, so that the damage is in the XML and
+/// not in the deflate stream.
+///
+/// Every case follows from the seed and its number alone. STATE names the case that is running,
+/// so after a crash it says which one it was: `officefuzz STATE SEED NUMBER+1 FILE...` with
+/// `FUZZ_FROM=NUMBER` runs only that one, and `FUZZ_SAVE=PATH` writes its input to a file.
+namespace fcb.officetool.fuzz
+
+struct Part { name: str, body: Vec<u8> }
+
+struct Source { path: str, plain: Vec<u8> = [], parts: Vec<Part> = [] }
+
+fn at16(d: [u8], i: u64) -> u64 { if i + 2 <= d.len() { d[i].to_u64() | (d[i + 1].to_u64() << 8) } else { 0 } }
+
+fn at32(d: [u8], i: u64) -> u64 { at16(d, i) | (at16(d, i + 2) << 16) }
+
+/// The parts of an archive, unpacked. Pictures and fonts are left empty.
+fn unpack(d: [u8]) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let i: u64 = 0
+    let end = d.len()
+    let e = if end > 22 { end - 22 } else { 0 }
+    while e > 0 && at32(d, e) != 0x06054b50 { e -= 1 }
+    i = at32(d, e + 16)
+    while i + 46 <= end && at32(d, i) == 0x02014b50 {
+        let n = at16(d, i + 28)
+        let next = i + 46 + n + at16(d, i + 30) + at16(d, i + 32)
+        if next > end { break }
+        let name = std.text.from_utf8_lossy(d[(i + 46)..(i + 46 + n)])
+        let local = at32(d, i + 42)
+        let from = local + 30 + at16(d, local + 26) + at16(d, local + 28)
+        let to = from + at32(d, i + 20)
+        let body: Vec<u8> = []
+        if to <= end && !name.contains("media/") && !name.contains("Pictures/") && !name.contains("fonts/") {
+            if at16(d, i + 10) == 0 { body.push_bytes(d[from..to]) }
+            else { std.compress.deflate.inflate_into(d[from..to], std.compress.deflate.Options { max_out: 4_000_000 }, mut body) ?? 0 }
+        }
+        out.push(Part { name, body })
+        i = next
+    }
+    out
+}
+
+fn put(mut o: Vec<u8>, v: u64, bytes: u64) { for k in 0..bytes { o.push(if k < 8 { (v >> (8 * k).to_u32()).to_u8() } else { 0 }) } }
+
+/// An archive of these parts, stored, without checksums.
+fn pack(parts: Vec<Part>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let dir: Vec<u8> = []
+    for p in parts {
+        let name: [u8] = p.name
+        let at = o.len()
+        let n = p.body.len()
+        put(mut o, 0x04034b50, 4); put(mut o, 20, 2); put(mut o, 0, 2); put(mut o, 0, 2); put(mut o, 0, 4); put(mut o, 0, 4)
+        put(mut o, n, 4); put(mut o, n, 4); put(mut o, name.len(), 2); put(mut o, 0, 2)
+        o.push_bytes(name)
+        o.push_bytes(p.body)
+        put(mut dir, 0x02014b50, 4); put(mut dir, 20, 2); put(mut dir, 20, 2); put(mut dir, 0, 4); put(mut dir, 0, 4); put(mut dir, 0, 4)
+        put(mut dir, n, 4); put(mut dir, n, 4); put(mut dir, name.len(), 2); put(mut dir, 0, 12); put(mut dir, at, 4)
+        dir.push_bytes(name)
+    }
+    let start = o.len()
+    o.push_bytes(dir)
+    put(mut o, 0x06054b50, 4); put(mut o, 0, 4); put(mut o, parts.len(), 2); put(mut o, parts.len(), 2)
+    put(mut o, dir.len(), 4); put(mut o, start, 4); put(mut o, 0, 2)
+    o
+}
+
+const NUMBERS: [str; 14] = ["0", "-1", "1", "2", "65535", "65536", "1048576", "1048577", "2147483647", "-2147483648", "4294967295", "9223372036854775808", "99999999999999999999999", "1e308"]
+
+/// Sizes and places that a binary format may get wrong; the file's own length joins them.
+const EDGES: [u64; 14] = [0, 1, 2, 0x7f, 0x80, 0xff, 0x100, 0x7fff, 0x8000, 0xffff, 0x10000, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff]
+
+/// The markup or number around a place: `<...>`, or a run of digits.
+fn token(d: [u8], at: u64, open: u8, close: u8) -> (u64, u64) {
+    let a = at
+    while a > 0 && d[a] != open && at - a < 400 { a -= 1 }
+    let b = at
+    while b < d.len() && d[b] != close && b - at < 400 { b += 1 }
+    (a, std.num.min(b + 1, d.len()))
+}
+
+/// Damages `d` in one way or a few.
+fn damage(mut r: std.rand.Rng, mut d: Vec<u8>, other: [u8], text: bool) {
+    let times = 1 + r.below(4) * r.below(4)
+    for _ in 0..times {
+        let n = d.len()
+        if n < 8 { return }
+        let at = r.below(n - 4)
+        let how = r.below(if text { 14 } else { 11 })
+        if how == 0 { d[at] = d[at] ^ (1u8 << r.below(8).to_u8()) }
+        else if how == 1 { d[at] = r.below(256).to_u8() }
+        else if how == 2 { for k in 0..4 { d[at + k] = 0xff } }
+        else if how == 3 { for k in 0..4 { d[at + k] = 0 } }
+        else if how == 4 { let v = r.below(64); d[at] = v.to_u8(); d[at + 1] = 0 }
+        else if how == 5 { let v = d[r.below(n)]; for k in 0..std.num.min(1 + r.below(8), n - at) { d[at + k] = v } }
+        else if how == 6 {
+            // Cut, take out or repeat a stretch.
+            let len = std.num.min(r.below(1 << r.below(14)), n - at)
+            let v: Vec<u8> = []
+            let what = r.below(3)
+            v.push_bytes(d.view_of()[..at])
+            if what > 0 {
+                let times = if what == 2 { 1 + r.below(1 << r.below(9)) } else { 0 }
+                if times * len < 2_000_000 { for _ in 0..times { v.push_bytes(d.view_of()[at..at + len]) } }
+                v.push_bytes(d.view_of()[at + len..])
+            }
+            d = v
+        }
+        else if how == 7 && other.len() > 8 {
+            // A stretch of another file in place of what is here.
+            let from = r.below(other.len() - 4)
+            let len = std.num.min(std.num.min(r.below(600), n - at), other.len() - from)
+            for k in 0..len { d[at + k] = other[from + k] }
+        }
+        else if how == 8 { let from = r.below(n - 4); for k in 0..4 { let x = d[from + k]; d[at + k] = x } }
+        else if how >= 9 && !text {
+            // Several numbers of a structure at once.
+            for _ in 0..1 + r.below(6) {
+                let p = std.num.min((at & ~1u64) + r.below(64) * 2, n - 4)
+                let k = r.below(18)
+                let v = if k < 14 { EDGES[k] } else { n >> (k - 14).to_u32() }
+                for j in 0..(if r.below(2) == 0 { 2u64 } else { 4u64 }) { d[p + j] = (v >> (8 * j).to_u32()).to_u8() }
+            }
+        }
+        else if how >= 9 {
+            let (open, close): (u8, u8) = if d[0] == '{' { ('{', '}') } else { ('<', '>') }
+            let (a, b) = token(d, at, open, close)
+            let piece: Vec<u8> = []
+            piece.push_bytes(d.view_of()[a..b])
+            let v: Vec<u8> = []
+            if how == 9 { v.push_bytes(d.view_of()[..a]); v.push_bytes(d.view_of()[b..]) }
+            else if how == 10 { v.push_bytes(d.view_of()[..b]); v.push_bytes(piece); v.push_bytes(d.view_of()[b..]) }
+            else if how == 11 { let k = token(d, r.below(n - 4), open, close).1; v.push_bytes(d.view_of()[..k]); v.push_bytes(piece); v.push_bytes(d.view_of()[k..]) }
+            else if how == 12 {
+                // Deep nesting.
+                let many = 1 << r.below(13)
+                if many * piece.len() > 1_000_000 { continue }
+                v.push_bytes(d.view_of()[..b])
+                for _ in 0..many { v.push_bytes(piece) }
+                v.push_bytes(d.view_of()[b..])
+            } else {
+                let x = at
+                while x < n && !(d[x] >= '0' && d[x] <= '9') { x += 1 }
+                let y = x
+                while y < n && d[y] >= '0' && d[y] <= '9' { y += 1 }
+                v.push_bytes(d.view_of()[..x])
+                let s: [u8] = NUMBERS[r.below(14)]
+                v.push_bytes(s)
+                v.push_bytes(d.view_of()[y..])
+            }
+            d = v
+        }
+    }
+}
+
+fn is_text(d: [u8]) -> bool { d.len() > 0 && (d[0] == '<' || d[0] == '{' || d[0] == 0xef) }
+
+/// The input of case `n`.
+fn input(sources: Vec<Source>, seed: u64, n: u64) -> (Vec<u8>, u64) {
+    let r = std.rand.seeded(std.rand.splitmix_word(seed, n))
+    let i = r.below(sources.len())
+    let j = r.below(sources.len())
+    if sources[i].parts.len() == 0 {
+        let d = sources[i].plain.clone()
+        damage(mut r, mut d, sources[j].plain, is_text(sources[i].plain))
+        return (d, i)
+    }
+    let parts: Vec<Part> = []
+    for p in sources[i].parts { parts.push(Part { name: p.name.clone(), body: p.body.clone() }) }
+    for _ in 0..1 + r.below(3) {
+        let k = r.below(parts.len())
+        let text = is_text(parts[k].body)
+        let none: Vec<u8> = []
+        let other = if sources[j].parts.len() > 0 { sources[j].parts[r.below(sources[j].parts.len())].body.clone() } else { none }
+        damage(mut r, mut parts[k].body, other, text)
+        if r.below(40) == 0 { let _ = parts.remove(r.below(parts.len())) ?? Part { name: "", body: [] } }
+        if parts.len() == 0 { break }
+    }
+    let d = pack(parts)
+    if r.below(20) == 0 { damage(mut r, mut d, sources[j].plain, false) }
+    (d, i)
+}
+
+fn bytes_of(s: str) -> Vec<u8> { let out: Vec<u8> = []; out.push_bytes(s); out }
+
+fn peak_kb() -> u64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    let i = (s.find("VmHWM:") ?? s.len()) + 6
+    let n: u64 = 0
+    while i < s.len() && s.byte(i) != '\n' {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() }
+        i += 1
+    }
+    n
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 4 { std.sys.Stdio.eprintln("officefuzz STATE SEED CASES FILE..."); return 2 }
+    let seed = std.text.parse_u64(args[1]) ?? 1
+    let cases = std.text.parse_u64(args[2]) ?? 1000
+    let from = std.text.parse_u64(std.os.env("FUZZ_FROM") ?? "0") ?? 0
+    let save = std.os.env("FUZZ_SAVE") ?? ""
+    let sources: Vec<Source> = []
+    for i in 3..args.len() {
+        let d = std.sys.Fs.read(args[i]) ?? continue
+        let parts = if d.len() > 4 && d[0] == 'P' && d[1] == 'K' { unpack(d) } else { [] }
+        sources.push(Source { path: args[i].clone(), plain: if parts.len() > 0 { [] } else { d }, parts })
+    }
+    if sources.len() == 0 { return 2 }
+    let (done, refused, slowest, most) = (0u64, 0u64, 0u64, 0u64)
+    for n in from..cases {
+        let (d, i) = input(sources, seed, n)
+        if save.len() > 0 { std.sys.Fs.write(save, d) ?? () }
+        std.sys.Fs.write(args[0], bytes_of("$n ${sources[i].path}\n")) ?? ()
+        std.sys.Fs.write("/proc/self/clear_refs", bytes_of("5")) ?? ()
+        let before = peak_kb()
+        let t = std.perf.now_ns()
+        match fcb.office.convert(d, "", "", fcb.doc.Limits { deadline_ns: t + 5_000_000_000 }) {
+            .Done(_) => done += 1,
+            .Refused { .. } => refused += 1,
+        }
+        let ms = (std.perf.now_ns() - t) / 1_000_000
+        let kb = peak_kb().saturating_sub(before)
+        // What a document of this size may take: a second and 200 bytes for each of its own.
+        if ms > 1000 + d.len() / 20_000 || kb > 65_536 + d.len() / 5 { std.sys.Stdio.write_out("case $n: $ms ms, $kb KB for ${d.len()} bytes, ${sources[i].path}\n") ?? () }
+        slowest = std.num.max(slowest, ms)
+        most = std.num.max(most, kb)
+    }
+    std.sys.Stdio.write_out("seed $seed: $done converted, $refused refused, slowest $slowest ms, most memory $most KB\n") ?? ()
+    0
+}

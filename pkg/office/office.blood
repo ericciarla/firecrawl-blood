@@ -1,0 +1,237 @@
+/// The front door: finds out what a file is, reads it, and says what is missing.
+namespace fcb.office
+
+@derive(Copy, Eq)
+pub enum Format {
+    Docx, Pptx, Xlsx, Odt, Ods, Odp, Epub, Rtf, Doc, Xls, Ppt
+    /// An OOXML document that needs a password, which hides what kind it is.
+    Locked
+}
+
+pub fn Format.name(f: Format) -> str {
+    match f {
+        .Docx => "docx", .Pptx => "pptx", .Xlsx => "xlsx", .Odt => "odt", .Ods => "ods", .Odp => "odp"
+        .Epub => "epub", .Rtf => "rtf", .Doc => "doc", .Xls => "xls", .Ppt => "ppt", .Locked => "encrypted"
+    }
+}
+
+/// What a reader hands back.
+struct Reading {
+    out: std.bytes.Bytes
+    facts: Facts = Facts {}
+    pages: u64 = 0
+    warnings: Vec<str> = []
+}
+
+/// Converts a document to Markdown. The bytes say what it is; `mime` (in lower case, without
+/// parameters) and `ext` (without its dot) only count when they don't.
+pub fn convert(body: [u8], mime: str, ext: str, limits: fcb.doc.Limits) -> fcb.doc.Converted {
+    let r = read(body, mime, ext, limits) catch { e => return refusal(e) }
+    let warnings = std.mem.replace(mut r.warnings, [])
+    if r.out.len() > limits.max_markdown {
+        let e = std.num.min(limits.max_markdown, r.out.len())
+        let d: [u8] = r.out
+        while e > 0 && d[e - 1] != '\n' { e -= 1 }
+        r.out.truncate(e)
+        if !warnings.contains(TOO_LONG) { warnings.push(own(TOO_LONG)) }
+    }
+    if warnings.len() == 0 && skip_ws(r.out, 0, r.out.len()) == r.out.len() { warnings.push("the document has no text") }
+    .Done(fcb.doc.Document {
+        markdown: std.mem.replace(mut r.out, std.bytes.Bytes.new()).into_str_lossy()
+        title: own(r.facts.title), pages: r.pages, metadata: std.mem.replace(mut r.facts.v, []), warning: sentence(warnings)
+    })
+}
+
+/// The kind of document `body` holds, from its bytes alone, or `.None` when this package can't
+/// read it. For an archive that costs a look at its directory.
+pub fn detect(body: [u8]) -> Option<Format> { found(body, fcb.doc.Limits { max_unpacked: 16_777_216 }) ?? .None }
+
+priv fn found(body: [u8], limits: fcb.doc.Limits) -> Option<Format> fails { Error } {
+    if starts_rtf(body) { return .Some(.Rtf) }
+    if is_cfb(body) { return cfb_format(Cfb.open(body, limits)?) }
+    if !body.starts_with(b"PK") { return .None }
+    let p = Pkg.open(body, limits)?
+    zip_format(mut p)?
+}
+
+/// All warnings as one sentence, or an empty text.
+priv fn sentence(v: Vec<str>) -> str {
+    if v.len() == 0 { return "" }
+    let out: str = ""
+    let n: u64 = 0
+    for w in v {
+        if n == 3 { out.push("; and ${v.len() - 3} more"); break }
+        if n > 0 { out.push("; ") }
+        let text = own(trimmed(w))
+        let k = first_len(text)
+        let first = own(text[..k])
+        out.push(if n == 0 { std.text.ascii_upper_str(first) } else { std.text.ascii_lower_str(first) })
+        out.push(text[k..])
+        n += 1
+        if out.ends_with(".") { out = own(out[..(out.len() - 1)]) }
+    }
+    out.push(".")
+    out
+}
+
+priv fn first_len(s: str) -> u64 { if s.len() == 0 { 0 } else { std.num.min(scalar(s, 0) >> 32, s.len()) } }
+
+priv fn refusal(e: Error) -> fcb.doc.Converted {
+    match e {
+        .Unknown => .Refused { reason: .WrongType, message: "The file is no Office document that can be read." },
+        .Unsupported(what) => .Refused { reason: .Unsupported, message: "$what." },
+        .Malformed(detail) => .Refused { reason: .Damaged, message: "The document is damaged: $detail." },
+        .Missing(part) => .Refused { reason: .Damaged, message: "The document is damaged: $part is missing." },
+        .Encrypted => .Refused { reason: .Encrypted, message: "The document is protected with a password." },
+        .Limit { detail, .. } => .Refused { reason: .TooLarge, message: "The document is too large: $detail." },
+        .Late => .Refused { reason: .TooSlow, message: "Reading the document took too long." },
+    }
+}
+
+priv fn starts_rtf(d: [u8]) -> bool {
+    let i: u64 = 0
+    if d.starts_with(b"\xef\xbb\xbf") { i = 3 }
+    while i < d.len() && i < 64 && is_ws(d[i]) { i += 1 }
+    d[i..].starts_with(b"{\\rtf")
+}
+
+priv fn cfb_format(c: Cfb) -> Option<Format> {
+    if c.has("WordDocument") { return .Some(.Doc) }
+    if c.has("PowerPoint Document") || c.has("PP40") { return .Some(.Ppt) }
+    if c.has("Workbook") || c.has("Book") { return .Some(.Xls) }
+    if c.has("EncryptedPackage") { return .Some(.Locked) }
+    .None
+}
+
+priv fn mime_format(mime: str) -> Option<Format> {
+    let m = trimmed(mime)
+    if m.contains("epub") { return .Some(.Epub) }
+    if !m.contains("opendocument") && !m.contains("sun.xml") { return .None }
+    // `writer`, `calc` and `impress` are what the format's predecessor calls them.
+    if m.contains(".text") || m.contains(".writer") { .Some(.Odt) }
+    else if m.contains(".spreadsheet") || m.contains(".calc") { .Some(.Ods) }
+    else if m.contains(".presentation") || m.contains(".impress") { .Some(.Odp) }
+    else { .None }
+}
+
+priv fn zip_format(mut p: Pkg) -> Option<Format> fails { Error } {
+    if p.has("mimetype") {
+        if p.optional("mimetype")? is .Some(raw) && mime_format(std.text.from_utf8_lossy(raw)) is .Some(f) { return .Some(f) }
+    }
+    let rels = p.rels("")?
+    let main = rels.first("", REL_MAIN)
+    if main.len() > 0 && p.has(main) {
+        if main.starts_with("word/") { return .Some(.Docx) }
+        if main.starts_with("ppt/") { return .Some(.Pptx) }
+        if main.starts_with("xl/") { return .Some(.Xlsx) }
+        if p.optional(main)? is .Some(raw) {
+            if !is_xml(raw) { return .Some(.Xlsx) }
+            let x = Xml.parse(move raw)?
+            if x.find(0, w("document")) != 0 { return .Some(.Docx) }
+            if x.find(0, q(NS_P, "presentation")) != 0 { return .Some(.Pptx) }
+            if x.find(0, s("workbook")) != 0 { return .Some(.Xlsx) }
+        }
+    }
+    if p.has("word/document.xml") { return .Some(.Docx) }
+    if p.has("ppt/presentation.xml") { return .Some(.Pptx) }
+    if p.has("xl/workbook.xml") || p.has("xl/workbook.bin") { return .Some(.Xlsx) }
+    if p.has("META-INF/container.xml") { return .Some(.Epub) }
+    if p.xml("META-INF/manifest.xml")? is .Some(x) {
+        let key = q(NS_MANIFEST, "file-entry")
+        let e = x.below(0, 0, key)
+        while e != 0 {
+            if x.attr_any(e, q(0, "full-path")) is .Some(path) && path == "/" && x.attr_any(e, q(0, "media-type")) is .Some(m) {
+                if mime_format(m) is .Some(f) { return .Some(f) }
+            }
+            e = x.below(0, e + 1, key)
+        }
+    }
+    .None
+}
+
+/// Whether a part is XML rather than binary records, from its first byte.
+priv fn is_xml(d: [u8]) -> bool {
+    let i: u64 = if d.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 }
+    while i < d.len() && is_ws(d[i]) { i += 1 }
+    i < d.len() && (d[i] == '<' || d[i] >= 0xfe || (d[i] == 0 && i + 1 < d.len() && d[i + 1] == '<'))
+}
+
+priv fn read(body: [u8], mime: str, ext: str, limits: fcb.doc.Limits) -> Reading fails { Error } {
+    if starts_rtf(body) {
+        let facts = Facts {}
+        let r = rtf(body, limits, mut facts)?
+        return Reading { out: r.0.markdown(), facts, warnings: r.1 }
+    }
+    if is_cfb(body) { return read_cfb(body, limits)? }
+    if !body.starts_with(b"PK") { fail .Unknown }
+    let p = Pkg.open(body, limits)?
+    let .Some(f) = zip_format(mut p)? else { fail .Unknown }
+    let facts = Facts {}
+    match f {
+        .Docx => {
+            core_facts(mut p, mut facts)?
+            let r = docx(move p)?
+            Reading { out: r.0.markdown(), facts, warnings: std.mem.replace(mut r.1.warnings, []) }
+        },
+        .Pptx => {
+            core_facts(mut p, mut facts)?
+            let r = pptx(move p)?
+            Reading { out: r.0.markdown(), facts, pages: r.2, warnings: std.mem.replace(mut r.1.warnings, []) }
+        },
+        .Xlsx => {
+            core_facts(mut p, mut facts)?
+            let main = p.rels("")?.first("", REL_MAIN)
+            if main.len() == 0 || !p.has(main) { main = if p.has("xl/workbook.xml") { "xl/workbook.xml" } else { "xl/workbook.bin" } }
+            let .Some(raw) = p.part(main)? else { fail .Missing(own(main)) }
+            let r = if is_xml(raw) { xlsx(move p, main, move raw)? } else { xlsb(move p, main, raw)? }
+            facts.add_names(r.2)
+            Reading { out: r.0, facts, pages: r.2.len(), warnings: std.mem.replace(mut r.1.warnings, []) }
+        },
+        .Ods => {
+            meta_facts(mut p, mut facts)?
+            let r = ods(move p)?
+            facts.add_names(r.2)
+            Reading { out: r.0, facts, pages: r.2.len(), warnings: std.mem.replace(mut r.1.warnings, []) }
+        },
+        .Epub => {
+            let r = epub(move p, mut facts)?
+            Reading { out: r.0.markdown(), facts, warnings: std.mem.replace(mut r.1.warnings, []) }
+        },
+        .Odt | .Odp => {
+            meta_facts(mut p, mut facts)?
+            let r = odf(move p)?
+            Reading { out: r.0.markdown(), facts, pages: r.2, warnings: std.mem.replace(mut r.1.warnings, []) }
+        },
+        _ => fail .Unknown,
+    }
+}
+
+priv fn read_cfb(body: [u8], limits: fcb.doc.Limits) -> Reading fails { Error } {
+    let c = Cfb.open(body, limits)?
+    let .Some(f) = cfb_format(c) else { fail .Unknown }
+    let facts = Facts {}
+    summary_facts(mut c, mut facts)?
+    match f {
+        .Locked => fail .Encrypted,
+        .Xls => {
+            let data = (if c.has("Workbook") { c.stream("Workbook")? } else { c.stream("Book")? }) ?? []
+            let warnings = std.mem.replace(mut c.warnings, [])
+            let r = xls(data, limits, mut warnings)?
+            facts.add_names(r.1)
+            Reading { out: r.0, facts, pages: r.1.len(), warnings }
+        },
+        .Doc => {
+            let warnings: Vec<str> = []
+            let d = doc(mut c, limits, mut warnings)?
+            for w in c.warnings { if !warnings.contains(w) { warnings.push(own(w)) } }
+            Reading { out: d.markdown(), facts, warnings }
+        },
+        .Ppt => {
+            let warnings: Vec<str> = []
+            let r = ppt(mut c, limits, mut warnings)?
+            for w in c.warnings { if !warnings.contains(w) { warnings.push(own(w)) } }
+            Reading { out: r.0.markdown(), facts, pages: r.1, warnings }
+        },
+        _ => fail .Unknown,
+    }
+}

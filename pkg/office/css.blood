@@ -1,0 +1,163 @@
+/// The part of CSS that says something about the text: weight, slant, strike and what is hidden.
+namespace fcb.office
+
+/// Bold, italic, struck and hidden. Each is 0 when unset, else how strongly it is set, with
+/// the lowest bit saying whether it is on. Of two the larger counts.
+@derive(Copy)
+struct CssLook { v: [u64; 4] = [0; 4] }
+
+priv const P_BOLD: u64 = 0
+priv const P_ITALIC: u64 = 1
+priv const P_STRIKE: u64 = 2
+priv const P_HIDDEN: u64 = 3
+
+/// Rules, then the element's own style, then the same again for `!important`.
+priv const INLINE_RANK: u64 = 100_000
+priv const IMPORTANT_RANK: u64 = 1_000_000
+
+fn CssLook.add(mut p: CssLook, o: CssLook) { for i in 0..4u64 { p.v[i] = std.num.max(p.v[i], o.v[i]) } }
+
+/// The rules of one stylesheet for a tag, a class or both, sorted by [[rule_key]].
+struct Sheets { keys: Vec<u64> = [], v: Vec<CssLook> = [] }
+
+priv fn rule_key(tag: u64, class: [u8]) -> u64 { hash_from(tag.wrapping_mul(31).wrapping_add(7), class) }
+
+/// Where the declarations of a block that starts at `i` end: at `}` or the end of the text.
+priv fn css_declarations(d: [u8], from: u64, to: u64, rank: u64) -> CssLook {
+    let p = CssLook {}
+    let i = from
+    while i < to {
+        let e = std.bytes.find_byte(d, i, to, ';')
+        let c = std.bytes.find_byte(d, i, e, ':')
+        if c < e {
+            let a = skip_ws(d, i, c)
+            let name = d[a..rskip_ws(d, a, c)]
+            let va = skip_ws(d, c + 1, e)
+            let vb = rskip_ws(d, va, e)
+            if name.len() >= 7 && name.len() <= 20 && vb - va < 200 { css_declaration(name, own(std.text.from_utf8_lossy(d[va..vb])), rank, mut p) }
+        }
+        i = e + 1
+    }
+    p
+}
+
+priv fn css_declaration(name: [u8], raw: str, rank: u64, mut p: CssLook) {
+    let which: u64 = if same_word(name, "font-weight") { P_BOLD }
+        else if same_word(name, "font-style") { P_ITALIC }
+        else if same_word(name, "text-decoration") || same_word(name, "text-decoration-line") { P_STRIKE }
+        else if same_word(name, "display") { P_HIDDEN }
+        else { return }
+    let value = lowered(raw)
+    let r = rank
+    let k = value.find("!") ?? value.len()
+    if k < value.len() {
+        if trimmed(value[(k + 1)..]) == "important" { r += IMPORTANT_RANK << 40 }
+        value = own(trimmed(value[..k]))
+    }
+    let on = false
+    if which == P_BOLD { on = value == "bold" || value == "bolder" || (number(value) ?? 0) >= 600 }
+    else if which == P_ITALIC { on = value == "italic" || value == "oblique" }
+    else if which == P_HIDDEN { on = value == "none" }
+    else if value.contains("line-through") { on = true }
+    else if value != "none" { return }
+    p.v[which] = std.num.max(p.v[which], r | (if on { 1 } else { 0 }))
+}
+
+/// Past a comment that starts at `i`.
+priv fn css_comment(d: [u8], i: u64) -> u64 { std.num.min(d.len(), find_seq(d, i + 2, "*/") + 2) }
+
+/// Reads the rules whose selectors are a tag, a class, or a tag with a class. Everything else
+/// about CSS, such as where an element stands, is left out.
+priv fn read_css(text: str) -> Sheets {
+    let raw: [u8] = text
+    // Comments first, as they can stand anywhere.
+    let clean = std.bytes.Bytes.with_capacity(raw.len())
+    let from: u64 = 0
+    while from < raw.len() {
+        let at = find_seq(raw, from, "/*")
+        clean.push_bytes(raw[from..at])
+        from = if at < raw.len() { css_comment(raw, at) } else { at }
+    }
+    let d = clean.view_of()
+    let rules: Vec<(u64, CssLook)> = []
+    let i: u64 = 0
+    let order: u64 = 1
+    let inside: u64 = 0
+    while i < d.len() {
+        let open = std.bytes.find_byte2(d, i, d.len(), '{', '}')
+        if open >= d.len() { break }
+        if d[open] == '}' { if inside > 0 { inside -= 1 }; i = open + 1; continue }
+        // Statements such as `@import` end before the rule's selector starts.
+        let a = i
+        loop { let s = std.bytes.find_byte(d, a, open, ';'); if s >= open { break }; a = s + 1 }
+        a = skip_ws(d, a, open)
+        if a < open && d[a] == '@' {
+            let head = lowered(d[a..std.num.min(open, a + 200)])
+            if head.starts_with("@media") && is_for_all(head[6..]) { inside += 1; i = open + 1; continue }
+            i = css_block(d, open)
+            continue
+        }
+        let end = std.bytes.find_byte(d, open, d.len(), '}')
+        let p = css_declarations(d, open + 1, end, (order & 0x7fff_ffff) << 1)
+        order += 1
+        i = std.num.min(d.len(), end + 1)
+        if p.v[0] == 0 && p.v[1] == 0 && p.v[2] == 0 && p.v[3] == 0 { continue }
+        let s = a
+        while s < open {
+            let e = std.bytes.find_byte(d, s, open, ',')
+            let x = skip_ws(d, s, e)
+            css_rule(d[x..rskip_ws(d, x, e)], p, mut rules)
+            s = e + 1
+        }
+    }
+    rules.sort_by { a, b => a.0.cmp(b.0) }
+    let out = Sheets {}
+    for r in rules {
+        let n = out.keys.len()
+        if n > 0 && out.keys[n - 1] == r.0 { out.v[n - 1].add(r.1) } else { out.keys.push(r.0); out.v.push(r.1) }
+    }
+    out
+}
+
+/// Whether a media query holds on every screen. What hides text on some devices only hides none here.
+priv fn is_for_all(query: str) -> bool {
+    for one in std.text.split(query, ",") {
+        let q = one.trim()
+        if q == "" || q == "all" || q == "screen" || q == "only screen" { return true }
+    }
+    false
+}
+
+/// Past the block that opens at `i`, with the blocks in it.
+priv fn css_block(d: [u8], from: u64) -> u64 {
+    let depth: u64 = 0
+    let i = from
+    while i < d.len() {
+        i = std.bytes.find_byte2(d, i, d.len(), '{', '}')
+        if i >= d.len() { return d.len() }
+        if d[i] == '{' { depth += 1 } else { depth -= 1; if depth == 0 { return i + 1 } }
+        i += 1
+    }
+    i
+}
+
+priv fn css_rule(s: [u8], p: CssLook, mut rules: Vec<(u64, CssLook)>) {
+    if s.len() == 0 || s.len() > 200 || rules.len() > 200_000 { return }
+    for c in s { if is_ws(c) || c == ':' || c == '[' || c == '>' || c == '+' || c == '~' || c == '#' || c == '*' { return } }
+    let dot = std.bytes.find_byte(s, 0, s.len(), '.')
+    let class: [u8] = if dot < s.len() { s[(dot + 1)..] } else { s[dot..] }
+    let tag: u64 = if dot == 0 { 0 } else { hash_from(FNV, lowered(s[..dot])) & LOCAL }
+    let rank: u64 = (if dot < s.len() { 10 } else { 0 }) + (if dot > 0 { 1 } else { 0 })
+    let q = p
+    for i in 0..4u64 { if q.v[i] != 0 { q.v[i] += rank << 40 } }
+    rules.push((rule_key(tag, class), q))
+}
+
+/// Adds what the rules say about one tag and class. `sheet` tells how late the stylesheet comes.
+fn Sheets.apply(s: Sheets, key: u64, sheet: u64, mut p: CssLook) {
+    let i = s.keys.view_of().partition_point { k => k < key }
+    if i >= s.keys.len() || s.keys[i] != key { return }
+    let q = s.v[i]
+    for k in 0..4u64 { if q.v[k] != 0 { q.v[k] |= sheet << 32 } }
+    p.add(q)
+}

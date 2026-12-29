@@ -1,0 +1,100 @@
+namespace fcb.mcp
+
+priv fn page(markdown: str, more: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"markdown\":${std.json.encode(markdown)}$more,\"metadata\":{\"title\":\"T\",\"url\":\"https://a.com/\"}}")?
+}
+
+priv fn again() -> Again {
+    let args = Obj {}
+    args.put_text("url", "https://a.com/")
+    Again { tool: "firecrawl_scrape", args: move args }
+}
+
+priv fn lines(n: u64) -> str {
+    let s = ""
+    for i in 0..n { s.push("Line $i of \"é\".\n") }
+    s
+}
+
+/// The offset that a warning says to read on from; 0 when it ends there.
+priv fn next_offset(warning: str) -> u64 {
+    let at = warning.find("\"offset\":") ?? 0
+    if at == 0 { return 0 }
+    let end = warning.find_from("}", at) ?? at
+    std.num.parse_u64(warning[(at + 9)..end].clone()) ?? 0
+}
+
+test "a page that fits is left alone" {
+    let v = page("short", "")?
+    let same = v.clone()
+    assert fit_page(move v, 0, 40_000, again()) == same
+}
+
+test "reading on gives back every byte once" {
+    let whole = lines(9000)
+    let got = ""
+    let offset: u64 = 0
+    let calls: u64 = 0
+    loop {
+        let v = fit_page(page(whole, "")?, offset, 40_000, again())
+        assert pretty(v).len() <= 40_000
+        got.push(text_at(v, "markdown"))
+        calls += 1
+        offset = next_offset(text_at(v, "warning"))
+        if offset == 0 { assert text_at(v, "warning").ends_with("It ends here."); break }
+    }
+    assert got == whole
+    assert calls < 7
+}
+
+test "what else was asked for is named when it is left out" {
+    let v = fit_page(page(lines(3000), ",\"html\":${std.json.encode(lines(5000))},\"summary\":\"small\"")?, 0, 40_000, again())
+    let says = text_at(v, "warning")
+    assert says.contains("`html` (") && says.contains("get it alone with firecrawl_scrape {\"url\":\"https://a.com/\",\"formats\":[\"html\"]}")
+    assert text_at(v, "summary") == "small"
+    assert v.get_view("html") is .None
+}
+
+test "an offset past the end says so" {
+    let v = fit_page(page("abc", "")?, 99, 40_000, again())
+    assert text_at(v, "warning") == "Offset 99 is past the end: `markdown` has 3 bytes."
+}
+
+test "a huge metadata block keeps what matters" {
+    let junk = ""
+    for i in 0..3000 { junk.push("\"og:tag$i\":\"some value here\",") }
+    let v = std.json.Value.parse("{\"markdown\":\"m\",\"metadata\":{$junk\"title\":${std.json.encode(lines(500))},\"sourceURL\":\"https://a.com/\"}}")?
+    let got = fit_page(move v, 0, 40_000, again())
+    assert pretty(got).len() < 12_000
+    assert text_at(got.get("metadata")?, "sourceURL") == "https://a.com/"
+    assert text_at(got, "warning").contains("metadata members were left out")
+}
+
+test "a list is cut between entries and read on by number" {
+    let links: Vec<std.json.Value> = []
+    for i in 0..5000 { links.push(text("https://example.com/some/page/$i")) }
+    let o = Obj {}
+    o.put("success", flag(true))
+    o.put("links", list(links.clone()))
+    let first = fit_list(move o, "links", links.clone(), 0, 5000, "links", 40_000, again())
+    assert pretty(first).len() <= 40_000
+    let n = first.get("links")?.len()
+    assert n > 500 && n < 5000
+    assert next_offset(text_at(first, "warning")) == n
+    assert text_at(first, "warning").contains("These are links 1 to ${grouped(n)} of 5,000.")
+}
+
+test "a crawl's first page is shown in part when it is too long alone" {
+    let docs: Vec<std.json.Value> = [page(lines(9000), "")?, page("second", "")?]
+    let v = fit_list(Obj {}, "data", move docs, 0, 2, "pages", 40_000, again())
+    assert pretty(v).len() <= 40_000
+    assert v.get("data")?.len() == 1
+    assert next_offset(text_at(v, "warning")) == 1
+    assert text_at(v.get("data")?.at(0)?, "warning").contains("Read the whole page with firecrawl_scrape")
+}
+
+test "nothing is cut when there is no limit" {
+    let v = page(lines(9000), "")?
+    let same = v.clone()
+    assert fit_page(move v, 0, 0, again()) == same
+}

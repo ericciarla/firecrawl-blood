@@ -1,8 +1,8 @@
 /// Fetching: request shape, redirects, gzip, charsets, and the link-local and metadata guard.
 namespace fcb
 
-pub const VERSION: str = "0.3.3"
-priv const UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 FirecrawlBlood/0.3.3 (+https://firecrawl.dev/local)"
+pub const VERSION: str = "0.4.0"
+priv const UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 FirecrawlBlood/0.4.0 (+https://firecrawl.dev/local)"
 /// Pages may come as markdown. Some sites answer 404 to any request that says so.
 priv const ACCEPT_PAGE: str = "text/html,application/xhtml+xml,application/xml;q=0.9,text/markdown;q=0.9,*/*;q=0.8"
 priv const ACCEPT_HTML: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -14,54 +14,158 @@ pub fn wire_url(url: str) -> str {
     p.href()
 }
 
-/// A GET with a browser's headers.
-pub fn request(url: str, timeout_ms: u64) -> http.ClientRequest { request_for(url, timeout_ms, ACCEPT_HTML) }
+/// At most `ms` for all of a request. By itself the client waits only 30 seconds for the first byte.
+pub fn within(ms: u64) -> http.ClientTimeout { http.ClientTimeout { total_ms: ms, headers_ms: ms, idle_ms: ms } }
 
-priv fn request_for(url: str, timeout_ms: u64, accept: str) -> http.ClientRequest {
+/// A GET with a browser's headers.
+pub fn request(url: str, timeout_ms: u64) -> http.ClientRequest { request_for(url, timeout_ms, ACCEPT_HTML, []) }
+
+/// The caller's `headers` replace ours of the same name.
+priv fn request_for(url: str, timeout_ms: u64, accept: str, headers: Vec<(str, str)>) -> http.ClientRequest {
     let target = wire_url(url)
-    let base = http.ClientRequest.get(target)
-        .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+    let req = http.ClientRequest.get(target)
+        .with_timeout(within(timeout_ms))
         .with_max_response_bytes(MAX_BODY)
-    try {
-        base.with_header("User-Agent", UA)?
-            .with_header("Accept", accept)?
-            .with_header("Accept-Language", "en-US,en;q=0.9")?
-            .with_header("Accept-Encoding", "gzip")?
+    let set = try {
+        req.headers.set("User-Agent", UA)?
+        req.headers.set("Accept", accept)?
+        req.headers.set("Accept-Language", "en-US,en;q=0.9")?
+        req.headers.set("Accept-Encoding", "gzip")?
+        for (name, value) in headers { if !ours_to_set(name) { req.headers.set(name, value)? } }
+        true
     } catch {
-        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(target),
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false,
     }
+    if set { req } else { http.ClientRequest.get(target) }
+}
+
+/// Headers that say how the request itself is framed or coded. A caller's would break it.
+priv fn ours_to_set(name: str) -> bool {
+    let n = std.text.lower(name)
+    n == "host" || n == "content-length" || n == "transfer-encoding" || n == "connection" || n == "accept-encoding" || n == "expect" || n == "te" || n == "upgrade"
 }
 
 /// GET with up to 10 redirects. Like Local, an https page may redirect to http.
 pub fn fetch(url: str, timeout_ms: u64) -> http.ClientResponse needs { Web } fails { http.ClientError } {
-    Web.send(request(url, timeout_ms), true)?
+    let away = false
+    send_until(request(url, timeout_ms), deadline_in(timeout_ms), true, mut away)?
+}
+
+/// `ms` from now, on the clock of `std.perf.now_ns()`.
+pub fn deadline_in(ms: u64) -> u64 { std.perf.now_ns().saturating_add(ms.saturating_mul(1_000_000)) }
+
+pub fn ms_until(deadline_ns: u64) -> u64 { deadline_ns.saturating_sub(std.perf.now_ns()) / 1_000_000 }
+
+priv const HOPS_MAX: u64 = 10
+
+/// Sends a GET, following up to 10 redirects when `follow`, all of it by `deadline_ns`. The reply's
+/// `url` says where it ended. A redirect to another site leaves private headers behind and sets `away`.
+priv fn send_until(move req: http.ClientRequest, deadline_ns: u64, follow: bool, mut away: bool) -> http.ClientResponse needs { Web } fails { http.ClientError } {
+    let hops: u64 = 0
+    loop {
+        let r = Web.send(req, false)?
+        if r.url.len() == 0 { r.url = req.url.clone() }
+        if !follow || r.status < 300 || r.status >= 400 || r.status == 304 { return r }
+        let to = r.header("Location") ?? return r
+        if hops == HOPS_MAX { fail refused(req.url, .TooManyRedirects { max: HOPS_MAX.to_u8() }) }
+        hops += 1
+        let left = ms_until(deadline_ns)
+        if left == 0 { fail refused(req.url, .Timeout { phase: .Total }) }
+        let next = std.url.resolve(req.url, to) catch { std.Malformed { .. } => fail refused(req.url, .BadRedirect { detail: "the Location header is not a URL" }) }
+        if next.scheme != "http" && next.scheme != "https" { fail refused(req.url, .BadRedirect { detail: "it leads to a ${next.scheme} address" }) }
+        if !api.is_same_site(req.url, next.href()) {
+            away = true
+            let private = [h.name.clone() for h in req.headers.entries() if api.is_private_header(h.name) && !ours_to_set(h.name)]
+            for name in private { req.headers.remove(name) }
+        }
+        req.url = next.href()
+        req.timeout = within(left)
+    }
+}
+
+priv fn refused(url: str, move kind: http.RequestError) -> http.ClientError { http.ClientError.Request { method: .Get, url: url.clone(), kind } }
+
+priv fn origin_of(url: str) -> str {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return "" }
+    u.origin()
 }
 
 /// GET of a page to convert, markdown welcome. A site that refuses with a 4xx is asked once more
 /// for HTML alone, unless it said to slow down; if that is refused too, the first reply stands.
-pub fn fetch_page(url: str, timeout_ms: u64, follow: bool) -> http.ClientResponse needs { Web } fails { http.ClientError } {
-    let r = Web.send(request_for(url, timeout_ms, ACCEPT_PAGE), follow)?
+/// `away` says that `url` is not on the site the headers are for, and afterwards that the reply isn't.
+pub fn fetch_page(url: str, timeout_ms: u64, follow: bool, headers: Vec<(str, str)>, mut away: bool) -> http.ClientResponse needs { Web } fails { http.ClientError } {
+    let deadline = deadline_in(timeout_ms)
+    let mine: Vec<(str, str)> = [(name.clone(), value.clone()) for (name, value) in headers if !away || !api.is_private_header(name)]
+    let r = send_until(request_for(url, timeout_ms, ACCEPT_PAGE, mine), deadline, follow, mut away)?
     if r.status < 400 || r.status >= 500 || r.status == 429 { return r }
-    let html = Web.send(request(url, timeout_ms), follow) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return r }
+    for (name, _) in headers { if std.text.lower(name) == "accept" { return r } }
+    let left = ms_until(deadline)
+    if left == 0 { return r }
+    let html = send_until(request_for(url, left, ACCEPT_HTML, mine), deadline, follow, mut away) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return r }
     if html.status < 400 { html } else { r }
 }
 
-/// The body as text, with any gzip undone and in the charset the page declares. `None` when it is
-/// damaged, unpacks to more than twice `MAX_BODY` or is coded some other way. Empties `r.body`.
-pub fn body_text(mut r: http.ClientResponse) -> Option<str> {
+priv fn gunzip(b: Vec<u8>) -> Option<Vec<u8>> {
+    .Some(std.compress.gzip.decompress(b, MAX_BODY * 2) catch { std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => return .None })
+}
+
+/// The body with any gzip or deflate undone. `None` when it is damaged, unpacks to more than twice
+/// `MAX_BODY` or is coded some other way. Empties `r.body`.
+pub fn plain_body(mut r: http.ClientResponse) -> Option<Vec<u8>> {
     let enc = std.text.lower(r.header("Content-Encoding") ?? "")
-    let ctype = r.header("Content-Type") ?? ""
     let b = std.mem.take(mut r.body)
-    if b.len() == 0 { return .Some("") }
-    if !enc.contains("gzip") {
-        // Servers write all sorts here ("none", "utf-8") over a body that is not coded at all.
-        if enc.contains("br") || enc.contains("deflate") || enc.contains("zstd") || enc.contains("compress") { return .None }
-        return .Some(charset.text(move b, ctype))
+    if b.len() == 0 || enc.len() == 0 { return .Some(b) }
+    if enc.contains("gzip") {
+        // Some say gzip and send the page as it is.
+        if b.len() < 2 || b[0] != 0x1f || b[1] != 0x8b { return .Some(b) }
+        return gunzip(b)
     }
-    // Some say gzip and send the page as it is.
-    if b.len() < 2 || b[0] != 0x1f || b[1] != 0x8b { return .Some(charset.text(move b, ctype)) }
-    let raw = std.compress.gzip.decompress(b, MAX_BODY * 2) catch { std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => return .None }
-    .Some(charset.text(move raw, ctype))
+    if enc.contains("deflate") {
+        // With zlib's wrapping, as the standard says, or without, as some servers have it.
+        let o = std.compress.deflate.Options { max_out: MAX_BODY * 2 }
+        return .Some(std.compress.deflate.inflate_zlib(b, o) catch {
+            std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary =>
+                std.compress.deflate.inflate(b, o) catch { std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => return .None },
+        })
+    }
+    // Servers write all sorts here ("none", "utf-8") over a body that is not coded at all.
+    if is_foreign(enc) { return .None }
+    .Some(b)
+}
+
+/// Whether a body is compressed in a way that is never asked for and can't be read.
+priv fn is_foreign(enc: str) -> bool { enc.contains("br") || enc.contains("zstd") || enc.contains("compress") }
+
+/// Why `plain_body` had nothing for a body that came with this Content-Encoding.
+pub fn undecoded(encoding: str) -> str {
+    let enc = std.text.lower(encoding)
+    if !enc.contains("gzip") && !enc.contains("deflate") && is_foreign(enc) { return "The site sent the page compressed as '${encoding.trim()}', which fcb did not ask for and can't read." }
+    "The compressed body is damaged or too large."
+}
+
+/// The body as text, in the charset the page declares. Empties `r.body`.
+pub fn body_text(mut r: http.ClientResponse) -> Option<str> {
+    let ctype = r.header("Content-Type") ?? ""
+    let .Some(b) = plain_body(mut r) else { return .None }
+    .Some(if b.len() == 0 { "" } else { charset.text(move b, ctype) })
+}
+
+/// What a failed request comes to, by Local's codes.
+pub fn fault_of(e: http.ClientError) -> api.Fault {
+    match e {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => api.Fault { code: "SCRAPE_TIMEOUT", error: "The scrape timed out." },
+            http.RequestError.PrivateAddress { host, .. } => api.Fault { code: "BLOCKED_TARGET", error: "$host is an address this program does not go to: a private one while those are off, a link-local or a metadata one." },
+            http.RequestError.InvalidUrl { .. } => api.Fault { code: "BAD_REQUEST", error: std.text.show(e) },
+            http.RequestError.Tls { detail, .. } if detail == NEEDS_12 => api.Fault { code: "FETCH_FAILED", error: "$detail." },
+            http.RequestError.Tls { kind: http.TlsErrorKind.Handshake | http.TlsErrorKind.Closed, detail } if detail.starts_with("over TLS 1.2") => api.Fault { code: "FETCH_FAILED", error: "The site took neither a TLS 1.3 nor a TLS 1.2 connection: $detail." },
+            _ => api.Fault { code: "FETCH_FAILED", error: std.text.show(e) },
+        },
+        http.ClientError.Response { kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { .. } => api.Fault { code: "RESPONSE_TOO_LARGE", error: "The response is larger than ${MAX_BODY / 1_048_576} MB." },
+            _ => api.Fault { code: "FETCH_FAILED", error: std.text.show(e) },
+        },
+    }
 }
 
 priv fn v4_never(a: u32) -> bool {
@@ -109,28 +213,64 @@ pub layer Guarded: http.HostLookup needs { http.HostLookup, std.sys.Clock, std.s
     }
 }
 
-/// The program's way out to the network. `follow` takes up to 10 redirects.
+/// The program's way out to the network. It does not follow redirects. `strict` keeps the request to
+/// TLS 1.3, whatever the site asks for.
 pub shareable service Web {
-    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError };
-}
-
-priv fn send_direct(req: http.ClientRequest, follow: bool) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
-    if follow { http.execute_with_redirects(req, http.RedirectConfig { allow_https_downgrade: true })? } else { http.Client.execute(req)? }
+    fn send(req: http.ClientRequest, strict: bool) -> http.ClientResponse fails { http.ClientError };
 }
 
 /// Sends through the ambient client.
 pub layer Direct: Web needs { http.Client } {
-    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } { send_direct(req, follow)? }
+    fn send(req: http.ClientRequest, _strict: bool) -> http.ClientResponse fails { http.ClientError } { http.Client.execute(req)? }
+}
+
+/// Tries once more, a moment later, when the connection itself failed: refused, reset, or its name
+/// not found. Such things are often over by then. What may have arrived is not sent twice unless
+/// that changes nothing.
+pub layer Patient: Web needs { Web, std.sys.Clock } {
+    fn send(req: http.ClientRequest, strict: bool) -> http.ClientResponse fails { http.ClientError } {
+        let deadline = deadline_in(req.timeout.total_ms)
+        let e = try { return Web.send(req, strict)? } catch { e => e }
+        if gave_up_waiting(e) || !e.is_retryable() || ms_until(deadline) <= AGAIN_AFTER_MS { fail e }
+        std.sys.Clock.sleep(std.time.millis(AGAIN_AFTER_MS.to_i64()))
+        let again = req.clone()
+        again.timeout = within(ms_until(deadline))
+        Web.send(again, strict)?
+    }
+}
+
+priv const AGAIN_AFTER_MS: u64 = 250
+
+/// Whether time ran out. The system itself knocks several times before a connection counts as late.
+priv fn gave_up_waiting(e: http.ClientError) -> bool { e is http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } }
+
+/// Sends as `agent` what would have gone out under this program's own name. A User-Agent among the
+/// headers of a scrape stays.
+pub layer CalledBy(agent: str): Web needs { Web } {
+    fn send(req: http.ClientRequest, strict: bool) -> http.ClientResponse fails { http.ClientError } {
+        if (req.headers.get("User-Agent") ?? "") != UA { return Web.send(req, strict)? }
+        let r = req.clone()
+        r.headers.set("User-Agent", agent) catch { err => fail refused(req.url, .InvalidHeader { err }) }
+        Web.send(r, strict)?
+    }
 }
 
 /// Sends through the ambient client, then through the outer `Web` when a site's certificate comes
 /// from an authority this client does not know, such as a company proxy's.
 pub layer OrOuter: Web needs { http.Client, Web } {
-    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } {
-        send_direct(req, follow) catch {
-            http.ClientError.Request { kind: http.RequestError.Tls { kind: .UnknownCa, .. }, .. } => Web.send(req, follow)?,
+    fn send(req: http.ClientRequest, strict: bool) -> http.ClientResponse fails { http.ClientError } {
+        http.Client.execute(req) catch {
+            http.ClientError.Request { kind: http.RequestError.Tls { kind: .UnknownCa, .. }, .. } => Web.send(req, strict)?,
             e => fail e,
         }
+    }
+}
+
+/// The certificates in the PEM file at `path`, which `SSL_CERT_FILE` names, in place of the system's.
+pub layer RootsIn(path: str): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if path.len() == 0 { return std.sys.TlsRoots.system_roots()? }
+        std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?) }
     }
 }
 

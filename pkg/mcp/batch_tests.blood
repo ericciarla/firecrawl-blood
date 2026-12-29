@@ -1,0 +1,160 @@
+namespace fcb.mcp
+
+/// Random bytes that are other ones each time, and the same on every run.
+priv layer Dice(): std.sys.Random {
+    let seed: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { std.rand.stream_bytes(std.sync.Shared.with_mutex(seed) { mut s => { s += 1; s } }, n) }
+}
+
+/// The result of one call of a batch tool: `failed text` or the text.
+priv fn ask(name: str, args: str) -> str needs { Host, Caller, Book, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let raw = parsed(args) ?? .Null
+    let old = name.starts_with(JOB_TOOLS)
+    let tool = after_last(name, "_")
+    let schema = parsed(if tool_index("$BATCH_TOOLS$tool") is .Some(i) { TOOLS[i].input } else { "{}" }) ?? .Null
+    let checked = match checked_args(schema, raw.clone()) { .Ok(v) => v, .Err(e) => return "bad arguments: $e" }
+    match batch(BatchCall { room: 8000, name: name.clone(), old, cloud: Host.cloud(), no_cloud: "and that is why", temp: "/tmp", raw }, tool, Obj.of(checked)) {
+        .Fault { message, .. } => "fault $message",
+        .Result { json } => {
+            let v = parsed(json) ?? .Null
+            let first = if v.get_view("content") is .Some(c) && c.at_view(0) is .Some(b) { text_at(b, "text") } else { "" }
+            if json.contains("\"isError\":true") { "failed $first" } else if old { json } else { first }
+        },
+    }
+}
+
+priv fn make_temp() -> bool needs { std.sys.Fs } { std.sys.Fs.make_dir_all("/tmp") catch { std.sys.IoError { .. } => return false }; true }
+
+priv fn at(json: str, path: str) -> str {
+    let v = parsed(json) ?? .Null
+    for k in path.split(".") {
+        let next = if v.is_array() { v.at_view(std.num.parse_u64(k) ?? 0) } else { v.get_view(k) }
+        v = if next is .Some(x) { x.to_owned() } else { return "nothing" }
+    }
+    v.as_str() ?? v.encode()
+}
+
+test "a batch runs, says how each scrape ended and does the same page once" {
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new(BATCH_WORKERS)
+    provide { Log(), FakeApi, StillClock, Dice(), std.sys.MemFs, Patient, std.tasks.PoolTasks, HeldBatches(bell) } {
+        scope {
+            let worker = fork { serve_batches(bell) }
+            let r = ask("firecrawl_batch_create", "{\"label\":\"L\",\"ops\":[{\"op\":\"scrape\",\"url\":\"https://a.com\",\"tag\":\"x\"},{\"op\":\"scrape\",\"url\":\"https://a.com/\",\"tag\":\"x\"},{\"op\":\"scrape\",\"url\":\"https://down.com/\",\"tag\":\"y\"}]}")
+            assert at(r, "job.status") == "partial" && at(r, "job.label") == "L"
+            assert at(r, "job.counts") == "{\"total\":3,\"queued\":0,\"running\":0,\"completed\":2,\"failed\":1,\"cancelled\":0,\"deduped\":1}"
+            assert at(r, "job.byTag.x.completed") == "2"
+            assert at(r, "job.errorCodes") == "{\"FETCH_FAILED\":1}"
+            assert at(r, "ops.1.deduped") == "true" && at(r, "ops.1.dedupSourceOpId") == at(r, "ops.0.id")
+            assert at(r, "ops.0.data.markdown") == "Hello" && at(r, "ops.1.data.markdown") == "Hello"
+            assert at(r, "ops.2.data") == "null" && at(r, "ops.2.error") == "could not connect" && at(r, "ops.2.errorCode") == "FETCH_FAILED"
+            assert Asked.count("POST /v2/scrape") == 2
+            let id = at(r, "job.id")
+            let s = ask("firecrawl_batch_status", "{\"jobId\":\"$id\",\"tag\":\"x\",\"limit\":1}")
+            assert at(s, "pagination") == "{\"offset\":0,\"limit\":1,\"total\":2,\"hasMore\":true,\"nextOffset\":1}"
+            assert at(s, "ops.0.data") == "nothing"
+            assert at(ask("firecrawl_batch_status", "{}"), "jobs.0.id") == id
+            assert at(ask("firecrawl_batch_cancel", "{\"jobId\":\"$id\"}"), "cancelledOps") == "0"
+            let old = ask("firecrawl_job_status", "{\"jobId\":\"$id\"}")
+            assert old.contains("Hello") && old.contains("Deprecated. Use firecrawl_batch_status when available.")
+            let more = ask("firecrawl_batch_run", "{\"jobId\":\"$id\",\"ops\":[{\"op\":\"scrape\",\"url\":\"https://b.com\"}]}")
+            assert at(more, "ops.0.index") == "3" && at(more, "ops.1") == "nothing" && at(more, "job.counts.total") == "4"
+            std.sync.Channel.close(bell)
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+    std.sync.Channel.release(move bell)
+}
+
+test "a batch's results are read on in where they were cut" {
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new(BATCH_WORKERS)
+    provide { Log(), FakeApi, StillClock, Dice(), std.sys.MemFs, Patient, std.tasks.PoolTasks, HeldBatches(bell) } {
+        scope {
+            let worker = fork { serve_batches(bell) }
+            let ops: Vec<str> = []
+            for i in 0..60 { ops.push("{\"op\":\"scrape\",\"url\":\"https://a.com/$i\"}") }
+            let r = ask("firecrawl_batch_create", "{\"async\":false,\"ops\":[${std.text.join(ops, ",")}]}")
+            assert r.len() <= 8000
+            let id = at(r, "job.id")
+            assert at(r, "notice").contains("Read on with firecrawl_batch_status {\"jobId\":\"$id\",\"includeData\":true,\"offset\":")
+            let seen: u64 = 0
+            let looks: u64 = 0
+            loop {
+                let s = ask("firecrawl_batch_status", "{\"jobId\":\"$id\",\"includeData\":true,\"offset\":$seen}")
+                assert s.len() <= 8000
+                assert at(s, "ops.0.index") == "$seen"
+                looks += 1
+                let next = at(s, "pagination.nextOffset")
+                if next == "null" { break }
+                seen = std.num.parse_u64(next) ?? 0
+                assert looks < 60
+            }
+            let big = ask("firecrawl_batch_create", "{\"ops\":[{\"op\":\"scrape\",\"url\":\"https://long.com/\"}]}")
+            assert big.len() <= 8000 && at(big, "ops.0.dataTruncated") == "true"
+            assert at(big, "notice").contains("firecrawl_batch_export {\"jobId\":")
+            std.sync.Channel.close(bell)
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+    std.sync.Channel.release(move bell)
+}
+
+test "what a batch cannot do is refused" {
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new(BATCH_WORKERS)
+    provide { Log(), FakeApi, StillClock, Dice(), std.sys.MemFs, Patient, std.tasks.PoolTasks, HeldBatches(bell) } {
+        scope {
+            let worker = fork { serve_batches(bell) }
+            assert ask("firecrawl_batch_create", "{\"ops\":[{\"op\":\"search\",\"query\":\"q\"}]}").contains("ops.0.op: \"search\" runs on Firecrawl Cloud, and that is why. This machine runs \"scrape\".")
+            assert ask("firecrawl_batch_create", "{\"ops\":[{\"op\":\"scrape\"}]}").contains("ops.0.url: a \"scrape\" needs a url")
+            assert ask("firecrawl_batch_create", "{\"ops\":[{\"op\":\"scrape\",\"url\":\"ftp://a.com\"}]}").contains("ops.0.url: URL must use http or https")
+            assert ask("firecrawl_batch_create", "{\"export\":{}}") == "failed export requires initial ops on firecrawl_batch_create."
+            assert ask("firecrawl_batch_create", "{\"async\":true,\"export\":{},\"ops\":[{\"op\":\"scrape\",\"url\":\"https://a.com\"}]}").starts_with("failed export cannot be combined with async: true;")
+            assert ask("firecrawl_batch_run", "{\"jobId\":\"mine\",\"ops\":[{\"op\":\"scrape\",\"url\":\"https://a.com\"}]}").starts_with("bad arguments: jobId: jobId must be an opaque job_... handle")
+            assert ask("firecrawl_batch_status", "{\"jobId\":\"job_1\"}").contains("Job not found.")
+            assert ask("firecrawl_batch_status", "{\"limit\":101}") == "failed limit must be at most 100 when listing recent jobs without a jobId."
+            assert Asked.count("") == 0
+            let id = at(ask("firecrawl_batch_create", "{}"), "job.id")
+            assert at(ask("firecrawl_batch_status", "{\"jobId\":\"$id\"}"), "job.status") == "idle"
+            assert ask("firecrawl_batch_run", "{\"jobId\":\"$id\",\"ops\":[{\"op\":\"pipe\",\"query\":\"q\"}]}").contains("this batch runs on this machine")
+            assert ask("firecrawl_batch_export", "{\"jobId\":\"$id\",\"format\":\"csv\",\"columns\":[\"nope\"]}").contains("there is no column \"nope\". The columns are op_id, op_index,")
+            std.sync.Channel.close(bell)
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+    std.sync.Channel.release(move bell)
+}
+
+test "a batch nobody waits for is cancelled" {
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new(BATCH_WORKERS)
+    provide { Log(), FakeApi, StillClock, Dice(), std.sys.MemFs, Impatient, HeldBatches(bell) } {
+        assert ask("firecrawl_batch_create", "{\"ops\":[{\"op\":\"scrape\",\"url\":\"https://a.com\"}]}") == "failed The batch was cancelled."
+        assert at(ask("firecrawl_batch_status", "{}"), "jobs.0.status") == "cancelled"
+    }
+    std.sync.Channel.release(move bell)
+}
+
+test "exports are written to a file and shown when they fit" {
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new(BATCH_WORKERS)
+    provide { Log(), FakeApi, StillClock, Dice(), std.sys.MemFs, Patient, std.tasks.PoolTasks, HeldBatches(bell) } {
+        assert make_temp()
+        scope {
+            let worker = fork { serve_batches(bell) }
+            let r = ask("firecrawl_batch_create", "{\"export\":{\"format\":\"csv\",\"columns\":[\"op_index\",\"url\",\"content\"]},\"ops\":[{\"op\":\"scrape\",\"url\":\"https://a.com/x,y\"},{\"op\":\"scrape\",\"url\":\"https://down.com\"}]}")
+            assert at(r, "export.content") == "\u{feff}op_index,url,content\n0,\"https://a.com/x,y\",Hello\n"
+            assert at(r, "export.rowCount") == "1"
+            let id = at(r, "job.id")
+            let md = ask("firecrawl_batch_export", "{\"jobId\":\"$id\",\"status\":\"all\"}")
+            assert at(md, "export.content").contains("- Ops exported: 2\n") && at(md, "export.content").contains("## [1] scrape - failed\n\nURL: https://down.com\nError: could not connect\n")
+            assert (std.sys.Fs.read_text(at(md, "export.downloadPath")) ?? "") == at(md, "export.content")
+            assert at(ask("firecrawl_batch_status", "{\"jobId\":\"$id\"}"), "exports.1.id") == at(md, "export.id")
+            for f in ["json", "jsonl", "tsv", "xlsx", "zip"] {
+                let e = ask("firecrawl_batch_export", "{\"jobId\":\"$id\",\"format\":\"$f\"}")
+                assert at(e, "export.format") == f
+                assert (std.sys.Fs.read(at(e, "export.downloadPath")) ?? []).len() > 20
+            }
+            std.sync.Channel.close(bell)
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+    std.sync.Channel.release(move bell)
+}

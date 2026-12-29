@@ -297,3 +297,10 @@ priv fn utf16(b: [u8], big: bool, mut out: std.bytes.Bytes) {
     // An odd byte at the end is an error of its own unless half a pair before it already was.
     if b.len() % 2 == 1 && (units.len() == 0 || !std.utf16.is_high_surrogate(units[units.len() - 1])) { out.push_str("\u{fffd}") }
 }
+
+/// `b` as text in the encoding that `label` names, such as "windows-1251". No byte-order mark or
+/// tag in it counts. An unknown label is read as windows-1252.
+pub fn bytes(b: [u8], label: str) -> str {
+    let c = named(label) ?? (named("windows-1252") ?? .Utf8)
+    if c is .Utf8 { std.text.from_utf8_lossy(b) } else { decode(b, c) }
+}

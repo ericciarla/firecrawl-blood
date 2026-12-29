@@ -84,6 +84,15 @@ jobs:
           python3 --version || python=python
           $python tests/crawl_hostile.py "$FCB"
           $python tests/serve_hostile.py "$FCB"
+          # Not tried on Windows yet.
+          if [[ $RUNNER_OS != Windows ]]; then
+            $python tests/tls12_hostile.py "$FCB"
+            $python tests/headers_hostile.py "$FCB"
+            $python tests/api_live.py "$FCB"
+            $python tests/cloud_hostile.py "$FCB"
+            $python tests/mcp_hostile.py "$FCB"
+            $python tests/fuzz.py "$FCB" --seconds 60
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

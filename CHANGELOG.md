@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.4.0
+
+fcb now does most of what Firecrawl Local does: the whole local part of the Firecrawl v2 API, tools for AI agents, and the commands that run on Firecrawl Cloud. The [guide](GUIDE.md) describes all of it.
+
+**Added**
+
+- `serve` has crawls, batch scrapes and maps besides scrapes, with their status, errors and cancelling. The current Python and JavaScript Firecrawl SDKs work with it unchanged.
+- `serve --host` and `--token` open it to other machines. An address that others can reach needs a token.
+- `fcb mcp` gives Firecrawl's tools to AI agents, and `fcb init` adds them to Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex.
+- `fcb search`, `fcb find-tools`, `fcb data` and `fcb login` for what only Firecrawl Cloud can do. `serve` passes on the parts of the API that run there.
+- Scrapes return HTML, the page's own HTML and its links besides Markdown (`--format`), take the elements you name (`--include-tags`, `--exclude-tags`), send your headers (`--header`), and read several URLs side by side.
+- PDFs are read as Markdown on this machine, with their headings, lists, tables and columns. fcb has no OCR, so a scan without any text still goes to Firecrawl Cloud when that is on. Otherwise it comes back empty, with a warning.
+- Word, PowerPoint, Excel, OpenDocument, RTF and EPUB files are read as Markdown, on this machine.
+- Much more metadata: every meta tag, the language, icon, author and canonical address, headings and JSON-LD.
+- `crawl --include` and `--exclude` filter addresses with regular expressions, and `--delay` sets the seconds between pages.
+- `--tls12` reads sites that can't do TLS 1.3 over TLS 1.2. It is off by default, because the client for it is hand-written and has not been audited. Cloud calls stay on TLS 1.3. The code is new, and [@popisec22](https://github.com/popisec22)'s [#8](https://github.com/kllymx/firecrawl-blood/pull/8) shaped what it had to do: stay behind a flag, keep the Cloud on TLS 1.3, use connections again, and cope with sites where only some servers know TLS 1.3.
+- `SSL_CERT_FILE` names a file of certificates to trust instead of the system's, such as a company proxy's.
+- An option or a format that fcb can't honour is named in a warning. Before, it was ignored without a word.
+
+**Fixed**
+
+- The Markdown is written from a tree of the page. Headings, tables, nested lists, code blocks, bold and italics, formulas and page furniture come out right far more often, and text that would read as a heading, a link or a tag is escaped.
+- Crawls fetch an address as the page wrote it. The last `/` was cut off, which some sites answer with a 404.
+- A page whose main content is empty comes back whole, with its header and footer, instead of empty.
+- Named references without a semicolon (`&copy 2026`) and the old numbers for quotes and dashes (`&#146;`) are read as browsers read them.
+- A connection that breaks before an answer is tried once more.
+- `--timeout` can be longer than 30 seconds. A site that took longer than that to answer was given up, whatever you had set.
+- `crawl --out` names the pages that failed, and `map` says so when it can't read the page you gave it.
+
+**Changed**
+
+- A site that asks for a pause between pages in robots.txt gets one page at a time. `crawl` says so when it starts.
+- Failed scrapes answer with Firecrawl Local's codes: 403 for a refused address, 408 for a timeout, 415 for a type fcb can't read. They were all 502.
+- A second URL for `crawl` or `map` is an error, and a flag that does nothing for a command gets a warning.
+- Nothing goes to Firecrawl Cloud that names an address on your machine or network, wherever in the request it stands. fcb also refuses to send what it can't check, such as a body that isn't UTF-8.
+- The binary has grown from 3.4 to 8.7 MB on macOS and from 3.7 to 9.5 MB on Linux. HTML pages take about 4% more CPU each than in 0.3.3 ([numbers](BENCHMARKS.md#040-next-to-033)).
+
 ## 0.3.3
 
 **Fixed**

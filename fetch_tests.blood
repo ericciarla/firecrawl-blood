@@ -25,7 +25,8 @@ test "a site that answers 404 to anyone who takes markdown is scraped, crawled a
 
 priv fn status_of(any: u16, html: u16) -> u16 {
     provide { Picky(any, html) } {
-        let r = fetch_page("https://e.com/", 1000, true) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return 0 }
+        let away = false
+        let r = fetch_page("https://e.com/", 1000, true, [], mut away) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return 0 }
         r.status
     }
 }
@@ -40,6 +41,81 @@ test "only a 4xx is asked about again, and only a better reply replaces it" {
     assert status_of(404, 503) == 404
     assert status_of(404, 0) == 404
     assert status_of(0, 200) == 0
+}
+
+/// Fails the first `times` requests in the way of `kind`, and answers the n-th with status 200 + n.
+priv layer Flaky(times: u16, kind: http.RequestError): Web {
+    let seen: std.sync.Shared<std.sync.Mutex<u16>> = std.sync.Shared.new_mutex<u16>(0)
+    fn send(req: http.ClientRequest, _follow: bool) -> http.ClientResponse fails { http.ClientError } {
+        let n: u16 = std.sync.Shared.with_mutex(seen) { mut s => s += 1; s }
+        if n <= times { fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: kind.clone() } }
+        http.ClientResponse { status: 200 + n, url: req.url.clone() }
+    }
+}
+
+/// The status of the answer, or 0.
+priv fn answer(req: http.ClientRequest) -> u16 needs { Web } {
+    let r = Web.send(req, false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return 0 }
+    r.status
+}
+
+test "a connection that fails is tried once more, and other failures are not" {
+    let refused = http.RequestError.Connect { detail: "" }
+    let broken = http.RequestError.Transport { detail: "" }
+    let get = request("https://e.com/", 5000)
+    let post = http.ClientRequest.post("https://e.com/")
+    // What was sent in full may have arrived, and sending it again could do it twice.
+    let cases: Vec<(u16, http.RequestError, http.ClientRequest, u16)> = [
+        (0, refused.clone(), get.clone(), 201),
+        (1, refused.clone(), get.clone(), 202),
+        (2, refused.clone(), get.clone(), 0),
+        (1, broken.clone(), get.clone(), 202),
+        (1, .Dns { host: "e.com", detail: "" }, get.clone(), 202),
+        (1, .Timeout { phase: .Connect }, get.clone(), 0),
+        (1, .Timeout { phase: .Connect }, post.clone(), 0),
+        (1, .Timeout { phase: .Header }, get.clone(), 0),
+        (1, .Timeout { phase: .Total }, get.clone(), 0),
+        (1, .Tls { kind: .Expired, detail: "" }, get.clone(), 0),
+        (1, .PrivateAddress { host: "e.com", addr: "" }, get.clone(), 0),
+        (1, refused.clone(), post.clone(), 202),
+        (1, broken.clone(), post.clone(), 0),
+    ]
+    let wrong: Vec<str> = []
+    for i in 0..cases.len() {
+        let (times, kind, req, want) = cases[i].clone()
+        let got = provide { Flaky(times, kind), Still } { provide { Patient } { answer(req) } }
+        if got != want { wrong.push("case $i: $got") }
+    }
+    assert wrong == []
+}
+
+test "a slow site has all of the time it was given" {
+    let t = request("https://e.com/", 90_000).timeout
+    assert t.total_ms == 90_000
+    assert t.headers_ms == 90_000
+    assert t.idle_ms == 90_000
+}
+
+/// What is said of a TLS connection that did not come about.
+priv fn tls_fault(kind: http.TlsErrorKind, detail: str) -> str {
+    fault_of(http.ClientError.Request { method: .Get, url: "https://e.com/", kind: .Tls { kind, detail: detail.clone() } }).error
+}
+
+test "a site with neither TLS 1.3 nor 1.2 is named as one" {
+    assert tls_fault(.Handshake, "over TLS 1.2, the site refused with alert 70").starts_with("The site took neither a TLS 1.3 nor a TLS 1.2 connection")
+    assert !tls_fault(.Expired, "at: Phase.Certificate").contains("1.3")
+}
+
+test "a map whose page can't be read says why" {
+    let down: http.StubReply = .Err { kind: .Connect { detail: "Connection refused" } }
+    provide { Names, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(down) }), Direct, AtOnce } {
+        let c = api.Crawl.map(api.MapSpec { url: "https://e.com/" }, test_key())?
+        let warnings: Vec<str> = ["Before."]
+        assert run_map(move c, "", mut warnings).len() == 0
+        assert warnings.len() == 2
+        assert warnings[1].starts_with("https://e.com/ could not be read, so its links are missing: ")
+        assert warnings[1].ends_with("Connection refused")
+    }
 }
 
 /// The markdown of a page of `body` bytes that came with the Content-Type `ctype`.
@@ -136,4 +212,27 @@ test "a site's address is looked up once, not for every request, and is still ch
             }
         }
     }
+}
+
+priv fn pem_now() -> str needs { std.sys.TlsRoots } {
+    match std.sys.TlsRoots.system_roots() catch { std.sys.IoError { .. } => return "failed" } {
+        .Pem { bytes } => std.text.from_utf8_lossy(bytes.view_of()),
+        .Der { .. } => "der",
+    }
+}
+
+test "the file SSL_CERT_FILE names takes the place of the system's certificates" {
+    provide { std.sys.MemFs, std.sys.TlsRoots.Test } {
+        std.sys.Fs.write("/ours.pem", b"ours")?
+        std.sys.TlsRoots.Test.set_pem(b"the system's")
+        assert provide { RootsIn("") } { pem_now() } == "the system's"
+        assert provide { RootsIn("/ours.pem") } { pem_now() } == "ours"
+        assert provide { RootsIn("/gone.pem") } { pem_now() } == "failed"
+    }
+}
+
+test "a body that can't be unpacked says whose fault it is" {
+    assert undecoded("gzip") == "The compressed body is damaged or too large."
+    assert undecoded("br").contains("'br'")
+    assert undecoded("gzip, br") == "The compressed body is damaged or too large."
 }

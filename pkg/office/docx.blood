@@ -1,0 +1,914 @@
+/// Word documents: DOCX, DOCM and the ISO strict spelling of both.
+namespace fcb.office
+
+priv fn w(name: str) -> u64 { q(NS_W, name) }
+
+priv const W_VAL: u64 = w("val")
+priv const W_ID: u64 = w("id")
+priv const W_P: u64 = w("p")
+priv const W_PPR: u64 = w("pPr")
+priv const W_R: u64 = w("r")
+priv const W_RPR: u64 = w("rPr")
+priv const W_T: u64 = w("t")
+priv const W_TBL: u64 = w("tbl")
+priv const W_TR: u64 = w("tr")
+priv const W_TC: u64 = w("tc")
+priv const W_TCPR: u64 = w("tcPr")
+priv const W_TRPR: u64 = w("trPr")
+priv const W_SDT: u64 = w("sdt")
+priv const W_SDT_CONTENT: u64 = w("sdtContent")
+priv const W_CUSTOM: u64 = w("customXml")
+priv const W_NUM_ID: u64 = w("numId")
+priv const W_NUM_PR: u64 = w("numPr")
+priv const W_LVL: u64 = w("lvl")
+priv const W_ILVL: u64 = w("ilvl")
+priv const W_B: u64 = w("b")
+priv const W_I: u64 = w("i")
+priv const W_STRIKE: u64 = w("strike")
+priv const W_DSTRIKE: u64 = w("dstrike")
+priv const W_RSTYLE: u64 = w("rStyle")
+priv const W_PSTYLE: u64 = w("pStyle")
+priv const W_OUTLINE: u64 = w("outlineLvl")
+priv const W_TAB: u64 = w("tab")
+priv const W_BR: u64 = w("br")
+priv const W_CR: u64 = w("cr")
+priv const W_TXBX: u64 = w("txbxContent")
+priv const W_VMERGE: u64 = w("vMerge")
+priv const W_HMERGE: u64 = w("hMerge")
+priv const W_SPAN: u64 = w("gridSpan")
+priv const MC_ALT: u64 = q(NS_MC, "AlternateContent")
+priv const MC_FALLBACK: u64 = q(NS_MC, "Fallback")
+priv const M_PARA: u64 = q(NS_M, "oMathPara")
+
+/// The namespaces of markup this reader understands, for `mc:AlternateContent`.
+priv const DOCX_KNOWS: u64 = (1 << NS_W) | (1 << NS_A) | (1 << NS_PIC) | (1 << NS_WP) | (1 << NS_MC) | (1 << NS_CHART) | (1 << NS_DGM) | (1 << NS_VML) | (1 << NS_O) | (1 << NS_WPS) | (1 << NS_WPG)
+
+/// The `w:val` of a child, or `.None`.
+priv fn val(x: Xml, n: u32, key: u64) -> Option<view str> {
+    if n == 0 { return .None }
+    let c = x.find(n, key)
+    if c == 0 { .None } else { x.attr(c, W_VAL) }
+}
+
+/// Whether an element that is there switches its property on.
+priv fn is_on(x: Xml, c: u32) -> bool {
+    match x.attr(c, W_VAL) {
+        .Some(v) => !(v == "0" || v == "false" || v == "off" || v == "none"),
+        .None => true,
+    }
+}
+
+/// Whether a child is there and on.
+priv fn child_on(x: Xml, n: u32, key: u64) -> bool {
+    if n == 0 { return false }
+    let c = x.find(n, key)
+    c != 0 && is_on(x, c)
+}
+
+/// A run's own formatting: which of [[BOLD]], [[ITALIC]] and [[STRIKE]] it sets, and to what.
+@derive(Copy)
+struct Emphasis { set: u8 = 0, on: u8 = 0 }
+
+fn Emphasis.over(e: Emphasis, base: u8) -> u8 { (base & ~e.set) | e.on }
+
+priv fn emphasis(x: Xml, rpr: u32) -> Emphasis {
+    let e = Emphasis {}
+    let c = x.kid(rpr)
+    while c != 0 {
+        let k = x.key(c)
+        let bit: u8 = if k == W_B { BOLD } else if k == W_I { ITALIC } else if k == W_STRIKE || k == W_DSTRIKE { STRIKE } else { 0 }
+        // Two kinds of strike count as one that either switches on.
+        if bit != 0 && ((e.set & bit) == 0 || bit == STRIKE) {
+            e.set |= bit
+            if is_on(x, c) { e.on |= bit }
+        }
+        c = x.sib(c, rpr)
+    }
+    e
+}
+
+priv const UNSET: u8 = 255
+
+/// A style with everything it takes from the ones it is based on.
+struct Style {
+    /// Where the one it is based on is, or its own place when there is none.
+    parent: u64
+    /// Whether an odd number of styles up the chain switches each kind of emphasis on. Bold and
+    /// its like are toggles: on over on is off.
+    toggles: u8
+    /// 1 to 9, 0 for explicitly none, or [[UNSET]].
+    heading: u8
+    styled: Styled
+    list: Option<u64>
+    /// The list its own properties name, as a numbering style's do.
+    own_list: Option<u64>
+}
+
+/// A document's styles, sorted by id.
+struct Styles { ids: Vec<str> = [], v: Vec<Style> = [], defaults: u8 = 0 }
+
+/// 1 to 9 for an outline level's `0` to `8`, 0 for body text, or [[UNSET]].
+priv fn outline(v: Option<view str>) -> u8 {
+    match v {
+        .Some(t) => match number(t) { .Some(n) => if n < 9 { n.to_u8() + 1 } else if n < 256 { 0 } else { UNSET }, .None => UNSET },
+        .None => UNSET,
+    }
+}
+
+priv fn heading_by_name(name: str) -> u8 {
+    let n = lowered(name)
+    if n == "title" { return 1 }
+    if n.starts_with("heading ") && number(trimmed(n[8..])) is .Some(l) && l < 256 { return std.num.clamp(l, 1, 9).to_u8() }
+    UNSET
+}
+
+priv fn read_styles(x: Xml) -> Styles {
+    let s = Styles {}
+    let root = x.find(0, w("styles"))
+    if root == 0 { return s }
+    let d = x.find(root, w("docDefaults"))
+    if d != 0 { d = x.find(d, w("rPrDefault")) }
+    if d != 0 { d = x.find(d, W_RPR) }
+    if d != 0 { s.defaults = emphasis(x, d).on }
+    let based: Vec<(str, u32)> = []
+    let key = w("style")
+    let c = x.find(root, key)
+    while c != 0 {
+        if x.attr(c, w("styleId")) is .Some(id) { based.push((own(id), c)) }
+        c = x.find_after(c, root, key)
+    }
+    based.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    for i in 0..based.len() {
+        let n = based[i].1
+        let name = val(x, n, w("name")) ?? ""
+        let ppr = x.find(n, W_PPR)
+        let rpr = x.find(n, W_RPR)
+        let heading = heading_by_name(name)
+        if heading == UNSET { heading = outline(val(x, ppr, W_OUTLINE)) }
+        let np: u32 = if ppr != 0 { x.find(ppr, W_NUM_PR) } else { 0 }
+        let list: Option<u64> = match val(x, np, W_NUM_ID) { .Some(v) => number(v), .None => .None }
+        s.ids.push(own(based[i].0))
+        s.v.push(Style {
+            parent: i, toggles: if rpr != 0 { emphasis(x, rpr).on } else { 0 }
+            heading, styled: styled_by_name(name), list, own_list: list
+        })
+    }
+    for i in 0..based.len() {
+        if val(x, based[i].1, w("basedOn")) is .Some(p) && find_id(s.ids, p) is .Some(k) { s.v[i].parent = k }
+    }
+    s.inherit()
+    s
+}
+
+/// Hands down what styles take from the ones they are based on. A circle ends where it closes.
+priv fn Styles.inherit(mut s: Styles) {
+    // 0 not seen yet, 1 on the way up, 2 done.
+    let state: Vec<u8> = std.Vec.filled(s.v.len(), 0u8)
+    let way: Vec<u64> = []
+    for i in 0..s.v.len() {
+        let at = i
+        while state[at] == 0 {
+            state[at] = 1
+            way.push(at)
+            at = s.v[at].parent
+        }
+        if way.len() > 0 && state[at] == 1 {
+            let top = way[way.len() - 1]
+            s.v[top].parent = top
+        }
+        while way.try_pop() is .Some(k) {
+            state[k] = 2
+            let p = s.v[k].parent
+            if p == k { continue }
+            s.v[k].toggles ^= s.v[p].toggles
+            if s.v[k].heading == UNSET { s.v[k].heading = s.v[p].heading }
+            if s.v[k].styled == Styled.None { s.v[k].styled = s.v[p].styled }
+            if s.v[k].list is .None { s.v[k].list = s.v[p].list }
+        }
+    }
+}
+
+struct Level {
+    /// `.None` when numbering is suppressed.
+    marker: Option<Marker> = .Some(.Bullet)
+    start: u64 = 1
+    /// Restarts after a level below this one, after any lower level, or never when 0.
+    restart: Option<u64> = .None
+    pattern: Pattern = Pattern {}
+    /// The paragraph style bound to this level.
+    style: str = ""
+}
+
+/// One numbered list of the document, with where its counting is.
+struct Numbers {
+    levels: Vec<Level> = []
+    values: [u64; 9] = [0; 9]
+    /// Bits of the levels that have counted, and of those that start over.
+    begun: u32 = 0
+    again: u32 = 0
+}
+
+/// `nums` has no levels until the list is first used.
+struct NumDef { id: u64, base: str, node: u32, nums: Numbers = Numbers {} }
+
+struct Numbering {
+    x: Option<Xml> = .None
+    /// The definitions lists are made from, sorted by id, and where they are.
+    base_ids: Vec<str> = []
+    bases: Vec<u32> = []
+    /// Sorted by id.
+    lists: Vec<NumDef> = []
+}
+
+priv fn read_numbering(move x: Xml) -> Numbering {
+    let n = Numbering {}
+    let root = x.find(0, w("numbering"))
+    if root == 0 { return n }
+    let key = w("abstractNum")
+    let bases: Vec<(str, u32)> = []
+    let c = x.find(root, key)
+    while c != 0 {
+        if x.attr(c, w("abstractNumId")) is .Some(id) { bases.push((own(id), c)) }
+        c = x.find_after(c, root, key)
+    }
+    bases.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    for b in bases { n.base_ids.push(own(b.0)); n.bases.push(b.1) }
+    key = w("num")
+    c = x.find(root, key)
+    while c != 0 {
+        if x.attr(c, W_NUM_ID) is .Some(v) && number(v) is .Some(id) && val(x, c, w("abstractNumId")) is .Some(base) {
+            n.lists.push(NumDef { id, base: own(base), node: c })
+        }
+        c = x.find_after(c, root, key)
+    }
+    n.lists.sort_by { a, b => a.id.cmp(b.id) }
+    n.x = .Some(x)
+    n
+}
+
+fn Numbering.at(n: Numbering, id: u64) -> Option<u64> {
+    let i = n.lists.view_of().partition_point { e => e.id <= id }
+    if i > 0 && n.lists[i - 1].id == id { .Some(i - 1) } else { .None }
+}
+
+fn Numbering.base(n: Numbering, id: str) -> u32 {
+    match find_id(n.base_ids, id) { .Some(i) => n.bases[i], .None => 0 }
+}
+
+priv fn start_of(v: Option<view str>) -> Option<u64> {
+    let n = signed(v?)?
+    .Some(std.num.clamp(n, 0, 2_147_483_647).to_u64())
+}
+
+priv fn read_level(x: Xml, n: u32) -> Level {
+    let fmt = val(x, n, w("numFmt")) ?? "bullet"
+    let marker: Option<Marker> = if fmt == "none" { .None }
+        else if fmt == "bullet" { .Some(.Bullet) }
+        else if fmt == "lowerLetter" { .Some(.LowerAlpha) }
+        else if fmt == "upperLetter" { .Some(.UpperAlpha) }
+        else if fmt == "lowerRoman" { .Some(.LowerRoman) }
+        else if fmt == "upperRoman" { .Some(.UpperRoman) }
+        else { .Some(.Decimal) }
+    let l = Level { marker, start: start_of(val(x, n, w("start"))) ?? 1 }
+    if val(x, n, w("lvlRestart")) is .Some(v) { l.restart = number(v) }
+    if marker is .Some(m) && m.ordered() {
+        if val(x, n, w("lvlText")) is .Some(t) { l.pattern.text = percent_pattern(t) }
+        l.pattern.legal = child_on(x, n, w("isLgl"))
+    }
+    if val(x, n, W_PSTYLE) is .Some(p) { l.style = own(p) }
+    l
+}
+
+/// Works out the levels of the list at `i` the first time it is used.
+fn Numbering.make(mut n: Numbering, i: u64, styles: Styles) -> bool {
+    if n.lists[i].nums.levels.len() > 0 { return true }
+    let .Some(levels) = n.levels_of(i, styles) else { return false }
+    n.lists[i].nums.levels = levels
+    true
+}
+
+fn Numbering.levels_of(n: Numbering, i: u64, styles: Styles) -> Option<Vec<Level>> {
+    let .Some(x) = n.x else { return .None }
+    let base = n.base(n.lists[i].base)
+    if base == 0 { return .None }
+    // A numbering style can stand between the list and its levels.
+    for _ in 0..16 {
+        let .Some(link) = val(x, base, w("numStyleLink")) else { break }
+        let .Some(s) = find_id(styles.ids, link) else { break }
+        let .Some(id) = styles.v[s].own_list else { break }
+        let .Some(k) = n.at(id) else { break }
+        let next = n.base(n.lists[k].base)
+        if next == 0 { return .None }
+        if next == base { break }
+        base = next
+    }
+    let levels: Vec<Level> = []
+    for _ in 0..9 { levels.push(Level {}) }
+    let c = x.find(base, W_LVL)
+    while c != 0 {
+        let l = level_index(x, c)
+        if l < 9 { levels[l] = read_level(x, c) }
+        c = x.find_after(c, base, W_LVL)
+    }
+    let node = n.lists[i].node
+    let o = x.find(node, w("lvlOverride"))
+    while o != 0 {
+        let l = level_index(x, o)
+        if l < 9 {
+            let r = x.find(o, W_LVL)
+            if r != 0 { levels[l] = read_level(x, r) }
+            if start_of(val(x, o, w("startOverride"))) is .Some(s) { levels[l].start = s }
+        }
+        o = x.find_after(o, node, w("lvlOverride"))
+    }
+    .Some(levels)
+}
+
+priv fn level_index(x: Xml, n: u32) -> u64 { match x.attr(n, W_ILVL) { .Some(v) => number(v) ?? 0, .None => 0 } }
+
+/// Counts one paragraph at level `l` and returns its number, with its text when the number and
+/// the marker don't already say it.
+fn Numbers.next(mut n: Numbers, l: u64, m: Marker) -> (u64, Option<str>) {
+    let bit = 1u32 << l.to_u32()
+    if (n.begun & bit) == 0 || (n.again & bit) != 0 {
+        n.values[l] = n.levels[l].start
+        n.begun |= bit
+        n.again &= ~bit
+    } else { n.values[l] = n.values[l].saturating_add(1) }
+    for k in (l + 1)..9 {
+        let restarts = match n.levels[k].restart { .None => true, .Some(r) => l < r }
+        if restarts { n.again |= 1u32 << k.to_u32() }
+    }
+    let kinds: [Marker; 9] = [.Decimal; 9]
+    let values: [u64; 9] = [0; 9]
+    for k in 0..9u64 {
+        kinds[k] = n.levels[k].marker ?? Marker.Decimal
+        let b = 1u32 << k.to_u32()
+        values[k] = if (n.begun & b) != 0 && (n.again & b) == 0 { n.values[k] } else { n.levels[k].start }
+    }
+    (n.values[l], number_label(n.levels[l].pattern, m, n.values[l], kinds, values))
+}
+
+/// What the parts of one document share.
+struct Docx {
+    pkg: Pkg
+    styles: Styles = Styles {}
+    numbering: Numbering = Numbering {}
+    /// The part being read and its relationships.
+    part: str = ""
+    rels: Rels = Rels {}
+    /// Table positions made up by spans and fillers so far.
+    spent: u64 = 0
+}
+
+struct Walker {
+    /// The emphasis runs start from.
+    base: u8
+    pieces: Vec<Piece> = []
+    line: Vec<Inline> = []
+    fields: Fields = Fields {}
+}
+
+fn Walker.put(mut k: Walker, move i: Inline) { k.fields.put(mut k.line, move i) }
+
+fn Walker.text(mut k: Walker, s: str, style: u8) { k.fields.text(mut k.line, s, style) }
+
+/// Puts blocks where the line has come to.
+fn Walker.blocks(mut k: Walker, move b: Vec<Block>) {
+    if b.len() == 0 { return }
+    if k.line.len() > 0 { k.pieces.push(.Line(std.mem.replace(mut k.line, []))) }
+    k.pieces.push(.Blocks(b))
+}
+
+fn Walker.finish(move k: Walker) -> Vec<Piece> {
+    k.fields.close(mut k.line)
+    if k.line.len() > 0 { k.pieces.push(.Line(k.line)) }
+    k.pieces
+}
+
+/// The text of all pieces as one line, and their blocks.
+priv fn split_pieces(move v: Vec<Piece>) -> (Vec<Inline>, Vec<Block>) {
+    let line: Vec<Inline> = []
+    let blocks: Vec<Block> = []
+    for p in move v {
+        match move p {
+            .Line(content) => { for i in move content { line.push(i) } },
+            .Blocks(b) => { for e in move b { blocks.push(e) } },
+        }
+    }
+    (line, blocks)
+}
+
+priv fn docx(move pkg: Pkg) -> (Doc, Pkg) fails { Error } {
+    let d = Docx { pkg }
+    let root = d.pkg.rels("")?
+    let main = root.typed("", REL_MAIN, "word/document.xml")
+    if !d.pkg.has(main) && d.pkg.has("word/document.xml") { main = "word/document.xml" }
+    d.rels = d.pkg.rels(main)?
+    if d.pkg.xml(d.rels.typed(main, REL_STYLES, "styles.xml"))? is .Some(x) { d.styles = read_styles(x) }
+    if d.pkg.xml(d.rels.typed(main, REL_NUMBERING, "numbering.xml"))? is .Some(x) { d.numbering = read_numbering(x) }
+    let feet = d.rels.typed(main, REL_FOOTNOTES, "footnotes.xml")
+    let ends = d.rels.typed(main, REL_ENDNOTES, "endnotes.xml")
+    let out = Doc {}
+    let x = d.pkg.main_xml(main)?
+    d.part = main
+    let body = x.find(0, w("document"))
+    if body != 0 { body = x.find(body, w("body")) }
+    if body == 0 { fail malformed("${d.part} has no document body") }
+    let around = margins(mut d, x)?
+    for b in move around.0 { out.blocks.push(b) }
+    let read = blocks_of(mut d, x, body)?
+    for b in move read { out.blocks.push(b) }
+    out.tail = around.1
+    notes_of(mut d, move feet, w("footnotes"), w("footnote"), "fn", mut out.notes)?
+    notes_of(mut d, move ends, w("endnotes"), w("endnote"), "en", mut out.notes)?
+    (out, d.pkg)
+}
+
+priv fn notes_of(mut d: Docx, move part: str, root: u64, key: u64, prefix: str, mut out: Vec<Note>) fails { Error } {
+    let .Some(x) = d.pkg.xml(part)? else { return }
+    let r = x.find(0, root)
+    if r == 0 { return }
+    d.rels = d.pkg.rels(part)?
+    d.part = part
+    let c = x.find(r, key)
+    while c != 0 {
+        let kind = x.attr(c, w("type")) ?? ""
+        let rule = kind == "separator" || kind == "continuationSeparator" || kind == "continuationNotice"
+        if !rule && x.attr(c, W_ID) is .Some(id) {
+            let name = "$prefix$id"
+            out.push(Note { id: name, blocks: blocks_of(mut d, x, c)? })
+        }
+        c = x.find_after(c, r, key)
+    }
+}
+
+/// The text of the headers and footers the sections refer to, each once.
+priv fn margins(mut d: Docx, x: Xml) -> (Vec<Block>, Vec<Block>) fails { Error } {
+    let out: (Vec<Block>, Vec<Block>) = ([], [])
+    let head = w("headerReference")
+    let foot = w("footerReference")
+    let seen: Vec<str> = []
+    let left: u64 = 256
+    for i in 1..x.nodes.len() {
+        let k = x.nodes[i].key
+        if k != head && k != foot { continue }
+        if left == 0 { break }
+        left -= 1
+        let .Some(id) = x.attr_any(i.to_u32(), R_ID) else { continue }
+        let .Some(r) = d.rels.at(id) else { continue }
+        if d.rels.v[r].kind != (if k == head { REL_HEADER } else { REL_FOOTER }) { continue }
+        let part = d.rels.part(d.part, id)
+        if part.len() == 0 || seen.contains(part) { continue }
+        if d.pkg.xml(part)? is .Some(p) {
+            if k == head { margin_text(p, mut out.0) } else { margin_text(p, mut out.1) }
+        }
+        seen.push(part)
+    }
+    out
+}
+
+/// Each outermost paragraph of a header or footer as text.
+priv fn margin_text(x: Xml, mut out: Vec<Block>) {
+    let p = x.below(0, 0, W_P)
+    while p != 0 {
+        let e = x.end(p)
+        let line: Vec<Inline> = []
+        let i = p + 1
+        while i < e {
+            let k = x.key(i)
+            if k == MC_FALLBACK || k == w("moveFrom") || k == W_PPR { i = x.end(i); continue }
+            if k == W_T { add_clean(mut line, x.text_of(i), 0) }
+            else if k == W_TAB { add_text(mut line, "\t", 0) }
+            else if k == W_BR || k == W_CR { line.push(.Break) }
+            i += 1
+        }
+        if !inlines_empty(line) { out.push(.Para(line)) }
+        p = x.below(0, e, W_P)
+    }
+}
+
+priv fn blocks_of(mut d: Docx, x: Xml, n: u32) -> Vec<Block> fails { Error } {
+    let out: Vec<Block> = []
+    let runs = Runs {}
+    collect(mut d, x, n, mut out, mut runs)?
+    runs.flush(mut out)
+    out
+}
+
+priv fn collect(mut d: Docx, x: Xml, n: u32, mut out: Vec<Block>, mut runs: Runs) fails { Error } {
+    let c = x.kid(n)
+    while c != 0 {
+        let k = x.key(c)
+        if k == W_P { paragraph(mut d, x, c, mut out, mut runs)? }
+        else if k == W_TBL {
+            runs.flush(mut out)
+            table(mut d, x, c, mut out)?
+        }
+        else if k == W_SDT {
+            let s = x.find(c, W_SDT_CONTENT)
+            if s != 0 { collect(mut d, x, s, mut out, mut runs)? }
+        }
+        else if k == W_CUSTOM || k == w("ins") || k == w("moveTo") { collect(mut d, x, c, mut out, mut runs)? }
+        else if k == MC_ALT {
+            let b = x.branch(c, DOCX_KNOWS)
+            if b != 0 { collect(mut d, x, b, mut out, mut runs)? }
+        }
+        else if k == M_PARA || k == M_OMATH {
+            runs.flush(mut out)
+            for t in move omath_lines(x, c) { out.push(.Math(t)) }
+        }
+        c = x.sib(c, n)
+    }
+}
+
+priv fn paragraph(mut d: Docx, x: Xml, p: u32, mut out: Vec<Block>, mut runs: Runs) fails { Error } {
+    let ppr = x.find(p, W_PPR)
+    let style: Option<u64> = .None
+    let heading = UNSET
+    let np: u32 = 0
+    if ppr != 0 {
+        if val(x, ppr, W_PSTYLE) is .Some(id) { style = find_id(d.styles.ids, id) }
+        heading = outline(val(x, ppr, W_OUTLINE))
+        np = x.find(ppr, W_NUM_PR)
+    }
+    let base = d.styles.defaults
+    let styled = Styled.None
+    if style is .Some(i) {
+        base ^= d.styles.v[i].toggles
+        styled = d.styles.v[i].styled
+        if heading == UNSET { heading = d.styles.v[i].heading }
+    }
+    let kind: ParaKind = .Plain
+    let entry = numbered_entry(mut d, x, np, style)
+    if heading != UNSET && heading != 0 {
+        let label: str = ""
+        if entry is .Some(e) && e.marker.ordered() { label = shown_number(e.label.clone(), e.marker, e.number) }
+        kind = .Heading { level: heading, label, base }
+    } else if entry is .Some(_) {
+        if entry.take() is .Some(e) { kind = .Item(e) }
+    } else if styled != Styled.None { kind = .Styled(styled) }
+    let k = Walker { base }
+    walk(mut d, x, p, mut k)?
+    emit(move kind, k.finish(), mut out, mut runs)
+}
+
+/// The place in a list a paragraph has, from its own properties over its style's. This counts it.
+priv fn numbered_entry(mut d: Docx, x: Xml, np: u32, style: Option<u64>) -> Option<ListEntry> {
+    let id: Option<u64> = match val(x, np, W_NUM_ID) { .Some(v) => number(v), .None => .None }
+    if id is .None && style is .Some(i) { id = d.styles.v[i].list }
+    let list = id?
+    if list == 0 { return .None }
+    let at = d.numbering.at(list)?
+    if !d.numbering.make(at, d.styles) { return .None }
+    let level: Option<u64> = match val(x, np, W_ILVL) { .Some(v) => number(v), .None => .None }
+    if level is .None && style is .Some(i) { level = .Some(d.bound_level(i, at)) }
+    let raw = level ?? 0
+    let l = std.num.min(raw, 8)
+    let marker = d.numbering.lists[at].nums.levels[l].marker?
+    let counted: (u64, Option<str>) = if marker.ordered() { d.numbering.lists[at].nums.next(l, marker) } else { (0, .None) }
+    .Some(ListEntry { level: raw, list, marker, number: counted.0, label: counted.1, blocks: [] })
+}
+
+/// The level of a list that a style, or the nearest one it is based on, is bound to.
+fn Docx.bound_level(d: Docx, style: u64, list: u64) -> u64 {
+    let i = style
+    for _ in 0..100 {
+        for l in 0..9u64 { if d.numbering.lists[list].nums.levels[l].style == d.styles.ids[i] { return l } }
+        if d.styles.v[i].parent == i { break }
+        i = d.styles.v[i].parent
+    }
+    0
+}
+
+/// Reads what is inside a paragraph, or inside anything that groups runs.
+priv fn walk(mut d: Docx, x: Xml, n: u32, mut k: Walker) fails { Error } {
+    let c = x.kid(n)
+    while c != 0 {
+        let e = x.key(c)
+        if e == W_R { run(mut d, x, c, mut k)? }
+        else if e == W_PPR || x.is_text(c) { }
+        else if e == w("bookmarkStart") {
+            if x.attr(c, w("name")) is .Some(name) && name != "_GoBack" { k.put(.Anchor(own(name))) }
+        }
+        else if e == w("hyperlink") {
+            let target = d.link_of(x, c)
+            let inner = Walker { base: k.base }
+            walk(mut d, x, c, mut inner)?
+            let got = split_pieces(inner.finish())
+            match move target {
+                // Without a text of its own the address shows.
+                .Some(t) => k.put(.Link { content: got.0, to: t.0, url: t.1 }),
+                .None => { for i in move got.0 { k.put(i) } },
+            }
+            k.blocks(got.1)
+        }
+        else if e == w("fldSimple") {
+            let inner = Walker { base: k.base }
+            walk(mut d, x, c, mut inner)?
+            let got = split_pieces(inner.finish())
+            for i in move field_result(x.attr(c, w("instr")) ?? "", got.0) { k.put(i) }
+            k.blocks(got.1)
+        }
+        else if e == W_SDT {
+            let s = x.find(c, W_SDT_CONTENT)
+            if s != 0 { walk(mut d, x, s, mut k)? }
+        }
+        else if e == w("ins") || e == w("smartTag") || e == w("moveTo") || e == W_CUSTOM || e == w("bdo") || e == w("dir") {
+            walk(mut d, x, c, mut k)?
+        }
+        else if e == MC_ALT {
+            let b = x.branch(c, DOCX_KNOWS)
+            if b != 0 { walk(mut d, x, b, mut k)? }
+        }
+        else if e == M_PARA {
+            let lines: Vec<Block> = []
+            for t in move omath_lines(x, c) { lines.push(.Math(t)) }
+            k.blocks(lines)
+        }
+        else if e == M_OMATH {
+            let t = omath(x, c)
+            if t.len() > 0 { k.put(.Math(t)) }
+        }
+        c = x.sib(c, n)
+    }
+}
+
+/// Where a `w:hyperlink` goes.
+fn Docx.link_of(d: Docx, x: Xml, n: u32) -> Option<(To, str)> {
+    let anchor = x.attr(n, w("anchor"))
+    if x.attr_q(n, R_ID) is .Some(id) && d.rels.at(id) is .Some(i) {
+        let url = own(d.rels.v[i].target)
+        if anchor is .Some(a) && a.len() > 0 && !url.contains("#") { url.push("#"); url.push(a) }
+        return .Some(if d.rels.v[i].external { classified(url) } else { (To.Relative, url) })
+    }
+    .Some((To.Anchor, own(anchor?)))
+}
+
+priv fn run(mut d: Docx, x: Xml, n: u32, mut k: Walker) fails { Error } {
+    let style = k.base
+    let rpr = x.find(n, W_RPR)
+    if rpr != 0 {
+        if val(x, rpr, W_RSTYLE) is .Some(id) && find_id(d.styles.ids, id) is .Some(i) { style ^= d.styles.v[i].toggles }
+        style = emphasis(x, rpr).over(style)
+    }
+    run_content(mut d, x, n, style, mut k)?
+}
+
+/// The symbol font that a run names.
+priv fn run_font(x: Xml, n: u32) -> u64 {
+    let rpr = x.find(n, W_RPR)
+    let f: u32 = if rpr != 0 { x.find(rpr, w("rFonts")) } else { 0 }
+    if f == 0 { return 0 }
+    let k = symbol_font(x.attr(f, w("ascii")) ?? "")
+    if k != 0 { k } else { symbol_font(x.attr(f, w("hAnsi")) ?? "") }
+}
+
+priv fn run_content(mut d: Docx, x: Xml, n: u32, style: u8, mut k: Walker) fails { Error } {
+    let c = x.kid(n)
+    while c != 0 {
+        let e = x.key(c)
+        if e == W_T {
+            let t = x.kid(c)
+            while t != 0 {
+                if x.is_text(t) {
+                    let s = x.str_of(t)
+                    if has_symbols(s) { k.text(symbols(run_font(x, n), s), style) } else { k.text(s, style) }
+                }
+                else { k.text(x.text_of(t), style) }
+                t = x.sib(t, c)
+            }
+        }
+        else if e == W_RPR || x.is_text(c) { }
+        else if e == W_TAB || e == w("ptab") { k.text(" ", 0) }
+        else if e == W_BR || e == W_CR { k.put(.Break) }
+        else if e == w("footnoteReference") {
+            if x.attr(c, W_ID) is .Some(id) { let name = "fn$id"; k.put(.Note(name)) }
+        }
+        else if e == w("endnoteReference") {
+            if x.attr(c, W_ID) is .Some(id) { let name = "en$id"; k.put(.Note(name)) }
+        }
+        else if e == w("drawing") || e == w("pict") || e == w("object") { drawing(mut d, x, c, mut k)? }
+        else if e == w("fldChar") {
+            let kind = x.attr(c, w("fldCharType")) ?? ""
+            if kind == "begin" { k.fields.begin(check_state(x, c)) }
+            else if kind == "separate" { k.fields.separate() }
+            else if kind == "end" { k.fields.end(mut k.line) }
+        }
+        else if e == w("instrText") { k.fields.instruct(x.text_of(c)) }
+        else if e == w("noBreakHyphen") { k.text("-", style) }
+        else if e == w("sym") {
+            let hex: [u8] = x.attr(c, w("char")) ?? ""
+            let v: u32 = 0
+            for h in hex { v = if std.text.is_ascii_hexdigit(h) { (v & 0xfff) * 16 + hex_digit(h).to_u32() } else { 0 } }
+            if v >= 0x20 {
+                let s: str = ""
+                push_scalar(mut s, symbol(symbol_font(x.attr(c, w("font")) ?? ""), v))
+                k.text(s, style)
+            }
+        }
+        else if e == w("ruby") {
+            let b = x.find(c, w("rubyBase"))
+            if b != 0 { walk(mut d, x, b, mut k)? }
+        }
+        else if e == MC_ALT {
+            let b = x.branch(c, DOCX_KNOWS)
+            if b != 0 { run_content(mut d, x, b, style, mut k)? }
+        }
+        c = x.sib(c, n)
+    }
+}
+
+/// The state of the check box a field starts: 0 none, 1 off, 2 on.
+priv fn check_state(x: Xml, n: u32) -> u8 {
+    let f = x.find(n, w("ffData"))
+    if f == 0 { return 0 }
+    let b = x.find(f, w("checkBox"))
+    if b == 0 { return 0 }
+    let s = x.find(b, w("checked"))
+    if s == 0 { s = x.find(b, w("default")) }
+    if s != 0 && is_on(x, s) { 2 } else { 1 }
+}
+
+/// A drawing, a VML picture or an embedded object: its text boxes, else its chart or diagram,
+/// else its description.
+priv fn drawing(mut d: Docx, x: Xml, n: u32, mut k: Walker) fails { Error } {
+    let e = x.end(n)
+    let i = n + 1
+    let boxed = false
+    let blocks: Vec<Block> = []
+    while i < e {
+        let key = x.key(i)
+        if key == MC_FALLBACK { i = x.end(i); continue }
+        if key == W_TXBX {
+            boxed = true
+            for b in move blocks_of(mut d, x, i)? { blocks.push(b) }
+            i = x.end(i)
+            continue
+        }
+        i += 1
+    }
+    if boxed { k.blocks(blocks); return }
+    let alt: str = ""
+    let props = x.below(n, 0, q(NS_WP, "docPr"))
+    if props != 0 && x.attr_any(props, q(0, "descr")) is .Some(t) { alt = cleaned(t) }
+    let c = x.below(n, 0, q(NS_CHART, "chart"))
+    if c != 0 && x.attr_q(c, R_ID) is .Some(id) {
+        let part = d.rels.part(d.part, id)
+        if part.len() > 0 && d.pkg.xml(part)? is .Some(p) { k.blocks(chart_blocks(p, mut d.spent)) }
+        return
+    }
+    c = x.below(n, 0, q(NS_DGM, "relIds"))
+    if c != 0 && x.attr_q(c, q(NS_R, "dm")) is .Some(id) {
+        let part = d.rels.part(d.part, id)
+        if part.len() > 0 && d.pkg.xml(part)? is .Some(p) { k.blocks(diagram_blocks(p)) }
+        return
+    }
+    c = x.below(n, 0, q(NS_O, "OLEObject"))
+    if c != 0 {
+        if blank(alt) { let id = x.attr_any(c, q(0, "ProgID")) ?? "object"; alt = "Embedded object: $id" }
+        k.put(.Image { alt, url: "" })
+        return
+    }
+    let id: Option<view str> = .None
+    c = x.below(n, 0, q(NS_A, "blip"))
+    if c != 0 {
+        id = x.attr_q(c, R_EMBED)
+        if id is .None { id = x.attr_q(c, R_LINK) }
+    }
+    if id is .None {
+        c = x.below(n, 0, q(NS_VML, "imagedata"))
+        if c != 0 { id = x.attr_q(c, R_ID) }
+    }
+    let url: str = ""
+    let there = !blank(alt)
+    if id is .Some(rel) && d.rels.at(rel) is .Some(r) {
+        if d.rels.v[r].external { url = own(d.rels.v[r].target); there = true }
+        else if d.pkg.has(d.rels.part(d.part, rel)) { there = true }
+    }
+    if there { k.put(.Image { alt, url }) }
+}
+
+/// A cell of the source's table.
+struct Tc {
+    /// 0 for a gap the row leaves before or after its cells.
+    node: u32
+    /// Cells an old-style horizontal merge folds into this one.
+    merged: Vec<u32> = []
+    cols: u64 = 1
+    rows: u64 = 1
+    /// Goes on the cell above it.
+    covered: bool = false
+}
+
+priv fn cells_of(x: Xml, n: u32, mut out: Vec<Tc>) {
+    let c = x.kid(n)
+    while c != 0 {
+        let k = x.key(c)
+        if k == W_TC {
+            let p = x.find(c, W_TCPR)
+            let t = Tc { node: c }
+            let folded = false
+            if p != 0 {
+                let v = x.find(p, W_VMERGE)
+                t.covered = v != 0 && !(x.attr(v, W_VAL) is .Some(s) && s == "restart")
+                if val(x, p, W_SPAN) is .Some(s) { t.cols = std.num.clamp(number(s) ?? 1, 1, 1000) }
+                let h = x.find(p, W_HMERGE)
+                folded = h != 0 && !(x.attr(h, W_VAL) is .Some(s) && s == "restart")
+            }
+            let last = out.len()
+            if folded && last > 0 && !out[last - 1].covered {
+                out[last - 1].cols += t.cols
+                out[last - 1].merged.push(c)
+            } else { out.push(t) }
+        }
+        else if k == W_SDT {
+            let s = x.find(c, W_SDT_CONTENT)
+            if s != 0 { cells_of(x, s, mut out) }
+        }
+        else if k == W_CUSTOM { cells_of(x, c, mut out) }
+        c = x.sib(c, n)
+    }
+}
+
+priv fn rows_of(x: Xml, n: u32, mut out: Vec<u32>) {
+    let c = x.kid(n)
+    while c != 0 {
+        let k = x.key(c)
+        if k == W_TR { out.push(c) }
+        else if k == W_SDT {
+            let s = x.find(c, W_SDT_CONTENT)
+            if s != 0 { rows_of(x, s, mut out) }
+        }
+        else if k == W_CUSTOM { rows_of(x, c, mut out) }
+        c = x.sib(c, n)
+    }
+}
+
+/// The columns a row leaves free before or after its cells.
+fn Docx.gap(mut d: Docx, x: Xml, props: u32, key: u64) -> u64 fails { Error } {
+    let n: u64 = match val(x, props, key) { .Some(v) => std.num.min(number(v) ?? 0, 1000), .None => 0 }
+    d.spent += n
+    if d.spent > MAX_EXPANSION { fail too_big("max_expansion", "tables leave over $MAX_EXPANSION positions free") }
+    n
+}
+
+priv fn table(mut d: Docx, x: Xml, n: u32, mut out: Vec<Block>) fails { Error } {
+    let trs: Vec<u32> = []
+    rows_of(x, n, mut trs)
+    let rows: Vec<Vec<Tc>> = []
+    let header: u64 = 0
+    for i in 0..trs.len() {
+        let pr = x.find(trs[i], W_TRPR)
+        if header == i && child_on(x, pr, w("tblHeader")) { header = i + 1 }
+        let row: Vec<Tc> = []
+        for _ in 0..d.gap(x, pr, w("gridBefore"))? { row.push(Tc { node: 0 }) }
+        cells_of(x, trs[i], mut row)
+        for _ in 0..d.gap(x, pr, w("gridAfter"))? { row.push(Tc { node: 0 }) }
+        rows.push(row)
+    }
+    // Which cell each column of the row above belongs to: from, to, its row and its place in it.
+    let above: Vec<(u64, u64, u64, u64)> = []
+    for r in 0..rows.len() {
+        let here: Vec<(u64, u64, u64, u64)> = []
+        let col: u64 = 0
+        let at: u64 = 0
+        for i in 0..rows[r].len() {
+            let end = col + rows[r][i].cols
+            if !rows[r][i].covered { here.push((col, end, r, i)) }
+            else {
+                while at < above.len() && above[at].1 <= col { at += 1 }
+                if at < above.len() && above[at].0 <= col {
+                    let o = (above[at].2, above[at].3)
+                    rows[o.0][o.1].rows += 1
+                    here.push((col, end, o.0, o.1))
+                } else { rows[r][i].covered = false }
+            }
+            col = end
+        }
+        above = here
+    }
+    let g = Grid { spent: d.spent }
+    for r in 0..rows.len() {
+        g.next_row()
+        for i in 0..rows[r].len() {
+            let cols = rows[r][i].cols
+            if rows[r][i].covered { for _ in 0..cols { g.covered() }; continue }
+            let blocks: Vec<Block> = []
+            if rows[r][i].node != 0 {
+                d.spent = g.spent
+                blocks = blocks_of(mut d, x, rows[r][i].node)?
+                for m in 0..rows[r][i].merged.len() {
+                    for b in move blocks_of(mut d, x, rows[r][i].merged[m])? { blocks.push(b) }
+                }
+                g.spent = d.spent
+            }
+            g.place(blocks, cols, rows[r][i].rows)?
+        }
+    }
+    d.spent = g.spent
+    let t = g.finish()
+    if t.rows.len() == 0 { return }
+    t.header = header_rows(t, header)
+    out.push(.Table(t))
+}

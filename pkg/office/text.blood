@@ -1,0 +1,264 @@
+/// Text helpers shared by every reader: Unicode-aware trimming, cleaning and small parsers.
+namespace fcb.office
+
+/// The scalar at `i` in the low 32 bits and its length above them. `d` is valid UTF-8.
+@inline priv fn scalar(d: [u8], i: u64) -> u64 {
+    let c = d[i].to_u64()
+    if c < 0x80 { return c | (1u64 << 32) }
+    let n = d.len()
+    if c < 0xe0 && i + 1 < n { return ((c & 0x1f) << 6) | (d[i + 1].to_u64() & 0x3f) | (2u64 << 32) }
+    if c < 0xf0 && i + 2 < n {
+        return ((c & 0x0f) << 12) | ((d[i + 1].to_u64() & 0x3f) << 6) | (d[i + 2].to_u64() & 0x3f) | (3u64 << 32)
+    }
+    if i + 3 < n {
+        return ((c & 0x07) << 18) | ((d[i + 1].to_u64() & 0x3f) << 12) | ((d[i + 2].to_u64() & 0x3f) << 6) | (d[i + 3].to_u64() & 0x3f) | (4u64 << 32)
+    }
+    0xfffd | (1u64 << 32)
+}
+
+/// Where the scalar that ends before `i` starts.
+@inline priv fn back(d: [u8], i: u64) -> u64 {
+    let k = i - 1
+    while k > 0 && (d[k] & 0xc0) == 0x80 { k -= 1 }
+    k
+}
+
+priv fn is_space(c: u32) -> bool {
+    if c < 0x80 { return c == 0x20 || (c >= 9 && c <= 13) }
+    c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn is_alnum(c: u32) -> bool {
+    if c < 0x80 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+    if c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { return false }
+    std.text.is_alphanumeric(std.text.Char(c))
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Where the text of `d[a..b]` starts once leading white space is gone.
+priv fn skip_ws(d: [u8], a: u64, b: u64) -> u64 {
+    let i = a
+    while i < b {
+        let s = scalar(d, i)
+        if !is_space(s.to_u32()) { return i }
+        i += s >> 32
+    }
+    b
+}
+
+/// Where the text of `d[a..b]` ends once trailing white space is gone.
+priv fn rskip_ws(d: [u8], a: u64, b: u64) -> u64 {
+    let i = b
+    while i > a {
+        let k = back(d, i)
+        if !is_space(scalar(d, k).to_u32()) { return i }
+        i = k
+    }
+    a
+}
+
+priv fn trimmed(s: view str) -> view str {
+    let d: [u8] = s
+    let a = skip_ws(d, 0, d.len())
+    s[a..rskip_ws(d, a, d.len())]
+}
+
+priv fn blank(s: str) -> bool { skip_ws(s, 0, s.len()) == s.len() }
+
+/// Appends `s` as a document's text: control characters and invisible layout marks go, a
+/// no-break space becomes a space and a line break too. Joiners stay, as scripts and emoji need them.
+priv fn push_clean(mut out: str, s: str) {
+    let d: [u8] = s
+    let from: u64 = 0
+    let i: u64 = 0
+    let n = d.len()
+    while i < n {
+        let c = d[i]
+        if c >= 0x20 && c != 0x7f && c != 0xc2 && c != 0xe2 && c != 0xef { i += 1; continue }
+        let len: u64 = 1
+        let put: str = ""
+        if c == '\t' { i += 1; continue }
+        if c == '\r' { put = " "; if i + 1 < n && d[i + 1] == '\n' { len = 2 } }
+        else if c == '\n' { put = " " }
+        else if c < 0x20 || c == 0x7f { }
+        else if c == 0xc2 {
+            let x: u8 = if i + 1 < n { d[i + 1] } else { 0 }
+            len = 2
+            if x == 0xa0 { put = " " } else if x >= 0xa0 && x != 0xad { i += 2; continue }
+        }
+        else {
+            let three = i + 2 < n
+            let zero = three && ((c == 0xe2 && d[i + 1] == 0x80 && d[i + 2] == 0x8b) || (c == 0xef && d[i + 1] == 0xbb && d[i + 2] == 0xbf))
+            if !zero { i += 3; continue }
+            len = 3
+        }
+        out.push(s[from..i])
+        out.push(put)
+        i += len
+        from = i
+    }
+    if from < n { out.push(s[from..n]) }
+}
+
+priv fn cleaned(s: str) -> str {
+    let out: str = ""
+    push_clean(mut out, s)
+    out
+}
+
+/// Runs of white space as one space each.
+priv fn collapsed(s: str) -> str {
+    let d: [u8] = s
+    let out: str = ""
+    let i: u64 = 0
+    while i < d.len() {
+        let e = i
+        while e < d.len() && !is_space(scalar(d, e).to_u32()) { e += scalar(d, e) >> 32 }
+        out.push(s[i..e])
+        i = skip_ws(d, e, d.len())
+        if i > e { out.push(" ") }
+    }
+    out
+}
+
+/// The leading decimal number of `s`, or `.None` when `s` is not all digits or does not fit.
+priv fn number(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 18 { return .None }
+    let n: u64 = 0
+    let d: [u8] = s
+    for c in d {
+        if !is_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// A decimal with an optional sign.
+priv fn signed(s: str) -> Option<i64> {
+    if s.starts_with("-") { return .Some(0 - (number(s[1..])?).to_i64()) }
+    if s.starts_with("+") { return .Some((number(s[1..])?).to_i64()) }
+    .Some((number(s)?).to_i64())
+}
+
+/// Whether `s` starts with a URI scheme and is not a Windows path such as `C:\x`.
+priv fn is_absolute_uri(s: str) -> bool {
+    let d: [u8] = s
+    if d.len() == 0 || !std.text.is_ascii_alpha(d[0]) { return false }
+    let i: u64 = 1
+    while i < d.len() && (std.text.is_ascii_alnum(d[i]) || d[i] == '+' || d[i] == '-' || d[i] == '.') { i += 1 }
+    if i >= d.len() || d[i] != ':' { return false }
+    !(i == 1 && d.len() >= 3 && (d[2] == '\\' || d[2] == '/'))
+}
+
+/// Whether an address leads somewhere a reader can go, unlike a file on the author's computer.
+priv fn is_web_uri(s: str) -> bool {
+    let t = trimmed(s)
+    let e = t.find(":") ?? 0
+    if e == 0 || e > 6 { return false }
+    let w = lowered(t[..e])
+    w == "http" || w == "https" || w == "mailto" || w == "ftp"
+}
+
+/// `%41` as `A` in one part of a URI; what is not two hex digits stays.
+priv fn unescaped(s: str) -> str {
+    if !s.contains("%") { return own(s) }
+    let d: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' && i + 2 < d.len() && std.text.is_ascii_hexdigit(d[i + 1]) && std.text.is_ascii_hexdigit(d[i + 2]) {
+            out.push_byte((hex_digit(d[i + 1]) << 4) | hex_digit(d[i + 2]))
+            i += 3
+            continue
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= 'a' { c - 'a' + 10 } else if c >= 'A' { c - 'A' + 10 } else { c - '0' }
+}
+
+struct Target {
+    /// The part's name in the archive.
+    path: str
+    fragment: str
+}
+
+/// Where a reference inside `base` points in the archive. `.None` when it tries to smuggle a
+/// separator or a parent directory past the split with percent escapes.
+priv fn resolve(base: str, reference: str) -> Option<Target> {
+    let hash = reference.find("#") ?? reference.len()
+    let fragment: str = if hash < reference.len() { unescaped(reference[(hash + 1)..]) } else { "" }
+    let path = reference[..hash]
+    let query = path.find("?") ?? path.len()
+    path = path[..query]
+    if path.len() == 0 { return .Some(Target { path: own(base), fragment }) }
+    let parts: Vec<str> = []
+    if path.byte(0) != '/' {
+        let dir = base.rfind("/") ?? 0
+        for p in split_at(base[..dir], '/') { if p.len() > 0 { parts.push(p.clone()) } }
+    }
+    for p in split_at(path, '/') {
+        if p.len() == 0 || p == "." { continue }
+        if p == ".." { let _ = parts.try_pop(); continue }
+        let u = unescaped(p)
+        if u.contains("/") || u.contains("\\") || u == "." || u == ".." { return .None }
+        parts.push(u)
+    }
+    .Some(Target { path: std.text.join(parts, "/"), fragment })
+}
+
+/// ASCII letters in lower case.
+priv fn lowered(d: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    for c in d { out.push_byte(std.text.ascii_lower(c)) }
+    out.into_str_lossy()
+}
+
+/// A copy that borrows nothing.
+priv fn own(s: str) -> str {
+    let out: str = ""
+    out.push(s)
+    out
+}
+
+priv fn split_at(s: str, sep: u8) -> Vec<str> {
+    let d: [u8] = s
+    let out: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        let e = std.bytes.find_byte(d, i, d.len(), sep)
+        out.push(own(s[i..e]))
+        if e == d.len() { return out }
+        i = e + 1
+    }
+}
+
+/// Whether two texts are the same but for the case of ASCII letters.
+priv fn same_word(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false } }
+    true
+}
+
+/// Where `id` is in a sorted list. Of several alike, the last, as later definitions win.
+priv fn find_id(ids: Vec<str>, id: str) -> Option<u64> {
+    let a: u64 = 0
+    let b = ids.len()
+    while a < b {
+        let m = (a + b) / 2
+        if std.text.cmp(ids[m], id) == std.Ordering.Greater { b = m } else { a = m + 1 }
+    }
+    if a > 0 && ids[a - 1] == id { .Some(a - 1) } else { .None }
+}
+
+/// Whether a picture's description only says which file it came from.
+priv fn is_file_path(s: str) -> bool { s.contains(":\\") || s.starts_with("file:") || s.starts_with("\\\\") }
+
+/// `b` as text in the encoding that `label` names. ASCII is the same in all that documents use,
+/// so most runs need no look at the label.
+priv fn coded(b: [u8], label: str) -> str { if std.bytes.is_ascii(b) { std.text.from_utf8_lossy(b) } else { fcb.charset.bytes(b, label) } }

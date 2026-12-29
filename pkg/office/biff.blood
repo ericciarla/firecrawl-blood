@@ -1,0 +1,508 @@
+/// Excel workbooks as binary records: XLS, from Excel 5 on, in a compound file.
+namespace fcb.office
+
+priv const BOF: u64 = 0x0809
+priv const EOF: u64 = 0x000a
+priv const CONTINUED: u64 = 0x003c
+
+/// A cursor over the records of a stream.
+struct Biff {
+    d: [u8]
+    i: u64 = 0
+    kind: u64 = 0
+    /// The current record's content.
+    a: u64 = 0
+    b: u64 = 0
+    /// Whether the stream ends within a record.
+    cut: bool = false
+}
+
+/// Moves to the next record. False at the end.
+fn Biff.next(mut r: Biff) -> bool {
+    let n = r.d.len()
+    if r.i + 4 > n { r.cut = r.cut || r.i < n; return false }
+    let len = u16_at(r.d, r.i + 2)
+    if r.i + 4 + len > n { r.cut = true; return false }
+    r.kind = u16_at(r.d, r.i)
+    r.a = r.i + 4
+    r.b = r.a + len
+    r.i = r.b
+    true
+}
+
+/// A value in the current record, or 0 past its end.
+@inline fn Biff.u16(r: Biff, at: u64) -> u64 { if r.a + at + 2 <= r.b { u16_at(r.d, r.a + at) } else { 0 } }
+@inline fn Biff.u32(r: Biff, at: u64) -> u64 { if r.a + at + 4 <= r.b { u32_at(r.d, r.a + at) } else { 0 } }
+@inline fn Biff.u8(r: Biff, at: u64) -> u8 { if r.a + at < r.b { r.d[r.a + at] } else { 0 } }
+@inline fn Biff.len(r: Biff) -> u64 { r.b - r.a }
+
+/// Content that goes on in the records after its own.
+struct Parts {
+    d: [u8]
+    v: Vec<(u64, u64)>
+    k: u64 = 0
+    i: u64 = 0
+}
+
+/// The current record from `skip` on with the records that continue it, which the cursor passes.
+fn Biff.parts(mut r: Biff, skip: u64) -> Parts from { r } {
+    let from = std.num.min(r.a + skip, r.b)
+    let v: Vec<(u64, u64)> = [(from, r.b)]
+    while u16_at(r.d, r.i) == CONTINUED && r.i + 4 <= r.d.len() {
+        if !r.next() { break }
+        v.push((r.a, r.b))
+    }
+    Parts { d: r.d, i: from, v }
+}
+
+fn Parts.left(p: Parts) -> u64 { if p.k < p.v.len() { p.v[p.k].1 - p.i } else { 0 } }
+
+fn Parts.onward(mut p: Parts) -> bool {
+    if p.k + 1 >= p.v.len() { p.k = p.v.len(); return false }
+    p.k += 1
+    p.i = p.v[p.k].0
+    true
+}
+
+/// Where the next `n` bytes are. They never straddle two records.
+fn Parts.take(mut p: Parts, n: u64) -> Option<u64> {
+    while p.left() == 0 { if !p.onward() { return .None } }
+    if p.left() < n { return .None }
+    p.i += n
+    .Some(p.i - n)
+}
+
+fn Parts.skip(mut p: Parts, n: u64) {
+    let rest = n
+    while rest > 0 {
+        let step = std.num.min(p.left(), rest)
+        if step == 0 { if !p.onward() { return }; continue }
+        p.i += step
+        rest -= step
+    }
+}
+
+/// Appends a string of BIFF8. Its characters may go on in the next record, which then starts with
+/// its own flag for one or two bytes a character. False when it is cut.
+fn Parts.unicode(mut p: Parts, short: bool, rich: bool, mut out: str) -> bool {
+    let .Some(at) = p.take(if short { 1 } else { 2 }) else { return false }
+    let left = if short { p.d[at].to_u64() } else { u16_at(p.d, at) }
+    let .Some(f) = p.take(1) else { return left == 0 }
+    let flags = p.d[f]
+    let wide = (flags & 1) != 0
+    let runs: u64 = 0
+    let more: u64 = 0
+    if rich && (flags & 8) != 0 { let .Some(x) = p.take(2) else { return false }; runs = u16_at(p.d, x) }
+    if rich && (flags & 4) != 0 { let .Some(x) = p.take(4) else { return false }; more = u32_at(p.d, x) }
+    let units: Vec<u8> = []
+    while left > 0 {
+        if p.left() == 0 {
+            if !p.onward() { return false }
+            let .Some(x) = p.take(1) else { return false }
+            wide = (p.d[x] & 1) != 0
+        }
+        let size: u64 = if wide { 2 } else { 1 }
+        let n = std.num.min(p.left() / size, left)
+        if n == 0 { return false }
+        let whole = n == left && units.len() == 0
+        if whole && wide { push_utf16(mut out, p.d, p.i, p.i + n * 2) }
+        else if whole { push_latin(mut out, p.d, p.i, p.i + n) }
+        else if wide { units.push_bytes(p.d[p.i..(p.i + n * 2)]) }
+        else { for x in p.i..(p.i + n) { units.push(p.d[x]); units.push(0) } }
+        p.i += n * size
+        left -= n
+    }
+    if units.len() > 0 { push_utf16(mut out, units, 0, units.len()) }
+    if runs > 0 || more > 0 { p.skip(runs * 4 + more) }
+    true
+}
+
+/// Appends a string of BIFF5, in the workbook's code page.
+fn Parts.coded(mut p: Parts, short: bool, page: str, mut out: str) -> bool {
+    let .Some(at) = p.take(if short { 1 } else { 2 }) else { return false }
+    let left = if short { p.d[at].to_u64() } else { u16_at(p.d, at) }
+    let raw: Vec<u8> = []
+    while left > 0 {
+        while p.left() == 0 { if !p.onward() { return false } }
+        let n = std.num.min(p.left(), left)
+        raw.push_bytes(p.d[p.i..(p.i + n)])
+        p.i += n
+        left -= n
+    }
+    let text = coded(raw, page)
+    out.push(text)
+    true
+}
+
+/// Appends bytes that stand for the first 256 characters.
+priv fn push_latin(mut out: str, d: [u8], a: u64, b: u64) {
+    let raw = std.bytes.Bytes.with_capacity(b - a)
+    let i = a
+    while i < b {
+        let e = std.bytes.find_non_ascii(d, i, b)
+        raw.push_bytes(d[i..e])
+        i = e
+        if i < b { let _ = raw.push_scalar(d[i].to_u32()); i += 1 }
+    }
+    let text = utf8(raw)
+    out.push(text)
+}
+
+/// The label of a Windows code page, for `fcb.charset`.
+priv fn page_label(cp: u64) -> str {
+    match cp {
+        932 => "shift_jis",
+        936 => "gbk",
+        949 => "euc-kr",
+        950 => "big5",
+        54936 => "gb18030",
+        51949 => "euc-kr",
+        51932 => "euc-jp",
+        10000 => "macintosh",
+        32768 => "macintosh",
+        10007 => "x-mac-cyrillic",
+        866 => "ibm866",
+        20866 => "koi8-r",
+        21866 => "koi8-u",
+        65001 => "utf-8",
+        _ => {
+            if cp == 874 || (cp >= 1250 && cp <= 1258) { "windows-$cp" }
+            else if cp >= 28592 && cp <= 28606 { "iso-8859-${cp - 28590}" }
+            else { "windows-1252" }
+        },
+    }
+}
+
+struct BiffSheet { name: str, at: u64, grid: bool }
+
+struct Globals {
+    biff8: bool
+    page: str = "windows-1252"
+    sheets: Vec<BiffSheet> = []
+}
+
+fn Globals.text(g: Globals, mut p: Parts, short: bool, mut out: str) -> bool {
+    if g.biff8 { p.unicode(short, false, mut out) } else { p.coded(short, g.page, mut out) }
+}
+
+/// Reads the workbook stream: its Markdown, its sheets' names and a warning.
+priv fn xls(data: [u8], limits: fcb.doc.Limits, mut warnings: Vec<str>) -> (std.bytes.Bytes, Vec<str>) fails { Error } {
+    let r = Biff { d: data }
+    if !r.next() || r.kind != BOF { fail malformed("the workbook does not start as one") }
+    let g = Globals { biff8: r.u16(0) == 0x0600 }
+    let b = Book { formats: [NumFmt {}], room: limits.max_markdown }
+    let codes: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    let styles: Vec<u64> = []
+    let depth: u64 = 1
+    while r.next() {
+        if r.kind == BOF { depth += 1; continue }
+        if r.kind == EOF { depth -= 1; if depth == 0 { break }; continue }
+        if depth > 1 { continue }
+        match r.kind {
+            0x002f => fail .Encrypted,
+            0x0042 => g.page = page_label(r.u16(0)),
+            0x0022 => b.date1904 = r.u16(0) == 1,
+            0x0085 => {
+                let kind = r.u8(5)
+                if (r.u8(4) & 3) != 0 || kind == 6 || r.len() < 7 { continue }
+                let at = r.u32(0)
+                let p = Parts { d: r.d, v: [(r.a + 6, r.b)], i: r.a + 6 }
+                let name: str = ""
+                if g.text(mut p, true, mut name) { g.sheets.push(BiffSheet { name: cleaned(name), at, grid: kind == 0 }) }
+            },
+            0x041e => {
+                if r.len() < 3 { continue }
+                let id = r.u16(0)
+                let p = Parts { d: r.d, v: [(r.a + 2, r.b)], i: r.a + 2 }
+                let code: str = ""
+                if g.text(mut p, !g.biff8, mut code) { let _ = codes.insert(id, code) }
+            },
+            0x00e0 => { if styles.len() < 65_536 && r.len() >= 4 { styles.push(r.u16(2)) } },
+            0x00fc => { if g.biff8 { let p = r.parts(0); read_sst(mut p, mut b.shared) } },
+            _ => (),
+        }
+    }
+    // Formats may come after the styles that use them.
+    let known: std.BTreeMap<u64, u32> = std.BTreeMap.new()
+    for id in styles { b.add_style(id, codes, mut known) }
+    let out = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    let failed: u64 = 0
+    let grids: u64 = 0
+    // No sheet is inside another, so all of them have at most the stream's length.
+    let read: u64 = 0
+    for i in 0..g.sheets.len() {
+        if limits.expired() { fail .Late }
+        let name = own(g.sheets[i].name)
+        names.push(own(name))
+        if !g.sheets[i].grid { continue }
+        grids += 1
+        if read > data.len() { warnings.push("the sheets overlap, so the last of them are missing"); break }
+        r.i = g.sheets[i].at
+        let sheet = Sheet {}
+        let fine = read_biff_sheet(mut r, g, b, mut sheet)
+        read += r.i.saturating_sub(g.sheets[i].at) + 4
+        if !fine {
+            failed += 1
+            if failed < 50 { warnings.push("the sheet $name could not be read") }
+            continue
+        }
+        sheet.write(mut b, if g.sheets.len() > 1 { name } else { "" }, mut out)
+    }
+    if failed > 0 && failed == grids { fail malformed("no sheet could be read") }
+    if r.cut { warnings.push("the workbook is damaged; its end is missing") }
+    if b.warning.len() > 0 { warnings.push(own(b.warning)) }
+    if out.len() > 0 { out.push_byte('\n') }
+    (out, names)
+}
+
+priv fn read_sst(mut p: Parts, mut s: Shared) {
+    let .Some(at) = p.take(8) else { return }
+    let n = u32_at(p.d, at + 4)
+    let text: str = ""
+    for _ in 0..n {
+        text = ""
+        if !p.unicode(false, true, mut text) { return }
+        let from = s.text.len()
+        push_clean(mut s.text, text)
+        s.close(from)
+    }
+}
+
+/// The number packed in four bytes: a hundredth of it or a whole one, by its lowest bits.
+priv fn packed_number(x: u64) -> Option<Dec> {
+    let v = if (x & 2) != 0 { ((x.to_u32().to_i32()) >> 2).to_f64() } else { std.f64.from_bits((x & 0xffff_fffc) << 32) }
+    dec_of(if (x & 1) != 0 { v / 100.0 } else { v })
+}
+
+priv fn error_word(code: u8) -> str {
+    match code {
+        0x00 => "#NULL!",
+        0x07 => "#DIV/0!",
+        0x0f => "#VALUE!",
+        0x17 => "#REF!",
+        0x1d => "#NAME?",
+        0x24 => "#NUM!",
+        0x2a => "#N/A",
+        0x2b => "#GETTING_DATA",
+        _ => "",
+    }
+}
+
+/// Adds a text that no format changes.
+fn Sheet.add_word(mut s: Sheet, b: Book, row: u32, col: u32, word: str) {
+    if !s.fits(b, word.len()) { return }
+    let from = s.text.len()
+    s.text.push(word)
+    s.close(row, col, from)
+}
+
+priv const BIFF_COLS: u32 = 256
+
+/// Reads the worksheet the cursor is before. False when there is none.
+priv fn read_biff_sheet(mut r: Biff, g: Globals, b: Book, mut o: Sheet) -> bool {
+    if !r.next() || r.kind != BOF || r.u16(2) != 0x10 { return false }
+    let depth: u64 = 1
+    // The formula whose text the next record holds.
+    let waits = false
+    let wait: (u32, u32, u64) = (0, 0, 0)
+    // A drawing's place comes before the object it shows, and a check box's label after.
+    let shape: Option<(u32, u32)> = .None
+    let boxed = false
+    let text: str = ""
+    while r.next() {
+        if r.kind == BOF { depth += 1; continue }
+        if r.kind == EOF { depth -= 1; if depth == 0 { break }; continue }
+        if depth > 1 { continue }
+        let row = r.u16(0).to_u32()
+        let col = r.u16(2).to_u32()
+        let style = r.u16(4)
+        let cell = r.len() >= 6 && col < BIFF_COLS
+        match r.kind {
+            0x00fd => { if cell && r.len() >= 10 { o.add_shared(b, row, col, r.u32(6), style) } },
+            0x0203 => { if cell && r.len() >= 14 { o.add_float(b, row, col, std.f64.from_bits(u64_at(r.d, r.a + 6)), style) } },
+            0x027e => { if cell && r.len() >= 10 && packed_number(r.u32(6)) is .Some(v) { o.add_number(b, row, col, v, style) } },
+            0x00bd => {
+                let n: u64 = if r.len() > 6 { (r.len() - 6) / 6 } else { 0 }
+                for i in 0..n {
+                    let c = col + i.to_u32()
+                    if c >= BIFF_COLS { break }
+                    if packed_number(r.u32(6 + i * 6)) is .Some(v) { o.add_number(b, row, c, v, r.u16(4 + i * 6)) }
+                }
+            },
+            0x0204 | 0x00d6 => {
+                let p = r.parts(6)
+                text = ""
+                if cell && g.text(mut p, false, mut text) { o.add_text(b, row, col, cleaned(text), style) }
+            },
+            0x0205 => {
+                if !cell || r.len() < 8 { continue }
+                if r.u8(7) == 0 { o.add_word(b, row, col, if r.u8(6) == 0 { "FALSE" } else { "TRUE" }) }
+                else if r.u8(7) == 1 { o.add_word(b, row, col, error_word(r.u8(6))) }
+            },
+            0x0006 => {
+                if !cell || r.len() < 14 { continue }
+                if r.u16(12) != 0xffff { o.add_float(b, row, col, std.f64.from_bits(u64_at(r.d, r.a + 6)), style) }
+                else if r.u8(6) == 0 { waits = true; wait = (row, col, style) }
+                else if r.u8(6) == 1 { o.add_word(b, row, col, if r.u8(8) == 0 { "FALSE" } else { "TRUE" }) }
+                else if r.u8(6) == 2 { o.add_word(b, row, col, error_word(r.u8(8))) }
+            },
+            0x0207 => {
+                let p = r.parts(0)
+                text = ""
+                if waits && g.text(mut p, false, mut text) { o.add_text(b, wait.0, wait.1, cleaned(text), wait.2) }
+                waits = false
+            },
+            0x0208 => { if (r.u8(12) & 0x20) != 0 { o.hidden_rows.push((row, row)) } },
+            0x007d => {
+                let a = row
+                if (r.u16(8) & 1) != 0 && a <= col && a < BIFF_COLS { o.hidden_cols.push((a, std.num.min(col, BIFF_COLS - 1))) }
+            },
+            0x00e5 => {
+                let n = std.num.min(r.u16(0), (r.len() - std.num.min(r.len(), 2)) / 8)
+                for i in 0..n { if r.area(2 + i * 8) is .Some(m) && (m.r1 != m.r2 || m.c1 != m.c2) { o.merges.push(m) } }
+            },
+            0x01b8 => {
+                if r.area(0) is .Some(m) && o.links.len() < 100_000 {
+                    let url = link_address(r.d[std.num.min(r.a + 8, r.b)..r.b])
+                    if is_web_uri(url) { o.links.push(Link { area: m, url: own(trimmed(url)) }) }
+                }
+            },
+            0x00ec => {
+                if !g.biff8 { continue }
+                let p = r.parts(0)
+                boxed = false
+                shape = if p.v.len() == 1 { last_shape(r.d[p.v[0].0..p.v[0].1]) } else {
+                    let all: Vec<u8> = []
+                    for x in p.v { all.push_bytes(r.d[x.0..x.1]) }
+                    last_shape(all)
+                }
+            },
+            0x005d => {
+                boxed = false
+                if !g.biff8 { continue }
+                let state = box_state(r)
+                if state < 2 && shape is .Some(at) && at.1 < BIFF_COLS && o.boxes.len() < 10_000 {
+                    o.boxes.push(Box { row: at.0, col: at.1, on: state == 1, label: "" })
+                    boxed = true
+                    shape = .None
+                }
+            },
+            0x01b6 => {
+                let n = r.u16(10)
+                let p = r.parts(0)
+                if boxed && p.onward() {
+                    let label = own(trimmed(cleaned(p.label(n))))
+                    o.boxes[o.boxes.len() - 1].label = label
+                }
+                boxed = false
+            },
+            _ => (),
+        }
+    }
+    true
+}
+
+/// Rows and columns from first to last, as eight bytes.
+fn Biff.area(r: Biff, at: u64) -> Option<Area> {
+    if r.len() < at + 8 { return .None }
+    let r1 = r.u16(at).to_u32()
+    let r2 = r.u16(at + 2).to_u32()
+    let c1 = r.u16(at + 4).to_u32()
+    let c2 = r.u16(at + 6).to_u32()
+    let a = Area { r1: std.num.min(r1, r2), c1: std.num.min(c1, c2), r2: std.num.max(r1, r2), c2: std.num.min(std.num.max(c1, c2), BIFF_COLS - 1) }
+    if a.c1 >= BIFF_COLS { .None } else { .Some(a) }
+}
+
+/// The text of a drawing object: `n` characters over the records after its own, each of which
+/// starts with a flag for one or two bytes a character.
+fn Parts.label(mut p: Parts, n: u64) -> str {
+    let out: str = ""
+    let left = n
+    loop {
+        if left == 0 { return out }
+        let .Some(f) = p.take(1) else { return out }
+        let wide = (p.d[f] & 1) != 0
+        let k = std.num.min(if wide { p.left() / 2 } else { p.left() }, left)
+        if wide { push_utf16(mut out, p.d, p.i, p.i + k * 2) } else { push_latin(mut out, p.d, p.i, p.i + k) }
+        left -= k
+        if !p.onward() { return out }
+    }
+}
+
+/// The cell the last shape of a drawing starts in, unless it is hidden. Containers are entered
+/// rather than passed, so this takes one step for each record whatever the nesting.
+priv fn last_shape(d: [u8]) -> Option<(u32, u32)> {
+    let at: Option<(u32, u32)> = .None
+    let hidden = false
+    let i: u64 = 0
+    while i + 8 <= d.len() {
+        let head = u16_at(d, i)
+        let kind = u16_at(d, i + 2)
+        let len = u32_at(d, i + 4)
+        i += 8
+        if i + len > d.len() { break }
+        if (head & 15) == 15 {
+            if kind == 0xf004 { at = .None; hidden = false }
+            continue
+        }
+        if kind == 0xf010 && len >= 8 { at = .Some((u16_at(d, i + 6).to_u32(), u16_at(d, i + 2).to_u32())) }
+        if kind == 0xf00b {
+            for k in 0..std.num.min(head >> 4, len / 6) {
+                let v = u32_at(d, i + k * 6 + 2)
+                if (u16_at(d, i + k * 6) & 0x3fff) == 0x03bf && (v & 0x20000) != 0 { hidden = (v & 2) != 0 }
+            }
+        }
+        i += len
+    }
+    if hidden { .None } else { at }
+}
+
+/// 0 or 1 for an object that is a check box, else 2.
+priv fn box_state(r: Biff) -> u64 {
+    let i: u64 = 0
+    let boxed = false
+    let state: u64 = 2
+    while i + 4 <= r.len() {
+        let kind = r.u16(i)
+        let len = r.u16(i + 2)
+        if kind == 0 { break }
+        if i + 4 + len > r.len() { return 2 }
+        if kind == 0x15 { boxed = r.u16(i + 4) == 11 }
+        if kind == 0x12 { state = r.u16(i + 4) }
+        i += 4 + len
+    }
+    if boxed && state < 2 { state } else { 2 }
+}
+
+/// The address in a stored hyperlink ([MS-OSHARED] 2.3.7.1), after its cells. Empty for one that
+/// leads to a file.
+priv fn link_address(d: [u8]) -> str {
+    let out: str = ""
+    if d.len() < 24 || u32_at(d, 16) != 2 { return out }
+    let flags = u32_at(d, 20)
+    let i: u64 = 24
+    // Its text and the frame it opens in.
+    if (flags & 0x10) != 0 { i += 4 + u32_at(d, i) * 2 }
+    if (flags & 0x80) != 0 { i += 4 + u32_at(d, i) * 2 }
+    if (flags & 1) != 0 && i < d.len() {
+        if (flags & 0x100) != 0 {
+            let n = u32_at(d, i)
+            push_utf16(mut out, d, i + 4, i + 4 + n * 2)
+            i += 4 + n * 2
+        } else if d[i..].starts_with(b"\xe0\xc9\xea\x79\xf9\xba\xce\x11\x8c\x82\x00\xaa\x00\x4b\xa9\x0b") {
+            let n = u32_at(d, i + 16)
+            push_utf16(mut out, d, i + 20, i + 20 + n)
+            i += 20 + n
+        } else { return out }
+    }
+    // Some of these hold more after the address.
+    let e = out.find("\0") ?? out.len()
+    out = own(out[..e])
+    if (flags & 8) != 0 && out.len() > 0 && !out.contains("#") && i + 4 <= d.len() {
+        out.push("#")
+        push_utf16(mut out, d, i + 4, i + 4 + u32_at(d, i) * 2)
+        out = own(out[..(out.find("\0") ?? out.len())])
+    }
+    out
+}

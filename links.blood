@@ -1,0 +1,236 @@
+/// Addresses on a page: joining them to its own, and writing them where Markdown wants one.
+namespace fcb
+
+/// What the links of a page are joined to.
+priv struct Site {
+    base: str = ""
+    origin: str = ""
+    /// The address up to its last slash.
+    dir: str = ""
+}
+
+/// Whether every byte of `v[from..]` survives URL serialisation unchanged and no segment starts
+/// with a dot (or an escaped one), so the URL can be joined by copying.
+priv fn is_plain_url(v: [u8], from: u64) -> bool {
+    let prev: u8 = 0
+    for i in from..v.len {
+        let b = v[i]
+        let ok = is_alpha(b) || (b >= '/' && b <= ';') || b == '-' || b == '.' || b == '_' || b == '=' || b == '?' || b == '&'
+            || b == '#' || b == '%' || b == '~' || b == '+' || b == ',' || b == '@' || b == '!' || b == '$'
+            || b == '(' || b == ')' || b == '*'
+        if !ok { return false }
+        if prev == '/' && (b == '.' || (b == '%' && i + 1 < v.len && v[i + 1] == '2')) { return false }
+        prev = b
+    }
+    true
+}
+
+/// The end of a plain lowercase ASCII host starting at `from`, or 0 when it needs the URL parser.
+priv fn plain_host_end(v: [u8], from: u64) -> u64 {
+    let i = from
+    let label = from
+    while i < v.len && v[i] != '/' {
+        let b = v[i]
+        if b == '.' {
+            if i == label { return 0 }
+            label = i + 1
+        } else if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return 0 }
+        else if i == label && b == 'x' && i + 1 < v.len && v[i + 1] == 'n' { return 0 }
+        i += 1
+    }
+    if i == from || i == label || !(v[label] >= 'a' && v[label] <= 'z') { return 0 }
+    i
+}
+
+/// Appends `raw` resolved against the page; false (and nothing appended) unless it comes out as
+/// http or https, or as mailto or tel when `contact`. The common shapes are joined by copying,
+/// everything else goes through `std.url`, and only its answer says what the scheme is:
+/// `JavaScript:` and `java\tscript:` are both javascript.
+priv fn push_abs(mut out: std.bytes.Bytes, c: Site, raw: [u8], contact: bool) -> bool {
+    let v = std.bytes.trim_ascii(raw)
+    // A shortcut, not the check: inline images are too long to parse for nothing.
+    if v.len == 0 || std.bytes.starts_with(v, "javascript:") || std.bytes.starts_with(v, "data:") { return false }
+    if c.origin.len() > 0 {
+        if v[0] == '/' {
+            if !(v.len > 1 && v[1] == '/') && is_plain_url(v, 0) {
+                out.push_str(c.origin)
+                out.push_bytes(v)
+                return true
+            }
+        } else if v[0] == '#' {
+            if is_plain_url(v, 0) {
+                let b: [u8] = c.base
+                out.push_bytes(b[..std.bytes.find_byte(b, 0, b.len, '#')])
+                out.push_bytes(v)
+                return true
+            }
+        } else if std.bytes.starts_with(v, "https://") || std.bytes.starts_with(v, "http://") {
+            let hs: u64 = if v[4] == 's' { 8 } else { 7 }
+            let he = plain_host_end(v, hs)
+            if he > 0 && is_plain_url(v, he) {
+                out.push_bytes(v)
+                if he == v.len { out.push_byte('/') }
+                return true
+            }
+        } else if is_alpha(v[0]) && c.dir.len() > 0 && is_plain_url(v, 0) {
+            let colon = std.bytes.find_byte(v, 0, v.len, ':')
+            if colon >= v.len {
+                out.push_str(c.dir)
+                out.push_bytes(v)
+                return true
+            }
+        }
+    }
+    let t = std.text.from_utf8_lossy(v)
+    let u = std.url.resolve(c.base, t) catch { std.Malformed { .. } => return false }
+    let web = u.scheme == "http" || u.scheme == "https"
+    if !web && !(contact && (u.scheme == "mailto" || u.scheme == "tel")) { return false }
+    out.push_str(u.href())
+    true
+}
+
+priv fn push_abs_attr(mut out: std.bytes.Bytes, c: Site, h: [u8], v: Span, contact: bool) -> bool {
+    if !v.on { return false }
+    if std.bytes.find_byte(h, v.s, v.e, '&') >= v.e { return push_abs(mut out, c, h[v.s..v.e], contact) }
+    let t = std.bytes.Bytes.new()
+    push_decoded(mut t, h, v.s, v.e)
+    push_abs(mut out, c, t.view_of(), contact)
+}
+
+/// Appends a URL where markdown expects one, with whatever could end it early percent-encoded:
+/// parentheses, as in Local, and the backslashes, backticks, pipes, spaces and angle brackets that
+/// `std.url` leaves in some part of some URL.
+priv fn push_dest(mut out: std.bytes.Bytes, u: [u8]) {
+    let run: u64 = 0
+    for i in 0..u.len {
+        let b = u[i]
+        if b != '(' && b != ')' && b != '\\' && b != '`' && b != '|' && b != ' ' && b != '<' && b != '>' { continue }
+        out.push_bytes(u[run..i])
+        out.push_byte('%')
+        out.push_hex(b.to_u64(), 2, .Upper)
+        run = i + 1
+    }
+    out.push_bytes(u[run..])
+}
+
+/// Doubles a backslash left over at the end, which would escape the bracket written next. A run too
+/// long to count for every link on the page is cut off with a space.
+priv fn settle(mut out: std.bytes.Bytes) {
+    let n = out.len()
+    let i = n
+    while i > 0 && n - i < 64 && out.byte(i - 1) == '\\' { i -= 1 }
+    if n - i == 64 { out.push_byte(' ') } else if (n - i) % 2 == 1 { out.push_byte('\\') }
+}
+
+/// The site of a page at `u`.
+priv fn site_of(u: str) -> Site {
+    let p = std.url.parse(u) catch { std.Malformed { .. } => return Site { base: u.clone() } }
+    if !(u.starts_with("https://") || u.starts_with("http://")) { return Site { base: u.clone() } }
+    let base = p.href()
+    let b: [u8] = base
+    let i = std.bytes.find_byte2(b, 0, b.len, '?', '#')
+    while i > 0 && b[i - 1] != '/' { i -= 1 }
+    Site { origin: p.origin(), dir: if i > 8 { base[..i].clone() } else { "" }, base }
+}
+
+/// Whether the address `href` leads off the page. A link that does not keeps only its text.
+priv fn leads_away(c: Site, href: [u8]) -> bool {
+    let base: [u8] = c.base
+    href.len > 0 && !(href.len > base.len && std.bytes.starts_with(href, base) && href[base.len] == '#')
+}
+
+/// The links of a page in their order, wherever they are on it.
+priv fn links_of(h: [u8], t: Tree, site: Site, links: LinkUse) -> Vec<str> {
+    let out: Vec<str> = []
+    if links == LinkUse.None { return out }
+    let room = room_for(h)
+    let listed = links == LinkUse.List
+    for x in t.nodes {
+        if (x.tag != K_A && x.tag != K_FRAME) || x.what & W_FOREIGN != 0 { continue }
+        let href = node_attr(h, x, if x.tag == K_A { K_HREF } else { K_SRC })
+        if listed && href.e > href.s && h[href.s] == '#' { continue }
+        let u = std.bytes.Bytes.new()
+        if !push_abs_attr(mut u, site, h, href, listed) { continue }
+        if u.len() > room { break }
+        room -= u.len()
+        out.push(text_of(move u))
+    }
+    out
+}
+
+/// What the links of a page are joined to: its first `<base>` with an address, or its own. One that
+/// is no use changes nothing, and a later one is not looked at, as in a browser.
+priv fn page_site(h: [u8], t: Tree, base: str) -> Site {
+    let site = site_of(base)
+    if t.base == 0 { return site }
+    let u = std.bytes.Bytes.new()
+    if push_abs_attr(mut u, site, h, node_attr(h, t.nodes[t.base.to_u64()], K_HREF), false) { site_of(text_of(move u)) } else { site }
+}
+
+/// The address of an image as it is written on the page, and its alt text. Like Local, the largest
+/// image on offer counts, then the one that a script would load later.
+priv fn image_source(h: [u8], x: Node) -> (std.bytes.Bytes, Span) {
+    let src = Span {}
+    let alt = Span {}
+    let later = Span {}
+    let set = Span {}
+    let later_set = Span {}
+    let to = x.after.to_u64() - 1
+    let i = x.attrs.to_u64()
+    while next_attr(h, mut i, to) is .Some((n, v)) {
+        let name = key(h, n.s, n.e)
+        if name == K_SRC { if !src.on { src = v } }
+        else if name == K_ALT { if !alt.on { alt = v } }
+        else if name == K_SRCSET { if !set.on { set = v } }
+        else if name == K_DATA_SRCSET { if !later_set.on { later_set = v } }
+        else if name == K_DATA_SRC || name == K_LAZY_SRC || name == K_ORIGINAL { if !later.on { later = v } }
+    }
+    let out = std.bytes.Bytes.new()
+    for s in [set, later_set] {
+        if s.e == s.s { continue }
+        let list = std.bytes.Bytes.new()
+        push_decoded(mut list, h, s.s, s.e)
+        let from = std.bytes.Bytes.new()
+        push_decoded(mut from, h, src.s, src.e)
+        let best = largest(list.view_of(), from.view_of())
+        if best.len > 0 { out.push_bytes(best); return (out, alt) }
+    }
+    if std.bytes.trim_ascii(h[later.s..later.e]).len > 0 { src = later }
+    push_decoded(mut out, h, src.s, src.e)
+    (out, alt)
+}
+
+priv const K_FRAME: u64 = k("frame");
+priv const K_SRC: u64 = k("src");
+priv const K_SRCSET: u64 = k("srcset");
+priv const K_DATA_SRCSET: u64 = k("data-srcset");
+priv const K_DATA_SRC: u64 = k("data-src");
+priv const K_LAZY_SRC: u64 = k("data-lazy-src");
+priv const K_ORIGINAL: u64 = k("data-original");
+
+/// The largest image in a srcset, or `src` when the sizes are densities and none is above it.
+priv fn largest(set: [u8], src: [u8]) -> [u8] {
+    let best = set[..0]
+    let most: f64 = 0.0
+    let widths = false
+    let i: u64 = 0
+    while i < set.len {
+        while i < set.len && (is_ws(set[i]) || set[i] == ',') { i += 1 }
+        let s = i
+        while i < set.len && !is_ws(set[i]) { i += 1 }
+        let e = i
+        while e > s && set[e - 1] == ',' { e -= 1 }
+        let size: f64 = 1.0
+        if e == i {
+            let to = std.bytes.find_byte(set, i, set.len, ',')
+            let d = std.bytes.trim_ascii(set[i..to])
+            i = to
+            if d.len > 1 && (d[d.len - 1] == 'w' || d[d.len - 1] == 'x') {
+                if d[d.len - 1] == 'w' { widths = true }
+                size = std.num.parse_f64(std.text.from_utf8_lossy(d[..(d.len - 1)])) catch { std.Malformed { .. } => 0.0 }
+            } else if d.len > 0 { continue }
+        }
+        if e > s && size > most { best = set[s..e]; most = size }
+    }
+    if !widths && most <= 1.0 && std.bytes.trim_ascii(src).len > 0 { src } else { best }
+}

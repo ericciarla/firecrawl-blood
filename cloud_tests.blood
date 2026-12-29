@@ -1,0 +1,161 @@
+/// What may leave for Firecrawl's cloud, and what comes back from it.
+namespace fcb
+
+priv const FORM: str = "multipart/form-data; boundary=XyZ"
+
+priv fn stays(target: str, body: str) -> bool needs { http.HostLookup } { kept_here(target, "application/json", std.bytes.of_str(body)).len() > 0 }
+
+test "a request that names a private address stays here, wherever the address stands" {
+    provide { Names } {
+        for body in [
+            "{\"url\":\"http://10.0.0.8/x\"}", "{\"url\":\"10.0.0.8\"}", "{\"url\":\"10.0.0.8/x?y\"}", "{\"url\":\"wiki\"}", "{\"urls\":[\"https://example.com\",\"http://localhost:3000/\"]}",
+            "{\"url\":\"HTTP:\\\\\\\\LOCALHOST\\\\x\"}", "{\"url\":\"http:\\/\\/192.168.1.1\\/\"}", "{\"url\":\"\\u0068ttp://127.0.0.1\"}", "{\"url\":\"https://wiki.example.com/\"}", "{\"url\":\"//wiki.example.com/\"}",
+            "{\"query\":\"what is on http://printer.local/ today\"}", "{\"query\":\"site:10.1.2.3\"}", "{\"query\":\"10.1.2.3:8080/admin\"}", "{\"query\":\"localhost:3000 refused\"}", "{\"query\":\"db.internal/health\"}", "{\"query\":\"see fd00::1 for more\"}",
+            "{\"a\":{\"b\":[{\"c\":\"see <a href='http://nas.home.arpa/'>\"}]}}", "{\"http://box.lan/\":1}", "{\"webhook\":{\"url\":\"http://169.254.169.254/latest\"}}", "{\"url\":\"https://example.com/?next=http%3A%2F%2F10.0.0.8%2F\"}",
+            "{\"url\":\"https://example.com/?next=http%253A%252F%252F10.0.0.8%252F\"}", "{\"url\":\"http://u:p@10.0.0.8/\"}", "{\"url\":\"http://2130706433/\"}", "{\"url\":\"http://0x7f.1/\"}", "not json http://10.0.0.8/", "{\"url\":\"http://10.0.0.8/\"",
+            "{\"actions\":[{\"type\":\"executeJavascript\",\"script\":\"fetch('http://127.0.0.1:9222/json')\"}]}", "{\"url\":\"https://example.com/\",\"origin\":\"ws://localhost:9222\"}",
+            "{\"url\":\"file:///etc/passwd\"}", "{\"html\":\"<a href=http://10&#46;0.0.8/x>\"}", "{\"html\":\"http%3A//10%26%2346;0.0.8/\"}", "{\"url\":\"http%252525253A%252525252F%252525252F10.0.0.8\"}",
+            "{\"target\":\"nas.local\"}", "{\"options\":{\"to\":[\" DB1.Internal. \"]}}", "{\"x\":\"nas.home.arpa\"}",
+        ] {
+            if !stays("/v2/x", body) { std.test.fail_msg("went out: $body") }
+        }
+        for target in ["/v2/x?url=http://10.0.0.8/", "/v2/x?url=http%3A%2F%2Flocalhost%3A3000%2F", "/v2/x?u=http%3a%2f%2fwiki.example.com", "/v2/x/http%3A%2F%2F192.168.0.1", "/v2/x?u=192.168.0.1"] { assert stays(target, "") }
+    }
+}
+
+test "everything else may go" {
+    provide { Names } {
+        for body in [
+            "", "{}", "{\"url\":\"https://example.com/a?b=c#d\"}", "{\"url\":\"example.com\"}", "{\"urls\":[\"https://example.com/*\",\"https://e.com\"]}", "{\"query\":\"how do I read .env.local in next.js\"}", "{\"query\":\"localhost refused to connect\"}",
+            "{\"query\":\"python 3.12.1.2 or 8.8.8.8\"}", "{\"query\":\"time 10:30:45, ratio 16:9, C::method, a::b\"}", "{\"query\":\"what is http: and https://\"}", "{\"query\":\"100% sure %zz %\"}", "{\"prompt\":\"fetch(`https://$${host}/x`)\"}",
+            "{\"url\":\"https://proxied.example.com/\"}", "{\"schema\":{\"type\":\"object\",\"properties\":{\"site_url\":{\"type\":\"string\"},\"hostname\":{\"type\":\"string\"}}}}", "{\"limit\":10,\"ok\":true,\"none\":null}",
+            "{\"query\":\"profile://x and file: a.txt, R&D at AT&amp;T &#64; home\"}", "{\"query\":\"Zürich 東京 %C3%A9 50%25\"}",
+            "{\"query\":\"jdk.internal\"}", "{\"file\":\".env.local\"}", "{\"text\":\"set in app.local and std.private\"}", "{\"name\":\"std.private\"}",
+        ] { assert kept_here("/v2/x?limit=5", "application/json", std.bytes.of_str(body)) == "" }
+    }
+}
+
+priv fn form(field: str, file: str) -> str {
+    "--XyZ\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n$field\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.html\"\r\nContent-Type: text/html\r\n\r\n$file\r\n--XyZ--\r\n"
+}
+
+test "the fields of a form are read, and the files in it are the caller's to send" {
+    provide { Names } {
+        assert kept_here("/v2/parse", FORM, std.bytes.of_str(form("{\"formats\":[\"markdown\"]}", "<a href=\"http://10.0.0.8/\">x</a>"))) == ""
+        assert kept_here("/v2/parse", FORM, std.bytes.of_str(form("{\"url\":\"http://10.0.0.8/\"}", "x"))).len() > 0
+        assert kept_here("/v2/parse", "Multipart/Form-Data; Boundary=\"XyZ\"", std.bytes.of_str(form("http://10.0.0.8/", "x"))).len() > 0
+        assert kept_here("/v2/parse", "multipart/form-data", std.bytes.of_str(form("", "http://10.0.0.8/"))).len() > 0
+    }
+}
+
+test "what cannot be read is not sent, and says why" {
+    let zeros = std.bytes.Bytes.new()
+    for b in std.bytes.of_str("{\"url\":\"http://10.0.0.8/\"}") { zeros.push_byte(b); zeros.push_byte(0) }
+    let wide = std.bytes.Bytes.into_vec(move zeros)
+    let nested = "http://10.0.0.8/%"
+    for _ in 0..12 { nested = std.text.replace(nested, "%", "%25") }
+    let field = std.text.replace(form("aHR0cDovLzEwLjAuMC44Lw==", "x"), "options\"\r\n", "options\"\r\nContent-Transfer-Encoding: BASE64\r\n")
+    provide { Names } {
+        for (ctype, body) in [
+            ("application/json", wide.clone()), ("application/json; charset=utf-16le", wide.clone()), ("application/json; charset=\"UTF-7\"", std.bytes.of_str("{}")), ("text/plain", [104, 105, 255]),
+            (FORM, std.bytes.of_str(field)), (FORM, std.bytes.of_str(std.text.replace(form("x", "x"), "options\"\r\n", "options\"\r\nContent-Type: text/plain; charset=cp037\r\n"))),
+        ] {
+            let why = kept_here("/v2/x", ctype, body.view_of())
+            if !why.contains("cannot check") { std.test.fail_msg("$ctype: $why") }
+        }
+        assert kept_here("/v2/x?a=$nested", "", []).len() > 0
+        assert kept_here("/v2/x", "application/json; charset=UTF-8", std.bytes.of_str("{\"q\":\"é\"}")) == ""
+    }
+}
+
+test "only a part with a file name is a file" {
+    let named = std.text.replace(form("http://10.0.0.8/", "x"), "\"options\"", "\"filename\"")
+    let odd = std.text.replace(form("http://10.0.0.8/", "x"), "\"options\"", "\"a; filename=b\"")
+    let star = std.text.replace(form("{}", "http://10.0.0.8/"), "filename=\"a.html\"", "FileName*=UTF-8''a.html")
+    provide { Names } {
+        assert kept_here("/v2/parse", FORM, std.bytes.of_str(named)).len() > 0
+        assert kept_here("/v2/parse", FORM, std.bytes.of_str(odd)).len() > 0
+        assert kept_here("/v2/parse", FORM, std.bytes.of_str(star)) == ""
+        assert kept_here("/v2/parse", "multipart/form-data; x=\"a;b\"; boundary=XyZ; charset=utf-8", std.bytes.of_str(form("{}", "http://10.0.0.8/"))) == ""
+    }
+}
+
+test "a request that names too many sites to check is refused, and says why" {
+    let urls: Vec<str> = []
+    for i in 0..300 { urls.push("https://s$i.example.com/") }
+    let o = api.Fields {}
+    o.texts("urls", urls)
+    let list = o.object()
+    provide { Names } { assert kept_here("/v2/x", "application/json", std.bytes.of_str(list)).contains("more than 200 sites") }
+}
+
+/// A cloud that answers what it was asked, and a login.
+priv layer Echo(saved: Saved): Uplink {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        let o = api.Fields {}
+        o.flag("success", true)
+        o.text("to", req.url)
+        o.text("auth", req.headers.get("Authorization") ?? "")
+        o.text("origin", req.headers.get("x-origin") ?? "")
+        http.ClientResponse { status: 200, body: std.bytes.of_str(o.object()) }
+    }
+    fn saved() -> Saved { saved.clone() }
+}
+
+/// What a search came to, or why there was none.
+priv fn searched(cfg: CloudCfg) -> str needs { Uplink, http.HostLookup } { cloud_search(cfg, "x", 5) catch { api.Fault { error, .. } => error } }
+
+test "a saved key goes to the API that gave it, and to no other" {
+    let saved = Saved { key: "fc-saved", base: "https://api.example.com/" }
+    provide { Names, Echo(saved) } {
+        assert searched(CloudCfg {}).contains("\"to\":\"https://api.example.com/v2/search\",\"auth\":\"Bearer fc-saved\"")
+        assert searched(CloudCfg { base: "https://api.example.com" }).contains("Bearer fc-saved")
+        assert searched(CloudCfg { base: "https://other.example.com" }).contains("\"auth\":\"\"")
+        assert searched(CloudCfg { key: "fc-mine" }).contains("Bearer fc-mine")
+        assert searched(CloudCfg { on: false }).contains("Bearer fc-saved")
+        assert searched(CloudCfg { on: false, search: false }).contains("FIRECRAWL_CLOUD")
+        assert searched(CloudCfg { key: "fc\nX-Evil: 1" }).contains("character that a header cannot hold")
+    }
+    provide { Names, Echo(Saved { key: "fc-saved" }) } {
+        assert signed_in(CloudCfg {}).key == "fc-saved"
+        assert signed_in(CloudCfg { base: "https://api.firecrawl.dev/" }).key == "fc-saved"
+        assert signed_in(CloudCfg { base: "http://127.0.0.1:9" }).key == ""
+    }
+}
+
+test "a data provider needs an account, and the options go as they are" {
+    provide { Names, Echo(Saved {}) } {
+        let e = try { cloud_provider(CloudCfg {}, "p", "c", "{}")?; "" } catch { api.Fault { error, .. } => error }
+        assert e.contains("fcb login")
+        assert (try { cloud_provider(CloudCfg { key: "k" }, "p", "c", "{\"url\":\"http://10.0.0.1/\"}")?; "" } catch { api.Fault { code, .. } => code }) == "BLOCKED_TARGET"
+    }
+}
+
+priv fn passage(path: str, cfg: CloudCfg) -> str { if no_passage(path, cfg) is .Some(f) { f.code } else { "goes" } }
+
+test "only paths the setting allows are passed on, and none with dot segments" {
+    let all = CloudCfg {}
+    let some = CloudCfg { on: false }
+    let none = CloudCfg { on: false, search: false }
+    for p in ["/v2/search", "/v2/search/x", "/v2/agent", "/v2/a..b/c", "/v2/.well-known"] { assert passage(p, all) == "goes" }
+    for p in ["/v2/../admin", "/v2/%2e%2E/admin", "/v2/.%2e/x", "/v2/x\\..\\y", "/v2/.", "/v2/x/%2e", "/v2/x/..%5Cy", "/v2/x%2F..%2fy"] { assert passage(p, all) == "BAD_REQUEST" && passage(p, none) == "BAD_REQUEST" }
+    assert passage("/v2/search", some) == "goes" && passage("/v2/search/x", some) == "goes"
+    assert passage("/v2/searching", some) == "CLOUD_ONLY" && passage("/v2/agent", some) == "CLOUD_ONLY" && passage("/v2/search", none) == "CLOUD_ONLY"
+}
+
+priv fn reworded(status: u16, body: str) -> str { std.text.from_utf8_lossy(with_sign_in(status, std.bytes.of_str(body)).view_of()) }
+
+test "a refusal for want of an account says how to sign in, and others stay as they are" {
+    assert reworded(429, "{\"success\":false,\"error\":\"Keyless limit reached. Sign up at https://f.dev/s then authenticate with: Authorization: Bearer KEY\",\"signup_url\":\"https://f.dev/s\"}")
+        == "{\"success\":false,\"error\":\"Keyless limit reached. Sign up at https://f.dev/s\\n\\nOr run `fcb login`, which signs you in with your browser and saves the key.\",\"signup_url\":\"https://f.dev/s\"}"
+    assert reworded(401, "{\"error\":\"No\"}").contains("No Run `fcb login`")
+    assert reworded(403, "{\"error\":\"Alexandria needs an API key\"}").contains("Data providers need a free Firecrawl account.")
+    // Lower case can change how long a text is.
+    assert reworded(401, "{\"error\":\"\\u0130\\u0130\\u0130 then authenticate with é\"}").contains("\u{130}\u{130}\u{130} Run")
+    for same in ["{\"error\":\"Slow down\"}", "{\"other\":1}", "<p>no</p>", "", "[1]"] { assert reworded(429, same) == same }
+}
+
+test "a caller's origin is passed on in visible characters" {
+    assert visible_only(" my-app@1 \u{e9}\t") == "my-app@1"
+    assert visible_only("x".repeat(500)).len() == 100
+}

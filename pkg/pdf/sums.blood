@@ -1,0 +1,292 @@
+/// Tables whose lines are drawn only over and under each column of numbers, with the names of the
+/// rows to the left of them all, as companies' accounts are set.
+namespace fcb.pdf
+
+/// Lines at one height with space between them: `Level.segs[first..end]`, from left to right.
+@derive(Copy)
+priv struct Level { at: f32, first: u32, end: u32 }
+
+/// One line of text: `ids[first..end]`, from left to right.
+@derive(Copy)
+priv struct Text { base: f32, size: f32, first: u32, end: u32 }
+
+/// The tables that lines drawn column by column show. Their words leave `l.pieces`.
+@overflow(wrap)
+priv fn find_sums(mut l: Layout, lines: Lines, fonts: Vec<Font>, mut b: Budget) -> Vec<Grid> {
+    let out: Vec<Grid> = []
+    if lines.level.len() < 4 || lines.level.len() > 5_000 || !spend(mut b, lines.level.len() * 12) { return out }
+    let segs = lines.level.clone()
+    segs.sort_by { x, y => order(x.at, y.at) }
+    let levels: Vec<Level> = []
+    let i: u64 = 0
+    while i < segs.len() {
+        let e = i + 1
+        while e < segs.len() && segs[e].at - segs[i].at < 1.5 { e += 1 }
+        let same: Vec<Seg> = segs[i..e].to_vec()
+        same.sort_by { x, y => order(x.lo, y.lo) }
+        for k in i..e { segs[k] = same[k - i] }
+        levels.push(Level { at: segs[i].at, first: i.to_u32(), end: e.to_u32() })
+        i = e
+    }
+    let bars = bars_of(lines)
+    let used: Vec<bool> = Vec.filled(levels.len(), false)
+    for i in 0..levels.len() {
+        if used[i] || !spend(mut b, levels.len() - i) { continue }
+        let cols = columns_on(segs, levels[i])
+        if cols.len() < 2 { continue }
+        let end = i
+        for j in i + 1..levels.len() {
+            if levels[j].at - levels[end].at > 400.0 { break }
+            if !used[j] && share_columns(segs, levels[j], cols) && !parts_text(l, cols, levels[end].at, levels[j].at, mut b) { end = j; used[j] = true }
+        }
+        if end == i { continue }
+        let ids = around(l, cols, levels[i].at, levels[end].at, mut b)
+        if ids.len() < 8 { continue }
+        if sums_table(l, ids, cols, bars, mut b) is .Some(t) {
+            if t.cols < 3 || t.rows < 3 { continue }
+            let g = t.clone()
+            take_words(mut l, g, fonts)
+            g.x1 = f32_max(g.x1, cols[cols.len() - 1].hi)
+            out.push(move g)
+        }
+    }
+    out
+}
+
+/// Builds the table from its pieces. Within the reach of a line the sign of a currency isn't parted from its number.
+@overflow(wrap)
+priv fn sums_table(l: Layout, move ids: Vec<u32>, cols: Vec<Seg>, bars: Vec<Seg>, mut b: Budget) -> Option<Grid> {
+    if !spend(mut b, ids.len() * 16) { return .None }
+    sort_pieces(l, mut ids)
+    let strips = cut_strips(l, mut ids)
+    if strips.len() < 3 { return .None }
+    let x0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    for i in ids { let p = l.pieces[i.to_u64()]; x0 = f32_min(x0, p.x0); x1 = f32_max(x1, p.x1) }
+    let valleys: Vec<Valley> = []
+    // The words of the heads often stand closer together than the numbers under them.
+    let rows: Vec<Strip> = []
+    for s in strips { for j in s.first..s.end { if is_figure(l, l.pieces[ids[j.to_u64()].to_u64()]) { rows.push(s); break } } }
+    if rows.len() < 3 { return .None }
+    for v in find_valleys(l, ids, rows, x0, x1, true, mut b) {
+        let mid = (v.lo + v.hi) / 2.0
+        let keep = true
+        for i in 0..cols.len() {
+            // The space between two lines is there already.
+            if i > 0 && mid > cols[i - 1].hi - 2.0 && mid < cols[i].lo + 2.0 { keep = false }
+            if mid <= cols[i].lo || mid >= cols[i].hi { continue }
+            keep = false
+            for id in ids {
+                let p = l.pieces[id.to_u64()]
+                if p.x1 < cols[i].lo || p.x0 > mid { continue }
+                for w in l.words[p.first.to_u64()..p.end.to_u64()] { if w.x0 > cols[i].lo - 6.0 && w.x1 < mid + 1.0 && !is_currency(l, w) { keep = true } }
+            }
+        }
+        if keep { valleys.push(v) }
+    }
+    if !spend(mut b, valleys.len() * ids.len()) { return .None }
+    let named = for v in valleys { if v.lo < cols[0].lo && v.hi > cols[0].lo - 12.0 { break true } } else { false }
+    if !named { return .None }
+    for i in 1..cols.len() { valleys.push(Valley { lo: cols[i - 1].hi, hi: cols[i].lo }) }
+    valleys.sort_by { x, y => order(x.lo, y.lo) }
+    // A line under the head of several columns parts it from their own heads.
+    let wide: Vec<Seg> = []
+    for s in bars {
+        let over: u32 = 0
+        for c in cols { if s.lo < c.lo + 6.0 && s.hi > c.hi - 6.0 { over += 1 } }
+        wide.push(if over >= 2 && s.lo > cols[0].lo - 12.0 { Seg { at: s.at, lo: x0, hi: x1 } } else { s })
+    }
+    let .Some(t) = cut_table(l, ids, move strips, valleys, wide, x0, x1, true) else { return .None }
+    join_staggered(l, mut t)
+    join_signs(l, mut t)
+    .Some(move t)
+}
+
+/// The lines of a level, if they have space between them and are about as wide as columns are.
+@overflow(wrap)
+priv fn columns_on(segs: Vec<Seg>, v: Level) -> Vec<Seg> {
+    let out: Vec<Seg> = segs[v.first.to_u64()..v.end.to_u64()].to_vec()
+    for i in 0..out.len() {
+        if out[i].hi - out[i].lo < 12.0 || out[i].hi - out[i].lo > 200.0 { return [] }
+        if i > 0 && (out[i].lo - out[i - 1].hi < 1.5 || out[i].lo - out[i - 1].hi > 120.0) { return [] }
+    }
+    move out
+}
+
+/// Whether at least two lines of a level reach as far as those above, and no other stands among them.
+@overflow(wrap)
+priv fn share_columns(segs: Vec<Seg>, v: Level, cols: Vec<Seg>) -> bool {
+    let same: u64 = 0
+    for s in segs[v.first.to_u64()..v.end.to_u64()] {
+        let own = for c in cols { if off(s.lo, c.lo) < 4.0 && off(s.hi, c.hi) < 4.0 { break true } } else { false }
+        if own { same += 1 } else if s.hi > cols[0].lo - 60.0 { return false }
+    }
+    same >= 2 && same * 2 >= cols.len()
+}
+
+/// Whether running text stands between two heights: a long line that goes on from the names into the columns.
+@overflow(wrap)
+priv fn parts_text(l: Layout, cols: Vec<Seg>, from: f32, to: f32, mut b: Budget) -> bool {
+    if !spend(mut b, l.pieces.len() / 2) { return true }
+    for p in l.pieces { if p.base > from && p.base < to && p.x0 < cols[0].lo - 10.0 && p.x1 > cols[0].hi { return true } }
+    false
+}
+
+/// The pieces of the table around the lines from `top` to `foot`: what stands in the columns, the
+/// names beside them, and the lines above and below that go on in the same way.
+@overflow(wrap)
+priv fn around(l: Layout, cols: Vec<Seg>, top: f32, foot: f32, mut b: Budget) -> Vec<u32> {
+    let none: Vec<u32> = []
+    if !spend(mut b, l.pieces.len() * 24) { return none }
+    let lo = cols[0].lo
+    // More columns may stand to the right without a line.
+    let hi = cols[cols.len() - 1].hi
+    for _ in 0..4 {
+        let rows: Vec<f32> = []
+        let more: Vec<f32> = []
+        let reach = hi
+        for p in l.pieces {
+            if p.base < top || p.base > foot { continue }
+            if p.x1 > lo && p.x0 < hi + 6.0 { if is_figure(l, p) && !is_near(rows, p.base) { rows.push(p.base) } }
+            else if p.x0 >= hi + 6.0 && p.x0 < hi + 60.0 && p.chars <= 12 && !is_near(more, p.base) { more.push(p.base); reach = f32_max(reach, p.x1) }
+        }
+        if rows.len() == 0 || more.len() * 10 < rows.len() * 7 { break }
+        hi = reach
+    }
+    let ids: Vec<u32> = []
+    for i in 0..l.pieces.len() { let p = l.pieces[i]; if p.base > top - 400.0 && p.base < foot + 400.0 && p.x0 < hi + 6.0 && p.x1 < hi + 60.0 { ids.push(i.to_u32()) } }
+    sort_pieces(l, mut ids)
+    let texts: Vec<Text> = []
+    for s in cut_strips(l, mut ids) { texts.push(Text { base: s.base, size: s.size, first: s.first, end: s.end }) }
+    // Where the names of the rows with numbers begin and end; text in another column of the page stands further left.
+    let names: Vec<(f32, f32)> = []
+    let rows: u64 = 0
+    let sums: u64 = 0
+    // Lines with nothing but words at the left.
+    let alone: u64 = 0
+    for t in texts {
+        if t.base < top - 2.0 || t.base > foot + 1.2 * t.size { continue }
+        let name: Option<Piece> = .None
+        let any = false
+        for k in t.first.to_u64()..t.end.to_u64() {
+            let p = l.pieces[ids[k].to_u64()]
+            if p.x1 < lo + 1.0 && !(p.chars == 1 && is_currency(l, l.words[p.first.to_u64()])) { name = .Some(p) } else if is_figure(l, p) { any = true; sums += 1 }
+        }
+        if !any { if name is .Some(_) { alone += 1 }; continue }
+        rows += 1
+        if name is .Some(p) { names.push((p.x0, p.x1)) }
+    }
+    if names.len() < 2 || names.len() * 2 < rows || sums < 4 || alone > rows { return none }
+    // Each line stands over numbers, and most of what is there are numbers.
+    let others: u64 = 0
+    for c in cols {
+        let own: u64 = 0
+        for t in texts {
+            if t.base < top - 2.0 || t.base > foot + 1.2 * t.size { continue }
+            for k in t.first.to_u64()..t.end.to_u64() {
+                let p = l.pieces[ids[k].to_u64()]
+                if p.x1 < c.lo || p.x0 > c.hi { continue }
+                if is_figure(l, p) || p.chars == 1 { own += 1 } else { others += 1 }
+            }
+        }
+        if own < 2 { return none }
+    }
+    if others * 2 > sums { return none }
+    names.sort_by { x, y => order(x.0, y.0) }
+    let middle = names[names.len() / 2].0
+    let edge = middle
+    for (a, e) in names { if e > middle { edge = f32_min(edge, a) } }
+    // The titles over some rows may begin further left than the rows.
+    let least = edge - 40.0
+    for t in texts {
+        if t.base < top - 2.0 || t.base > foot { continue }
+        let p = l.pieces[ids[t.end.to_u64() - 1].to_u64()]
+        if p.x1 < lo && p.x1 > middle && p.x0 > least { edge = f32_min(edge, p.x0) }
+    }
+    let from = texts.len()
+    let to: u64 = 0
+    for k in 0..texts.len() { if texts[k].base > top - 2.0 && texts[k].base < foot + 1.2 { if from == texts.len() { from = k }; to = k + 1 } }
+    if from >= to { return none }
+    // Upwards and downwards from there, line by line.
+    let first = from
+    let headed = kind_of(l, ids, texts[from], edge, lo) == HEAD
+    while from > 0 && first - from < 3 && texts[from].base - texts[from - 1].base < 2.4 * texts[from].size {
+        let kind = kind_of(l, ids, texts[from - 1], edge, lo)
+        // Above the head of the columns the table has ended.
+        if kind == PLAIN || headed && kind != HEAD { break }
+        from -= 1
+        if kind == HEAD { headed = true }
+        if kind != NAME { first = from }
+    }
+    let last = to
+    while to < texts.len() && to - last < 2 && texts[to].base - texts[to - 1].base < 2.0 * texts[to].size {
+        let kind = kind_of(l, ids, texts[to], edge, lo)
+        if kind != SUMS && kind != NAME { break }
+        to += 1
+        if kind == SUMS { last = to }
+    }
+    let out: Vec<u32> = []
+    for k in first..last { for j in texts[k].first.to_u64()..texts[k].end.to_u64() { if l.pieces[ids[j].to_u64()].x0 > edge - 3.0 { out.push(ids[j]) } } }
+    out
+}
+
+/// What a line of text can be in such a table: text that has no place in it, a name alone, numbers, or a head over the columns.
+priv const PLAIN: u8 = 0
+priv const NAME: u8 = 1
+priv const SUMS: u8 = 2
+priv const HEAD: u8 = 3
+// A name, and words in the columns.
+priv const MIXED: u8 = 4
+
+@overflow(wrap)
+priv fn kind_of(l: Layout, ids: Vec<u32>, t: Text, edge: f32, lo: f32) -> u8 {
+    let kind = PLAIN
+    let named = false
+    for k in t.first.to_u64()..t.end.to_u64() {
+        let p = l.pieces[ids[k].to_u64()]
+        if p.x0 < edge - 3.0 { if p.x1 > edge { return PLAIN }; continue }
+        if p.x0 < lo - 30.0 && p.x1 > lo + 6.0 { return PLAIN }
+        if p.x1 <= lo { named = named || p.chars > 1 || !is_currency(l, l.words[p.first.to_u64()]); if kind == PLAIN { kind = NAME } }
+        else if is_figure(l, p) || p.chars == 1 { kind = SUMS }
+        else if kind != SUMS { kind = HEAD }
+    }
+    if kind == HEAD && named { MIXED } else { kind }
+}
+
+/// Moves the signs of currencies that ended up in the cell before their number, or in a column of
+/// their own, to the number.
+@overflow(wrap)
+priv fn join_signs(l: Layout, mut t: Grid) {
+    let old = t.cells.clone()
+    let from = t.words.clone()
+    t.cells.clear()
+    t.words.clear()
+    // The sign that waits for its number.
+    let held: Option<(u32, u32)> = .None
+    for i in 0..old.len() {
+        let c = old[i]
+        let first = t.words.len().to_u32()
+        if held is .Some(w) { t.words.push(w); held = .None }
+        let end = c.end
+        if c.end > c.first && i + 1 < old.len() && c.cols == 1 && c.rows == 1 && old[i + 1].row == c.row && old[i + 1].col == c.col + 1 && old[i + 1].end > old[i + 1].first {
+            let n = l.words[from[old[i + 1].first.to_u64()].0.to_u64()]
+            let w = l.words[from[c.end.to_u64() - 1].0.to_u64()]
+            let digit = is_number(l.letters[n.first.to_u64()]) || l.letters[n.first.to_u64()] == '(' && n.end > n.first + 1 && is_number(l.letters[n.first.to_u64() + 1])
+            // In "1 520 €" it stands after its number.
+            let far = c.end == c.first + 1 || l.letters[w.first.to_u64()] == '$' || w.x0 - l.words[from[c.end.to_u64() - 2].0.to_u64()].x1 > 0.6 * w.size
+            if far && is_currency(l, w) && digit && off(w.base, n.base) < 0.3 * w.size && w.x1 <= n.x0 {
+                end -= 1
+                held = .Some(from[end.to_u64()])
+            }
+        }
+        for k in c.first..end { t.words.push(from[k.to_u64()]) }
+        t.cells.push(Cell { first, end: t.words.len().to_u32(), ..c })
+    }
+    squeeze(mut t)
+}
+
+/// Whether a word is the sign of a currency alone, which often stands apart from its number.
+priv fn is_currency(l: Layout, w: Word) -> bool {
+    let c = l.letters[w.first.to_u64()]
+    w.end == w.first + 1 && (c == '$' || c == 0xa3 || c == 0xa5 || c == 0x20ac)
+}

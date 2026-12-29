@@ -1,0 +1,432 @@
+/// CSS selectors for includeTags and excludeTags. Every selector on a list is matched in one walk
+/// over the tree, so that neither a page nor a selector can make it slow.
+namespace fcb
+
+@derive(Copy, Eq)
+priv enum Match { Present, Equal, Word, Dash, Start, End, Within }
+
+@derive(Copy, Eq)
+priv enum Relation { None, Inside, Child, Next, After }
+
+/// One condition on an element.
+priv enum Test {
+    Id { id: str }
+    Class { name: str }
+    Attribute { name: u64, how: Match, value: str, any_case: bool }
+    /// `step * n + offset`, counted from the first or the last, over all siblings or its own kind.
+    Nth { step: i64, offset: i64, from_end: bool, of_type: bool }
+    Empty
+    Root
+    /// Whether one of the alternatives holds is `want`.
+    OneOf { of: Vec<Compound>, want: bool }
+}
+
+/// What is asked of one element: `tag` 0 is any.
+priv struct Compound {
+    tag: u64 = 0
+    tests: Vec<Test> = []
+}
+
+/// A compound, and how it stands to the one before it. `last` ends a selector.
+priv struct Part {
+    relation: Relation
+    want: Compound
+    last: bool = false
+}
+
+/// Up to 64 parts: one bit each in what is known about an element.
+pub struct Selectors {
+    parts: Vec<Part> = []
+    /// Whether siblings are counted, and those of the same kind.
+    counts: bool = false
+    kinds: bool = false
+}
+
+/// A selector that cannot be used, and why.
+pub struct BadSelector { selector: str, why: str }
+
+priv const PARTS_MAX: u64 = 64
+priv const SELECTORS_MAX: u64 = 1000
+
+/// Reads the selectors of includeTags or excludeTags.
+pub fn read_selectors(list: Vec<str>) -> Vec<Selectors> fails { BadSelector } {
+    let out: Vec<Selectors> = []
+    let now = Selectors {}
+    let seen: u64 = 0
+    for text in list {
+        let p = SelectorReader { text: text.clone() }
+        p.blanks()
+        if p.done() { continue }
+        while true {
+            seen += 1
+            if seen > SELECTORS_MAX { fail p.bad("there are more than $SELECTORS_MAX selectors") }
+            let parts = p.complex()?
+            if parts.len() > PARTS_MAX { fail p.bad("it has more than $PARTS_MAX parts") }
+            if now.parts.len() + parts.len() > PARTS_MAX { out.push(std.mem.replace<Selectors>(mut now, Selectors {})) }
+            for x in move parts { now.parts.push(x) }
+            now.counts = now.counts || p.counts
+            now.kinds = now.kinds || p.kinds
+            if p.done() { break }
+            p.at += 1
+            p.blanks()
+        }
+    }
+    if now.parts.len() > 0 { out.push(now) }
+    out
+}
+
+priv struct SelectorReader {
+    text: str
+    at: u64 = 0
+    counts: bool = false
+    kinds: bool = false
+}
+
+priv fn SelectorReader.bad(p: SelectorReader, why: str) -> BadSelector {
+    let t = p.text
+    BadSelector { selector: if t.len() > 200 { "${t[..t.floor_char_boundary(200)]}..." } else { t.clone() }, why: why.clone() }
+}
+
+priv fn SelectorReader.done(p: SelectorReader) -> bool { p.at >= p.text.len() }
+
+/// The byte at the reader, or 0 at the end.
+priv fn SelectorReader.peek(p: SelectorReader) -> u8 {
+    let t: [u8] = p.text
+    if p.at < t.len { t[p.at] } else { 0 }
+}
+
+priv fn SelectorReader.blanks(mut p: SelectorReader) {
+    let t: [u8] = p.text
+    while p.at < t.len && is_ws(t[p.at]) { p.at += 1 }
+}
+
+priv fn SelectorReader.take(mut p: SelectorReader, b: u8) -> bool {
+    if p.peek() != b { return false }
+    p.at += 1
+    true
+}
+
+priv fn name_byte(b: u8) -> bool { is_alpha(b) || (b >= '0' && b <= '9') || b == '-' || b == '_' || b >= 0x80 }
+
+/// A name, with its escapes undone: `md\:flex`, `\31 23`.
+priv fn SelectorReader.name(mut p: SelectorReader) -> str fails { BadSelector } {
+    let t: [u8] = p.text
+    let out = std.bytes.Bytes.new()
+    while p.at < t.len {
+        let b = t[p.at]
+        if name_byte(b) { out.push_byte(b); p.at += 1; continue }
+        if b != '\\' || p.at + 1 >= t.len { break }
+        p.at += 1
+        let code: u32 = 0
+        let digits: u64 = 0
+        while p.at < t.len && digits < 6 {
+            let d = lower_byte(t[p.at])
+            let v = if d >= '0' && d <= '9' { d - '0' } else if d >= 'a' && d <= 'f' { d - 'a' + 10 } else { break }
+            code = code * 16 + v.to_u32()
+            digits += 1
+            p.at += 1
+        }
+        if digits > 0 {
+            if std.text.Char.check(code) is .Some(_) { let _ = out.push_scalar(code) }
+            if p.at < t.len && is_ws(t[p.at]) { p.at += 1 }
+        } else { out.push_byte(t[p.at]); p.at += 1 }
+    }
+    if out.len() == 0 { fail p.bad("a name is missing") }
+    text_of(move out)
+}
+
+/// A selector up to a comma or the end.
+priv fn SelectorReader.complex(mut p: SelectorReader) -> Vec<Part> fails { BadSelector } {
+    let out: Vec<Part> = []
+    let relation: Relation = .None
+    while true {
+        let want = p.compound(0)?
+        out.push(Part { relation, want })
+        let from = p.at
+        p.blanks()
+        let b = p.peek()
+        if p.done() || b == ',' { break }
+        relation = if b == '>' { .Child } else if b == '+' { .Next } else if b == '~' { .After } else { .Inside }
+        if relation != Relation.Inside { p.at += 1 } else if p.at == from { fail p.bad("'${std.text.from_utf8_lossy([b])}' is not expected there") }
+        p.blanks()
+    }
+    let n = out.len()
+    out[n - 1].last = true
+    out
+}
+
+priv const NESTING_MAX: u64 = 4
+
+priv fn SelectorReader.compound(mut p: SelectorReader, depth: u64) -> Compound fails { BadSelector } {
+    let c = Compound {}
+    let from = p.at
+    if !p.take('*') && (name_byte(p.peek()) || p.peek() == '\\') { c.tag = k(p.name()?) }
+    while true {
+        let b = p.peek()
+        if b == '#' { p.at += 1; c.tests.push(.Id { id: p.name()? }) }
+        else if b == '.' { p.at += 1; c.tests.push(.Class { name: p.name()? }) }
+        else if b == '[' { p.at += 1; c.tests.push(p.attribute()?) }
+        else if b == ':' { p.at += 1; c.tests.push(p.pseudo(depth)?) }
+        else { break }
+    }
+    if p.at == from { fail p.bad(if p.done() { "it ends too early" } else { "'${std.text.from_utf8_lossy([p.peek()])}' is not expected there" }) }
+    c
+}
+
+priv fn SelectorReader.attribute(mut p: SelectorReader) -> Test fails { BadSelector } {
+    p.blanks()
+    let name = k(p.name()?)
+    p.blanks()
+    if p.take(']') { return .Attribute { name, how: .Present, value: "", any_case: false } }
+    let how: Match = match p.peek() { '~' => .Word, '|' => .Dash, '^' => .Start, '$' => .End, '*' => .Within, _ => .Equal }
+    if how != Match.Equal { p.at += 1 }
+    if !p.take('=') { fail p.bad("an attribute test needs '='") }
+    p.blanks()
+    let q = p.peek()
+    let value = ""
+    if q == '"' || q == '\'' {
+        let t: [u8] = p.text
+        let e = std.bytes.find_byte(t, p.at + 1, t.len, q)
+        if e >= t.len { fail p.bad("a quote is not closed") }
+        value = std.text.from_utf8_lossy(t[(p.at + 1)..e])
+        p.at = e + 1
+    } else { value = p.name()? }
+    p.blanks()
+    let any_case = p.take('i') || p.take('I')
+    if !any_case { let _ = p.take('s') }
+    p.blanks()
+    if !p.take(']') { fail p.bad("a ']' is missing") }
+    .Attribute { name, how, value, any_case }
+}
+
+priv fn SelectorReader.pseudo(mut p: SelectorReader, depth: u64) -> Test fails { BadSelector } {
+    let name = std.text.lower(p.name()?)
+    match name {
+        "first-child" => { p.counts = true; return .Nth { step: 0, offset: 1, from_end: false, of_type: false } }
+        "last-child" => { p.counts = true; return .Nth { step: 0, offset: 1, from_end: true, of_type: false } }
+        "first-of-type" => { p.kinds = true; return .Nth { step: 0, offset: 1, from_end: false, of_type: true } }
+        "last-of-type" => { p.kinds = true; return .Nth { step: 0, offset: 1, from_end: true, of_type: true } }
+        "empty" => return .Empty,
+        "root" => return .Root,
+        _ => {}
+    }
+    if p.take('(') {
+        let asked: Test = match name {
+            "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+                let of_type = name.ends_with("of-type")
+                if of_type { p.kinds = true } else { p.counts = true }
+                let (step, offset) = p.every()?
+                .Nth { step, offset, from_end: name.contains("last"), of_type }
+            }
+            "not" | "is" | "where" => {
+                if depth >= NESTING_MAX { fail p.bad("its brackets are nested too deep") }
+                let of: Vec<Compound> = []
+                while true {
+                    p.blanks()
+                    of.push(p.compound(depth + 1)?)
+                    p.blanks()
+                    if !p.take(',') { break }
+                }
+                .OneOf { of, want: name != "not" }
+            }
+            _ => fail p.bad("':$name()' is not supported"),
+        }
+        p.blanks()
+        if !p.take(')') { fail p.bad("a ')' is missing") }
+        return asked
+    }
+    fail p.bad("':$name' is not supported")
+}
+
+/// `odd`, `even`, `3`, `2n+1`, `-n + 3`.
+priv fn SelectorReader.every(mut p: SelectorReader) -> (i64, i64) fails { BadSelector } {
+    p.blanks()
+    let t: [u8] = p.text
+    let e = std.bytes.find_byte(t, std.num.min(p.at, t.len), t.len, ')')
+    let b = std.bytes.Bytes.new()
+    for x in t[p.at..e] { if !is_ws(x) { b.push_byte(lower_byte(x)) } }
+    let s = text_of(move b)
+    p.at = e
+    if s == "odd" { return (2, 1) }
+    if s == "even" { return (2, 0) }
+    let cut = s.find("n") ?? return (0, small_number(s) ?? fail p.bad("'$s' is not a number"))
+    let step = s[..cut].clone()
+    let rest = s[(cut + 1)..].clone()
+    let a = if step == "" || step == "+" { 1 } else if step == "-" { -1 } else { small_number(step) ?? fail p.bad("'$s' is not a rule") }
+    (a, if rest == "" { 0 } else { small_number(rest) ?? fail p.bad("'$s' is not a rule") })
+}
+
+priv fn small_number(s: str) -> Option<i64> {
+    let b: [u8] = s
+    let i: u64 = if b.len > 0 && (b[0] == '-' || b[0] == '+') { 1 } else { 0 }
+    if i == b.len || b.len > 7 { return .None }
+    let n: i64 = 0
+    for x in b[i..] { if x < '0' || x > '9' { return .None }; n = n * 10 + (x - '0').to_i64() }
+    .Some(if b[0] == '-' { 0 - n } else { n })
+}
+
+/// Which parts an element matches, which its ancestors do, and which its children so far do.
+@derive(Copy) priv struct Seen {
+    here: u64 = 0
+    above: u64 = 0
+    last_child: u64 = 0
+    children: u64 = 0
+}
+
+/// Its place among its siblings, from 1, counted from the first and from the last.
+@derive(Copy) priv struct Sibling {
+    nth: u32 = 0
+    nth_last: u32 = 0
+    kind: u32 = 0
+    kind_last: u32 = 0
+}
+
+/// The places of all elements. Sorting keeps a page from choosing how long this takes.
+priv fn count(t: Tree, kinds: bool) -> Vec<Sibling> {
+    let out: Vec<Sibling> = Vec.filled(t.nodes.len(), Sibling {})
+    let children: Vec<u32> = Vec.filled(t.nodes.len(), 0u32)
+    let order: Vec<u32> = []
+    for i in 1..t.nodes.len() {
+        let x = t.nodes[i]
+        if x.tag == 0 { continue }
+        children[x.parent.to_u64()] += 1
+        out[i].nth = children[x.parent.to_u64()]
+        if kinds { order.push(i.to_u32()) }
+    }
+    for i in 1..t.nodes.len() { if t.nodes[i].tag != 0 { out[i].nth_last = children[t.nodes[i].parent.to_u64()] + 1 - out[i].nth } }
+    order.sort_unstable_by(|a, b| {
+        let x = t.nodes[a.to_u64()]
+        let y = t.nodes[b.to_u64()]
+        if x.parent != y.parent { x.parent.cmp(y.parent) } else if x.tag != y.tag { x.tag.cmp(y.tag) } else { a.cmp(b) }
+    })
+    let from: u64 = 0
+    while from < order.len() {
+        let x = t.nodes[order[from].to_u64()]
+        let to = from + 1
+        while to < order.len() && t.nodes[order[to].to_u64()].parent == x.parent && t.nodes[order[to].to_u64()].tag == x.tag { to += 1 }
+        for j in from..to {
+            out[order[j].to_u64()].kind = (j - from + 1).to_u32()
+            out[order[j].to_u64()].kind_last = (to - j).to_u32()
+        }
+        from = to
+    }
+    out
+}
+
+/// What a selector may ask about one element.
+priv struct Subject {
+    node: Node
+    id: Span
+    class: Span
+    place: Sibling
+    childless: bool
+}
+
+priv fn same_text(want: str, any_case: bool, a: [u8]) -> bool { if any_case { std.bytes.eq_ignore_ascii_case(a, 0, a.len, want) } else { std.bytes.eq(a, want) } }
+
+priv fn value_matches(v: [u8], how: Match, want: str, any_case: bool) -> bool {
+    match how {
+        .Present => true,
+        .Equal => same_text(want, any_case, v),
+        .Word => {
+            let i: u64 = 0
+            while i < v.len {
+                while i < v.len && is_ws(v[i]) { i += 1 }
+                let s = i
+                while i < v.len && !is_ws(v[i]) { i += 1 }
+                if i > s && same_text(want, any_case, v[s..i]) { return true }
+            }
+            false
+        }
+        .Dash => same_text(want, any_case, v) || (v.len > want.len && v[want.len] == '-' && same_text(want, any_case, v[..want.len])),
+        .Start => want.len > 0 && v.len >= want.len && same_text(want, any_case, v[..want.len]),
+        .End => want.len > 0 && v.len >= want.len && same_text(want, any_case, v[(v.len - want.len)..]),
+        .Within => {
+            if want.len == 0 || v.len < want.len { return false }
+            if !any_case { return std.bytes.find(v, 0, v.len, want) < v.len }
+            let low = std.text.lower(std.text.from_utf8_lossy(v))
+            low.contains(std.text.lower(std.text.from_utf8_lossy(want)))
+        }
+    }
+}
+
+priv fn is_match(h: [u8], s: Subject, c: Compound) -> bool {
+    if c.tag != 0 && c.tag != s.node.tag { return false }
+    for x in c.tests {
+        let ok = match x {
+            .Id { id } => s.id.on && value_matches(value(h, s.id), .Equal, id, false),
+            .Class { name } => s.class.on && value_matches(value(h, s.class), .Word, name, false),
+            .Attribute { name, how, value: want, any_case } => { let v = node_attr(h, s.node, name); v.on && value_matches(value(h, v), how, want, any_case) }
+            .Nth { step, offset, from_end, of_type } => {
+                let n = (if of_type { if from_end { s.place.kind_last } else { s.place.kind } } else if from_end { s.place.nth_last } else { s.place.nth }).to_i64() - offset
+                if step == 0 { n == 0 } else { n % step == 0 && n / step >= 0 }
+            }
+            .Empty => s.childless,
+            .Root => s.node.tag == K_HTML,
+            .OneOf { of, want } => {
+                let any = false
+                for y in of { if is_match(h, s, y) { any = true; break } }
+                any == want
+            }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// The nodes that one of the selectors matches.
+priv fn select(h: [u8], t: Tree, sets: Vec<Selectors>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(t.nodes.len(), false)
+    let counts = false
+    let kinds = false
+    for s in sets { counts = counts || s.counts; kinds = kinds || s.kinds }
+    let places = if counts || kinds { count(t, kinds) } else { [] }
+    for s in sets {
+        let seen: Vec<Seen> = Vec.filled(t.nodes.len(), Seen {})
+        for i in 1..t.nodes.len() {
+            let node = t.nodes[i]
+            if node.tag == 0 { continue }
+            let up = seen[node.parent.to_u64()]
+            let x = Subject { node, id: node_attr(h, node, K_ID), class: node_attr(h, node, K_CLASS), place: if places.len() > 0 { places[i] } else { Sibling {} }, childless: node.end.to_u64() == i + 1 }
+            let here: u64 = 0
+            for j in 0..s.parts.len() {
+                let p = s.parts[j]
+                let before = if j == 0 { 0u64 } else { 1u64 << (j - 1) }
+                let reached = match p.relation {
+                    .None => true,
+                    .Inside => (up.above | up.here) & before != 0,
+                    .Child => up.here & before != 0,
+                    .Next => up.last_child & before != 0,
+                    .After => up.children & before != 0,
+                }
+                if !reached || !is_match(h, x, p.want) { continue }
+                here = here | (1u64 << j)
+                if p.last { out[i] = true }
+            }
+            seen[i] = Seen { here, above: up.above | up.here }
+            let parent = node.parent.to_u64()
+            seen[parent].last_child = here
+            seen[parent].children = seen[parent].children | here
+        }
+    }
+    out
+}
+
+priv const K_ID: u64 = k("id");
+
+/// Which elements includeTags and excludeTags chose. A list is empty when its option is not used.
+priv struct Picks {
+    include: Vec<bool> = []
+    exclude: Vec<bool> = []
+}
+
+priv fn picks_of(h: [u8], t: Tree, how: Conversion) -> Picks {
+    Picks {
+        include: if how.include.len() > 0 { select(h, t, how.include) } else { [] },
+        exclude: if how.exclude.len() > 0 { select(h, t, how.exclude) } else { [] },
+    }
+}
+
+@inline priv fn is_out(p: Picks, i: u64) -> bool { p.exclude.len() > 0 && p.exclude[i] }
+
+@inline priv fn is_chosen(p: Picks, i: u64) -> bool { p.include.len() > 0 && p.include[i] }

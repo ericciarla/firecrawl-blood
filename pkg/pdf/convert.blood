@@ -1,0 +1,372 @@
+/// What the rest of fcb calls: the bytes of a PDF in, Markdown and facts about the document out.
+namespace fcb.pdf
+
+/// Turns a PDF into Markdown. Pages that hold only a picture or a drawing are listed in `needs_ocr`, and
+/// whatever else is missing is named in `warning`.
+pub fn convert(body: [u8], limits: fcb.doc.Limits) -> fcb.doc.Converted {
+    let start = std.perf.now_ns()
+    if start >= limits.deadline_ns { return too_slow() }
+    // An eighth of the time is kept for writing down what was read.
+    let soon = if limits.deadline_ns == std.u64.MAX { 0 } else { limits.deadline_ns - (limits.deadline_ns - start) / 8 }
+    let f = try { open_file(body, limits.max_unpacked, soon)? } catch {
+        Error.NotPdf => return .Refused { reason: .WrongType, message: "This is not a PDF file." },
+        Error.Encrypted => return locked(),
+        Error.Damaged => return no_pages(body),
+    }
+    let r = new_reader(move f)
+    let t = read_tree(mut r.f)
+    if t.pages.len() == 0 { return if r.f.budget.stopped { too_slow() } else { no_pages(body) } }
+    let doc = fcb.doc.Document { pages: t.pages.len() }
+    read_facts(mut r.f, mut doc)
+    let tags = read_tags(mut r.f)
+    let st = Story { levels: tags.levels.clone() }
+    let done = read_pages(mut r, t, tags, mut st)
+    if r.f.locked { return locked() }
+    if done == 0 { return too_slow() }
+    let notes: Vec<str> = []
+    if done < t.pages.len() { notes.push("Only the first $done of ${t.pages.len()} pages were read before the time ran out.") }
+    if r.f.budget.short { notes.push("This PDF unpacks to more than ${limits.max_unpacked / 1_048_576} MB, so some of its text is missing.") }
+    if r.f.budget.full { notes.push("This PDF or one of its pages holds more parts than this reader takes, so some of its text is missing.") }
+    let whole = notes.len() == 0
+    judge_pages(mut st, mut doc, mut notes)
+    // The rest of the time is for putting the text together.
+    r.f.budget = Budget { deadline: if limits.deadline_ns == std.u64.MAX { 0 } else { limits.deadline_ns }, decode_left: 0 }
+    form_story(mut st, mut r.f.budget)
+    let w = write_document(st, r.urls, limits.max_markdown, mut r.f.budget)
+    if w.full && r.f.budget.stopped { notes.push("The time ran out while the text was put together, so the end of it is missing.") }
+    else if w.full { notes.push("The Markdown was cut at ${limits.max_markdown} bytes, so the end of the document is missing.") }
+    if skip_space(w.out, 0) >= w.out.len() { judge_silence(st, whole && !w.full, mut doc, mut notes) }
+    find_shell(mut r.f, w.out, mut notes)
+    doc.markdown = std.text.from_utf8_lossy(w.out)
+    for n in notes { if doc.warning.len() > 0 { doc.warning.push(" ") }; doc.warning.push(n) }
+    .Done(doc)
+}
+
+priv fn locked() -> fcb.doc.Converted { .Refused { reason: .Encrypted, message: "This PDF is locked with a password." } }
+priv fn too_slow() -> fcb.doc.Converted { .Refused { reason: .TooSlow, message: "The time ran out before a page of this PDF was read." } }
+priv fn no_pages(body: [u8]) -> fcb.doc.Converted {
+    if find(body, 0, b"/BrotliDecode") < body.len() { return .Refused { reason: .Unsupported, message: "This PDF is packed with Brotli, which this reader does not know." } }
+    .Refused { reason: .Damaged, message: "This PDF is damaged, and no page could be found in it." }
+}
+
+/// Reads pages into a story until the end or until the time runs out, and answers how many it read whole.
+priv fn read_pages(mut r: Reader, t: Tree, tags: Tags, mut st: Story) -> u64 {
+    let before: Vec<Seg> = []
+    for i in 0..t.pages.len() {
+        let lines = st.lines.len()
+        let h = hold(r.f)
+        let page = read_page(mut r, t, i, 0.0, 0.0)
+        let leans = std.mem.take(mut page.leans)
+        leans.sort_by { x, y => y.letters.cmp(x.letters) }
+        if leans.len() > 0 && leans[0].letters * 2 > page.chars.len() { page = read_page(mut r, t, i, leans[0].x, leans[0].y); leans = [] }
+        st.pages.push(page_facts(page))
+        // A scan with its text hidden behind the picture keeps that text; where most text shows, what does not is not meant to be read.
+        let seen: u64 = 0
+        let unseen: u64 = 0
+        let ways = [0u64; 5]
+        for x in page.runs {
+            let n = (x.end - x.first).to_u64()
+            if x.style & UNSEEN != 0 { unseen += n } else { seen += n }
+            ways[x.turn.to_u64()] += n
+        }
+        for turn in 0..4 {
+            if ways[turn] == 0 { continue }
+            let l = lay_out(page, r.fonts, turn.to_u8(), seen > unseen, mut r.f.budget)
+            let s = read_order(mut l, page, r.fonts, turn.to_u8(), mut before, mut r.f.budget)
+            add_page(mut st, mut l, s, tags, t.nodes[t.pages[i].to_u64()].num, i, turn.to_u8(), mut r.f.budget)
+        }
+        read_slanted(mut r, t, i, page.height, leans, mut st)
+        release(mut r.f, h)
+        if r.f.budget.stopped {
+            st.lines.truncate(lines)
+            st.pages.truncate(i)
+            return i
+        }
+    }
+    t.pages.len()
+}
+
+priv const MAX_SLANTS: u64 = 8
+
+/// Adds the slanted text of a page whose other text is level, such as the names under a chart, after the rest.
+@overflow(wrap)
+priv fn read_slanted(mut r: Reader, t: Tree, page: u64, high: f64, leans: Vec<Lean>, mut st: Story) {
+    let done: Vec<Lean> = []
+    let left: u64 = 0
+    for x in leans {
+        if r.f.budget.stopped { return }
+        // Text that is a little off the level is read with what is level.
+        let known = for o in done { if runs_along(o, x.x, x.y, 0.17) { break true } } else { false }
+        if known { continue }
+        if x.letters < 3 || done.len() >= MAX_SLANTS { left += x.letters; continue }
+        done.push(x)
+        let p = read_page(mut r, t, page, x.x, x.y)
+        // Large words across a page are a stamp.
+        for i in 0..p.runs.len() { if p.runs[i].size.to_f64() > high / 8.0 { p.runs[i].turn = 4 } }
+        let from = st.lines.len()
+        let l = lay_out(p, r.fonts, 0, true, mut r.f.budget)
+        let before: Vec<Seg> = []
+        let s = read_order(mut l, p, r.fonts, 0, mut before, mut r.f.budget)
+        add_page(mut st, mut l, s, Tags {}, 0, page, SLANTED_LINE, mut r.f.budget)
+        for i in from..st.lines.len() { if st.lines[i].chars < 2 && st.lines[i].table == 0 { st.lines[i].gone = true } }
+    }
+    if left >= 20 { st.scattered += 1 }
+}
+
+/// Finds the paragraphs, headings and lists among the lines.
+priv fn form_story(mut st: Story, mut b: Budget) {
+    measure_body(mut st)
+    drop_furniture(mut st, mut b)
+    measure_leading(mut st, mut b)
+    settle_hyphens(mut st, mut b)
+    compose(mut st, mut b)
+    find_headings(mut st, mut b)
+    reunite(mut st, mut b)
+}
+
+/// Counts what tells a page of text from a picture of one.
+@overflow(wrap)
+priv fn page_facts(page: Page) -> Facts {
+    let f = Facts { width: page.width.to_f32(), height: page.height.to_f32(), scan: page.scan, shapes: page.shapes, painted: page.painted || page.pictures.len() > 0, broken: page.broken }
+    for x in page.chars {
+        let c = x.c
+        if c == 32 { continue }
+        f.painted = true
+        if c < 32 || c >= 0xe000 && c < 0xf900 || c == 0xfffd { f.unknown += 1 }
+        else if c < 0x80 { if is_letter(c.to_u8()) || is_number(c) { f.letters += 1 } else if c != '.' && c != ',' && c != '-' && c != '_' { f.odd += 1 } }
+        else if c >= 0x2500 && c < 0x2800 || c >= 0x2010 && c < 0x2060 { continue }
+        else if c < 0xc0 || c >= 0x2190 && c < 0x2e80 { f.odd += 1 }
+        else { f.letters += 1 }
+    }
+    let all: f64 = 0.0
+    for q in page.pictures { all += wide_of(q) * high_of(q) }
+    f.cover = fmin(all / fmax(page.width * page.height, 1.0), 1.0).to_f32()
+    f
+}
+
+/// Whether a line holds words and nothing that no one can name.
+@overflow(wrap)
+priv fn can_be_read(text: [u8]) -> bool {
+    let letters: u64 = 0
+    let odd: u64 = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        // The bytes a character goes on with.
+        if c == 32 || c >= 0x80 && c < 0xc0 { continue }
+        let next: u8 = if i + 1 < text.len() { text[i + 1] } else { 0 }
+        // U+E000 to U+F8FF, and U+FFFD.
+        if c < 32 || c == 0xee || c == 0xef && (next < 0xa4 || next == 0xbf) { return false }
+        if c < 0x80 && is_letter(c) || c > 0xc2 && c != 0xe2 { letters += 1 } else if !is_number(c.to_u32()) { odd += 1 }
+    }
+    letters >= 4 && odd * 3 <= letters
+}
+
+/// Finds the pages whose text cannot be had, and says so.
+@overflow(wrap)
+priv fn judge_pages(mut st: Story, mut doc: fcb.doc.Document, mut notes: Vec<str>) {
+    let pictures: Vec<u64> = []
+    let garbled: Vec<u64> = []
+    let holes: u64 = 0
+    for i in 0..st.pages.len() {
+        let f = st.pages[i]
+        let all = f.letters + f.unknown + f.odd
+        // A picture that comes back on other pages is a background.
+        let common = false
+        if f.scan != 0 { for j in larger(i, 3) - 3..lesser(i + 4, st.pages.len()) { if j != i && st.pages[j].scan == f.scan { common = true } } }
+        let scanned = all < 10 && f.cover > 0.3 || all < 100 && f.cover > 0.8 && !common
+        if scanned || all < 10 && f.shapes > 150 { pictures.push(i + 1); continue }
+        if all >= 20 && f.letters.to_u64() * 100 < all.to_u64() * 35 && (f.unknown + f.odd) >= 20 { garbled.push(i + 1); continue }
+        if f.unknown > 2 { holes += 1 }
+    }
+    // Lines in another font, such as a stamp of the court on each page, can be read all the same.
+    let kept = false
+    for i in 0..(if garbled.len() > 0 { st.lines.len() } else { 0 }) {
+        let l = st.lines[i]
+        if !garbled.contains(l.page.to_u64() + 1) { continue }
+        if l.table == 0 && can_be_read(st.text[l.text.to_u64()..l.end.to_u64()]) { kept = true } else { st.lines[i].gone = true }
+    }
+    let total = st.pages.len()
+    if pictures.len() == 1 { notes.push(if total == 1 { "This PDF is a picture without text, so its text is missing." } else { "Page ${pictures[0]} is a picture without text, so its text is missing." }) }
+    else if pictures.len() == total { notes.push("All $total pages are pictures without text, so their text is missing.") }
+    else if pictures.len() > 1 { notes.push("${pictures.len()} of $total pages are pictures without text, so their text is missing.") }
+    if garbled.len() == 1 { notes.push("The fonts on page ${garbled[0]} do not say which letters they show, so ${if kept { "most of " } else { "" }}its text is missing.") }
+    else if garbled.len() > 1 { notes.push("The fonts on ${garbled.len()} of $total pages do not say which letters they show, so ${if kept { "most of " } else { "" }}the text of those pages is missing.") }
+    if holes == 1 { notes.push("Some letters on one page are missing, because its fonts do not say what they are.") }
+    else if holes > 1 { notes.push("Some letters on $holes pages are missing, because their fonts do not say what they are.") }
+    if st.scattered > 0 { notes.push("Text that runs in many directions is missing from ${st.scattered} page(s).") }
+    for p in garbled { pictures.push(p) }
+    pictures.sort_by { x, y => x.cmp(y) }
+    doc.needs_ocr = move pictures
+}
+
+/// Says why a PDF without any text has none, and lists the pages on which something shows. When not all of it
+/// was read, no page is known to be blank.
+@overflow(wrap)
+priv fn judge_silence(st: Story, whole: bool, mut doc: fcb.doc.Document, mut notes: Vec<str>) {
+    let known = doc.needs_ocr.len()
+    let all: Vec<u64> = []
+    let next: u64 = 0
+    let shows = !whole
+    for i in 0..doc.pages {
+        let listed = next < known && doc.needs_ocr[next] == i + 1
+        if listed { next += 1 }
+        let f = if i < st.pages.len() { st.pages[i] } else { Facts { broken: true } }
+        if f.painted { shows = true }
+        if listed || !whole || f.painted || f.broken { all.push(i + 1) }
+    }
+    let its = if doc.pages == 1 { "its page" } else { "its pages" }
+    if all.len() > known && !shows { notes.push("This PDF is damaged: what is drawn on $its cannot be unpacked, so its text is missing.") }
+    else if all.len() > known { notes.push("No text could be read in this PDF. Lines, pictures or other parts of $its may show words, and those are missing.") }
+    else if known == 0 { notes.push("This PDF has no text, and nothing is drawn on $its.") }
+    doc.needs_ocr = move all
+}
+
+/// Notes the kinds of PDF whose content is not in their pages.
+priv fn find_shell(mut f: File, out: Vec<u8>, mut notes: Vec<str>) {
+    let root = root_of(mut f)
+    let forms = get(mut f, root, k("AcroForm"))
+    if out.len() < 2_000 && !is_null(raw(f.arena, forms, k("XFA"))) && (find(out, 0, b"Please wait") < out.len() || find(out, 0, b"Adobe Reader") < out.len()) {
+        notes.push("This PDF is a form that only Adobe's own programs can show, so its content is missing.")
+    }
+    if is_dict(get(mut f, root, k("Collection"))) { notes.push("This PDF is a portfolio, and the files inside it were not read.") }
+}
+
+/// Reads what the file states about itself.
+priv fn read_facts(mut f: File, mut doc: fcb.doc.Document) {
+    let from = f.info
+    let info = follow(mut f, from)
+    let xmp: Vec<u8> = []
+    let root = root_of(mut f)
+    let more = get(mut f, root, k("Metadata"))
+    if is_stream(more) { xmp = stream_part(mut f, more, 1_000_000) }
+    let title = fact(mut f, info, k("Title"))
+    // Of the two places for it, the one that holds no file name.
+    if !is_title(title) { let other = xmp_value(xmp, "dc:title"); if title.len() == 0 || is_title(other) { title = other } }
+    doc.title = title
+    for (name, key, other) in FACTS {
+        let v = fact(mut f, info, k(key))
+        if v.len() == 0 { v = xmp_value(xmp, other) }
+        if name == "created" || name == "modified" { v = date_of(v) }
+        if v.len() > 0 { doc.metadata.push((name.clone(), v)) }
+    }
+    let lang = fact(mut f, root, k("Lang"))
+    if lang.len() > 1 && lang.len() < 40 { doc.metadata.push(("language", lang)) }
+}
+
+priv const FACTS: [(str, str, str); 7] = [
+    ("author", "Author", "dc:creator"), ("subject", "Subject", "dc:description"), ("keywords", "Keywords", "pdf:Keywords"),
+    ("creator", "Creator", "xmp:CreatorTool"), ("producer", "Producer", "pdf:Producer"), ("created", "CreationDate", "xmp:CreateDate"), ("modified", "ModDate", "xmp:ModifyDate"),
+]
+
+/// A text string of a dictionary on one line.
+priv fn fact(mut f: File, o: Obj, key: u64) -> str {
+    let s = get(mut f, o, key)
+    if !(s is .Str { .. }) { return "" }
+    let out: Vec<u8> = []
+    for c in text_string(cut(text_of(f.arena, s), 0, 20_000)) { put_utf8(mut out, if c < 32 || c == 0xa0 { 32 } else { c }) }
+    one_line(out)
+}
+
+/// Text without spaces around it, and with one space where it has several.
+@overflow(wrap)
+priv fn one_line(v: Vec<u8>) -> str {
+    let out: Vec<u8> = []
+    for c in v {
+        if c <= 32 { if out.len() > 0 && out[out.len() - 1] != ' ' { out.push(' ') } } else { out.push(c) }
+    }
+    if out.len() > 0 && out[out.len() - 1] == ' ' { out.truncate(out.len() - 1) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The value of a property in XMP, as an element or an attribute; of a list, the first one.
+@overflow(wrap)
+priv fn xmp_value(d: Vec<u8>, name: str) -> str {
+    let open = "<$name"
+    let i = find(d, 0, open)
+    let out: Vec<u8> = []
+    if i < d.len() {
+        let from = find(d, i, b">")
+        if from >= d.len() || d[from - 1] == '/' { return "" }
+        let to = lesser(find(d, from, "</$name"), from + 20_000)
+        let inside = true
+        // Tags within it are left out, and a list stops after its first entry.
+        for j in from + 1..lesser(to, d.len()) {
+            let c = d[j]
+            if c == '<' { inside = false; let some = for x in out { if x > 32 { break true } } else { false }; if some { break } }
+            else if c == '>' { inside = true }
+            else if inside { out.push(c) }
+        }
+    } else {
+        let at = find(d, 0, "$name=")
+        if at >= d.len() { return "" }
+        let quote = at + name.len() + 1
+        let mark = if quote < d.len() { d[quote] } else { 0 }
+        if mark != '"' && mark != '\'' { return "" }
+        for j in quote + 1..lesser(d.len(), quote + 20_000) { if d[j] == mark { break }; out.push(d[j]) }
+    }
+    one_line(unescape(out))
+}
+
+/// Text with the five entities of XML and numbered ones replaced.
+@overflow(wrap)
+priv fn unescape(v: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] != '&' { out.push(v[i]); i += 1; continue }
+        let e = i + 1
+        while e < v.len() && e < i + 10 && v[e] != ';' { e += 1 }
+        if at(v, e) != ';' { out.push('&'); i += 1; continue }
+        let name = v[i + 1..e]
+        if name == b"amp" { out.push('&') } else if name == b"lt" { out.push('<') } else if name == b"gt" { out.push('>') }
+        else if name == b"quot" { out.push('"') } else if name == b"apos" { out.push('\'') }
+        else if name.len() > 1 && name[0] == '#' {
+            let c: u32 = 0
+            if name[1] | 32 == 'x' { c = hex_number(name[2..]) ?? 0 } else { for x in name[1..] { c = if is_digit(x) { c * 10 + (x - '0').to_u32() } else { 0 } } }
+            put_utf8(mut out, c)
+        }
+        i = e + 1
+    }
+    out
+}
+
+/// `D:20240131120000+01'00'` as `2024-01-31T12:00:00+01:00`; what is in another shape stays as it is.
+@overflow(wrap)
+priv fn date_of(s: str) -> str {
+    let d: [u8] = s
+    if d.starts_with(b"D:") { d = d[2..] }
+    let n: u64 = 0
+    while n < d.len() && n < 14 && is_digit(d[n]) { n += 1 }
+    if n < 4 || n < 8 && n != 4 && n != 6 || n == 4 && d.len() > 4 && d[4] == '-' { return s.clone() }
+    let out: Vec<u8> = d[0..4].to_vec()
+    if n >= 6 { out.push('-'); out.push_bytes(d[4..6]) }
+    if n >= 8 { out.push('-'); out.push_bytes(d[6..8]) }
+    if n >= 12 {
+        out.push('T')
+        out.push_bytes(d[8..10])
+        out.push(':')
+        out.push_bytes(d[10..12])
+        out.push(':')
+        if n == 14 { out.push_bytes(d[12..14]) } else { out.push_bytes(b"00") }
+        let z = at(d, n)
+        if z == 'Z' { out.push('Z') }
+        else if (z == '+' || z == '-') && is_digit(at(d, n + 1)) && is_digit(at(d, n + 2)) {
+            out.push(z)
+            out.push_bytes(d[n + 1..n + 3])
+            out.push(':')
+            let m = if at(d, n + 3) == '\'' || at(d, n + 3) == ':' { n + 4 } else { n + 3 }
+            if is_digit(at(d, m)) && is_digit(at(d, m + 1)) { out.push_bytes(d[m..m + 2]) } else { out.push_bytes(b"00") }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether the title a file gives itself is one, and not what a program put there.
+priv fn is_title(s: str) -> bool {
+    let t = std.text.lower(s)
+    if t.len() < 2 || t.starts_with("untitled") || t.starts_with("microsoft word - ") || t.starts_with("microsoft powerpoint - ") || t.starts_with("powerpoint presentation") || t.starts_with("slide 1") || t.starts_with("layout 1") { return false }
+    if !t.contains(" ") { for end in [".doc", ".docx", ".pdf", ".indd", ".qxd", ".dvi", ".ppt", ".pptx", ".xls", ".xlsx", ".rtf", ".tex", ".ps", ".tif", ".pub", ".qxp", ".fm", ".wpd", ".cdr", ".ai"] { if t.ends_with(end) { return false } } }
+    let letters: u64 = 0
+    for i in 0..t.len() { if is_letter(t.byte(i)) { letters += 1 } }
+    letters >= 2
+}

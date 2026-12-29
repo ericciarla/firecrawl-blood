@@ -1,0 +1,417 @@
+/// What a page holds besides its content: menus, footers, banners and hidden elements. The rules are
+/// those of Firecrawl's cleaner.
+namespace fcb
+
+/// The attributes that say what an element is for.
+@derive(Copy) priv struct Attrs {
+    href: Span = Span {}
+    class: Span = Span {}
+    id: Span = Span {}
+    role: Span = Span {}
+    label: Span = Span {}
+    aria_hidden: Span = Span {}
+    style: Span = Span {}
+    hidden: bool = false
+}
+
+/// One pass over a start tag's attribute text; the first of a repeated attribute wins.
+priv fn parse_attrs(h: [u8], from: u64, to: u64) -> Attrs {
+    let at = Attrs {}
+    read_attrs(mut at, h, from, to)
+    at
+}
+
+/// The same in the place of the attributes of another tag, which is quicker than making new ones.
+priv fn read_attrs(mut at: Attrs, h: [u8], from: u64, to: u64) {
+    at.href.on = false
+    at.class.on = false
+    at.id.on = false
+    at.role.on = false
+    at.label.on = false
+    at.aria_hidden.on = false
+    at.style.on = false
+    at.hidden = false
+    let i = from
+    while i < to {
+        while i < to && (is_ws(h[i]) || h[i] == '/') { i += 1 }
+        let ns = i
+        while i < to && (h[i] > '=' || (h[i] != '=' && h[i] != '/' && !is_ws(h[i]))) { i += 1 }
+        let ne = i
+        while i < to && is_ws(h[i]) { i += 1 }
+        let v = Span { s: i, e: i, on: true }
+        if i < to && h[i] == '=' {
+            i += 1
+            while i < to && is_ws(h[i]) { i += 1 }
+            if i < to && (h[i] == '"' || h[i] == '\'') {
+                v.s = i + 1
+                v.e = find_near(h, i + 1, to, h[i])
+                i = if v.e < to { v.e + 1 } else { to }
+            } else {
+                v.s = i
+                while i < to && !is_ws(h[i]) { i += 1 }
+                v.e = i
+            }
+        }
+        let len = ne - ns
+        if len >= 2 && len <= 11 {
+            let c = lower_byte(h[ns])
+            if c == 'h' {
+                if len == 4 && !at.href.on && key(h, ns, ne) == k("href") { at.href = v }
+                else if len == 6 && key(h, ns, ne) == k("hidden") { at.hidden = true }
+            } else if c == 'c' {
+                if len == 5 && !at.class.on && key(h, ns, ne) == k("class") { at.class = v }
+            } else if c == 'i' {
+                if len == 2 && !at.id.on && lower_byte(h[ns + 1]) == 'd' { at.id = v }
+            } else if c == 's' {
+                if len == 5 && !at.style.on && key(h, ns, ne) == k("style") { at.style = v }
+            } else if c == 'a' {
+                if len == 10 && !at.label.on && key(h, ns, ne) == k("aria-label") { at.label = v }
+                else if len == 11 && !at.aria_hidden.on && key(h, ns, ne) == k("aria-hidden") { at.aria_hidden = v }
+            } else if c == 'r' {
+                if len == 4 && !at.role.on && key(h, ns, ne) == k("role") { at.role = v }
+            }
+        }
+        if i == ns { i += 1 }
+    }
+}
+
+/// Classes and ids that mark page furniture, by Firecrawl's lists.
+priv const N_FURNITURE: u32 = 1
+/// Furniture too, but not inside the main content.
+priv const N_TOP: u32 = 2
+priv const N_SKIP_LINK: u32 = 4
+/// The numbers beside lines of code.
+priv const N_GUTTER: u32 = 8
+/// A line of code.
+priv const N_LINE: u32 = 16
+
+priv const CLASS_FURNITURE: str = "navbar footer sidebar side aside modal modal-container popup overlay ad ads advert lang-selector language social social-media social-links menu navigation breadcrumbs share widget cookie fc-decoration grecaptcha-badge"
+priv const CLASS_CONSENT: str = "cky-consent-container cky-modal cky-preference-center"
+priv const CLASS_TOP: str = "header top bottom"
+priv const CLASS_SKIP: str = "skip-link skip-to-content skip-to-content-link skip-main-content sl-skip-link md-skip vpskiplink mw-jump-link"
+priv const CLASS_GUTTER: str = "gutter linenos lineno linenumber line-number line-numbers-rows blob-num hljs-ln-numbers hljs-ln-n react-syntax-highlighter-line-number"
+priv const CLASS_LINE: str = "line"
+priv const ID_FURNITURE: str = "footer sidebar modal ad language-selector social nav breadcrumbs share widget cookie"
+priv const ID_CONSENT: str = "onetrust-consent-sdk onetrust-banner-sdk cybotcookiebotdialog truste-consent-track consent_blackbar osano-cm-window"
+
+priv fn class_names() -> Tags {
+    let t = Tags { keys: [0; 512], what: [0; 512] }
+    set_tags(mut t, CLASS_FURNITURE, N_FURNITURE)
+    set_tags(mut t, CLASS_CONSENT, N_FURNITURE)
+    set_tags(mut t, CLASS_TOP, N_TOP)
+    set_tags(mut t, CLASS_SKIP, N_SKIP_LINK)
+    set_tags(mut t, CLASS_GUTTER, N_GUTTER)
+    set_tags(mut t, CLASS_LINE, N_LINE)
+    t
+}
+
+priv fn id_names() -> Tags {
+    let t = Tags { keys: [0; 512], what: [0; 512] }
+    set_tags(mut t, ID_FURNITURE, N_FURNITURE)
+    set_tags(mut t, ID_CONSENT, N_FURNITURE)
+    set_tags(mut t, "header", N_TOP)
+    t
+}
+
+priv const CLASSES: Tags = class_names()
+priv const IDS: Tags = id_names()
+/// The longest name on either list.
+priv const NAME_MAX: u64 = 37
+
+/// By the last five bits of a name's first letter, the lengths of the names on the lists, as bits.
+/// It spares most names a look at the lists.
+priv const LENGTHS: [u64; 32] = name_lengths()
+
+priv fn name_lengths() -> [u64; 32] {
+    let all: [u64; 32] = [0; 32]
+    for list in [CLASS_FURNITURE, CLASS_CONSENT, CLASS_TOP, CLASS_SKIP, CLASS_GUTTER, CLASS_LINE, ID_FURNITURE, ID_CONSENT] {
+        for name in list.split(" ") { let i = (name.byte(0) & 31).to_u64(); all[i] = all[i] | (1u64 << name.len()) }
+    }
+    all
+}
+
+/// The marks of all names in `v`, which has blanks between them.
+priv fn name_marks(names: Tags, h: [u8], v: Span) -> u32 {
+    let all: u32 = 0
+    let consent = v.e - v.s >= 12 && (std.bytes.find(h, v.s, v.e, "ookie") < v.e || std.bytes.find(h, v.s, v.e, "onsent") < v.e)
+    // Where the open name starts.
+    let s = v.s
+    let at = v.s
+    while at < v.e {
+        // Where the blanks and the end are in the next 32 bytes.
+        let gaps: u64 = 0
+        if at + 32 <= h.len { gaps = (std.simd.u8x32.load_slice(h, at) <= std.simd.u8x32.splat(32)).bitmask().to_u64() }
+        else { for i in at..v.e { if is_ws(h[i]) { gaps = gaps | (1u64 << (i - at)) } } }
+        if v.e - at <= 32 { gaps = (gaps & ((1u64 << (v.e - at)) - 1)) | (1u64 << (v.e - at)) }
+        while gaps != 0 {
+            let e = at + gaps.trailing_zeros()
+            gaps = gaps & (gaps - 1)
+            let n = e - s
+            if n > 1 && n <= NAME_MAX && (LENGTHS[(h[s] & 31).to_u64()] >> n) & 1 != 0 { all = all | flags_of(names, key(h, s, e)) }
+            if consent && n >= 12 && asks_consent(h, s, e) { all = all | N_FURNITURE }
+            s = e + 1
+        }
+        at += 32
+    }
+    all
+}
+
+/// Whether a name belongs to a cookie banner: "site-cookie-notice", "consentBanner", "popup-cookies".
+/// A blog names a post by its tags, "tag-cookie-banner", which says what it is about.
+priv fn asks_consent(h: [u8], s: u64, e: u64) -> bool {
+    if std.bytes.starts_with(h[s..e], "tag-") || std.bytes.starts_with(h[s..e], "category-") { return false }
+    let i = std.bytes.find(h, s, e, "ookie")
+    let after = i + 5
+    if i >= e {
+        let j = std.bytes.find(h, s, e, "onsent")
+        return j < e && begins(h, past_dash(h, j + 6, e), e, "banner")
+    }
+    if after < e && h[after] == 's' { after += 1 }
+    let rest = past_dash(h, after, e)
+    for word in ["consent", "banner", "notice", "modal", "popup"] { if begins(h, rest, e, word) { return true } }
+    if after < e || i < s + 7 { return false }
+    // The letter before "ookie" is its first one.
+    let before = i - 1
+    while before > s && (h[before - 1] == '-' || h[before - 1] == '_') { before -= 1 }
+    for word in ["notice", "popup", "banner"] { if before >= s + word.len() && begins(h, before - word.len(), before, word) { return true } }
+    false
+}
+
+priv fn past_dash(h: [u8], i: u64, e: u64) -> u64 { if i < e && (h[i] == '-' || h[i] == '_') { i + 1 } else { i } }
+
+/// Whether `h[s..e]` begins with `word`, in letters of any case.
+priv fn begins(h: [u8], s: u64, e: u64, word: str) -> bool {
+    if e < s + word.len() { return false }
+    for i in 0..word.len() { if lower_byte(h[s + i]) != word.byte(i) { return false } }
+    true
+}
+
+/// What decides how the rules apply to an element.
+@derive(Copy) priv struct Place {
+    main_only: bool = true
+    class_rules: bool = true
+    /// How many main and article elements it is in.
+    in_main: u64 = 0
+    /// Bytes and nodes the rules may still look through, so that no page can make them slow.
+    peek: u64 = 0
+}
+
+@inline priv fn is_root(t: u64) -> bool { t == K_HTML || t == K_BODY || t == K_MAIN || t == K_ARTICLE }
+
+/// The first letters of the roles that are never content are few: this is asked for every element
+/// that has one.
+priv fn is_chrome_role(h: [u8], v: Span) -> bool {
+    let r = std.bytes.trim_ascii(h[v.s..v.e])
+    for x in ["navigation", "banner", "contentinfo", "search", "menu", "menubar", "toolbar", "tooltip", "alertdialog"] { if eq(r, x) { return true } }
+    false
+}
+
+/// Page furniture by tag, role or label.
+priv fn is_chrome(c: Place, h: [u8], t: Tree, i: u64, at: Attrs) -> bool {
+    if !c.main_only { return false }
+    let tag = t.nodes[i].tag
+    if tag == K_NAV || tag == K_FOOTER || tag == K_ASIDE { return true }
+    if tag == K_HEADER && c.in_main == 0 && !heads_section(t, i) { return true }
+    if is_root(tag) { return false }
+    if at.role.on && is_chrome_role(h, at.role) { return true }
+    at.label.on && at.label.e - at.label.s == 14 && key(h, at.label.s, at.label.e) == K_COOKIE_CONSENT
+}
+
+priv const K_COOKIE_CONSENT: u64 = k("cookie consent");
+priv const K_FORM: u64 = k("form");
+priv const K_INPUT: u64 = k("input");
+priv const K_SECTION: u64 = k("section");
+priv const K_TEXTAREA: u64 = k("textarea");
+
+/// Whether a header belongs to the section it stands in: it is short, has a heading and no menu.
+priv fn heads_section(t: Tree, i: u64) -> bool {
+    let x = t.nodes[i]
+    if t.nodes[x.parent.to_u64()].tag != K_SECTION || x.end.to_u64() > i + 64 { return false }
+    let heading = false
+    for j in (i + 1)..x.end.to_u64() {
+        if t.nodes[j].tag == K_NAV { return false }
+        heading = heading || t.nodes[j].what & W_HEADING != 0
+    }
+    heading
+}
+
+/// Whether a form only asks for something, such as a search or an address to write to (Local's
+/// rule). A page can also be one large form.
+priv fn only_asks(h: [u8], t: Tree, i: u64) -> bool {
+    let end = t.nodes[i].end.to_u64()
+    let fields = false
+    let text: u64 = 0
+    let paragraphs: u64 = 0
+    let at = i + 1
+    while at < end {
+        // More than a form that only asks would have.
+        if at > i + 400 { return false }
+        let x = t.nodes[at]
+        let tag = x.tag
+        if tag == 0 {
+            text += std.bytes.trim_ascii(h[x.at.to_u64()..x.after.to_u64()]).len
+            if text > 500 { return false }
+        } else if tag == K_INPUT || tag == K_SELECT || tag == K_TEXTAREA || tag == K_BUTTON { fields = true }
+        else if tag == K_P { paragraphs += 1 }
+        else if tag == K_H1 || tag == K_H2 || tag == K_ARTICLE || tag == K_MAIN || tag == K_TABLE || tag == K_PRE { return false }
+        at = if x.what & W_SKIP != 0 { std.num.max(x.end.to_u64(), at + 1) } else { at + 1 }
+    }
+    fields && paragraphs < 3
+}
+
+/// Whether an id is there to link to and says what the text is about: `<h2 id="modal">Modal</h2>`, or
+/// a section of the main content that begins with that heading.
+priv fn is_anchor(c: Place, h: [u8], t: Tree, i: u64, id: Span) -> bool {
+    let x = t.nodes[i]
+    if x.what & W_HEADING != 0 || x.tag == K_DT || t.nodes[x.parent.to_u64()].what & W_HEADING != 0 { return true }
+    if c.in_main == 0 { return false }
+    let end = std.num.min(x.end.to_u64(), i + 8)
+    let j = i + 1
+    while j < end && t.nodes[j].what & W_HEADING == 0 {
+        let y = t.nodes[j]
+        if y.tag == 0 && std.bytes.trim_ascii(h[y.at.to_u64()..y.after.to_u64()]).len > 0 { return false }
+        j += 1
+    }
+    j < end && names(h, t, j, id)
+}
+
+/// Whether the text of heading `i` is what `id` says: "Cookie notice" for "cookie-notice".
+priv fn names(h: [u8], t: Tree, i: u64, id: Span) -> bool {
+    let at = id.s
+    for j in (i + 1)..std.num.min(t.nodes[i].end.to_u64(), i + 16) {
+        let y = t.nodes[j]
+        if y.tag != 0 { continue }
+        for b in h[y.at.to_u64()..std.num.min(y.after.to_u64(), y.at.to_u64() + 200)] {
+            if !is_alnum(b) { continue }
+            while at < id.e && !is_alnum(h[at]) { at += 1 }
+            if at == id.e || lower_byte(h[at]) != lower_byte(b) { return false }
+            at += 1
+        }
+    }
+    at == id.e
+}
+
+/// Page furniture by id or class, and forms that only ask for something.
+priv fn is_furniture(c: Place, h: [u8], t: Tree, i: u64, at: Attrs) -> bool {
+    let tag = t.nodes[i].tag
+    if tag == K_FORM && c.main_only && only_asks(h, t, i) { return true }
+    if !c.main_only || !c.class_rules || is_root(tag) || !(at.id.on || at.class.on) { return false }
+    if at.id.on && key(h, at.id.s, at.id.e) == K_MAIN { return false }
+    let marks = if at.id.on { name_marks(IDS, h, at.id) } else { 0u32 }
+    if marks != 0 && is_anchor(c, h, t, i, at.id) { marks = 0 }
+    if at.class.on { marks = marks | name_marks(CLASSES, h, at.class) }
+    if marks & N_FURNITURE == 0 && (marks & N_TOP == 0 || c.in_main > 0) { return false }
+    // What holds the main content is not furniture, whatever it is called.
+    !holds(t, t.mains, i)
+}
+
+/// Whether an inline style hides the element: `display: none` or `visibility: hidden`.
+priv fn style_hides(h: [u8], v: Span) -> bool {
+    let i = v.s
+    while i < v.e {
+        let end = std.bytes.find_byte(h, i, v.e, ';')
+        let colon = std.bytes.find_byte(h, i, end, ':')
+        while i < colon && is_ws(h[i]) { i += 1 }
+        let ne = colon
+        while ne > i && is_ws(h[ne - 1]) { ne -= 1 }
+        let vs = std.num.min(colon + 1, end)
+        while vs < end && is_ws(h[vs]) { vs += 1 }
+        let ve = vs
+        while ve < end && !is_ws(h[ve]) && h[ve] != '!' { ve += 1 }
+        if ne - i == 7 && ve - vs == 4 && key(h, i, ne) == k("display") && key(h, vs, ve) == k("none") { return true }
+        if ne - i == 10 && ve - vs == 6 && key(h, i, ne) == k("visibility") && key(h, vs, ve) == k("hidden") { return true }
+        i = end + 1
+    }
+    false
+}
+
+/// Class fragments that mark a tab panel or collapsible section.
+priv const PANEL_CLASS: [str; 5] = ["-tabs", "tabs-", "tab-content", "tabpanel", "collapsible"];
+
+/// A tab panel or collapsible section: hidden until clicked, but still content.
+priv fn is_panel(h: [u8], t: u64, at: Attrs) -> bool {
+    if t == K_DETAILS || (at.role.on && eq(h[at.role.s..at.role.e], "tabpanel")) { return true }
+    if !at.class.on { return false }
+    let v = h[at.class.s..at.class.e]
+    for word in PANEL_CLASS {
+        let w: [u8] = word
+        if std.bytes.find(v, 0, v.len, w) < v.len { return true }
+    }
+    false
+}
+
+/// Hidden by attribute or inline style, and not something Firecrawl's cleaner keeps anyway.
+priv fn is_hidden(h: [u8], t: Tree, i: u64, at: Attrs) -> bool {
+    let off = at.hidden || (at.aria_hidden.on && eq(h[at.aria_hidden.s..at.aria_hidden.e], "true"))
+        || (at.style.on && style_hides(h, at.style))
+    if !off { return false }
+    let x = t.nodes[i]
+    // A script shows these later.
+    if x.tag == K_BODY || x.tag == K_HTML || holds(t, t.mains, i) { return false }
+    if x.tag == K_PRE || x.tag == K_CODE || is_panel(h, x.tag, at) { return false }
+    // React streams late content into hidden divs with ids like S:0 and moves it into place.
+    if at.id.on && at.id.e > at.id.s + 2 && h[at.id.s] == 'S' && h[at.id.s + 1] == ':' { return false }
+    x.what & (W_VOID | W_SKIP) != 0 || !holds(t, t.codes, i)
+}
+
+/// Whether a heading shows its text only to those who see it, letter by letter perhaps, and has it
+/// as a label for the others.
+priv fn reads_as_label(h: [u8], t: Tree, i: u64) -> bool {
+    let own = Attrs {}
+    let j = i + 1
+    let hidden = false
+    while j < std.num.min(t.nodes[i].end.to_u64(), i + 32) {
+        let x = t.nodes[j]
+        if x.tag == 0 {
+            if std.bytes.trim_ascii(h[x.at.to_u64()..std.num.min(x.after.to_u64(), x.at.to_u64() + 200)]).len > 0 { return false }
+            j += 1
+            continue
+        }
+        read_attrs(mut own, h, x.attrs.to_u64(), std.num.max(x.after.to_u64(), 1) - 1)
+        if own.aria_hidden.on && is_hidden(h, t, j, own) { hidden = true; j = std.num.max(x.end.to_u64(), j + 1) } else { j += 1 }
+    }
+    hidden && j >= t.nodes[i].end.to_u64()
+}
+
+/// Letters in the texts inside node `i`, blanks aside, counted up to about `max`.
+priv fn letters(mut c: Place, h: [u8], t: Tree, i: u64, max: u64) -> u64 {
+    let n: u64 = 0
+    let at = i + 1
+    let end = t.nodes[i].end.to_u64()
+    while at < end && n < max && c.peek > 0 {
+        let x = t.nodes[at]
+        c.peek -= 1
+        if x.tag == 0 {
+            let j = x.at.to_u64()
+            // The blanks that a text starts with say nothing about its length.
+            while j < x.after.to_u64() && is_ws(h[j]) { j += 1 }
+            let to = std.num.min(x.after.to_u64(), j + 4 * max)
+            while j < to { if h[j] > 32 && (h[j] & 0xc0) != 0x80 { n += 1 }; j += 1 }
+            c.peek -= std.num.min(c.peek, to - x.at.to_u64())
+        }
+        at = if x.what & W_SKIP != 0 { std.num.max(x.end.to_u64(), at + 1) } else { at + 1 }
+    }
+    n
+}
+
+/// Whether a button is content (Local's rule): one that is a whole heading, holds a heading or a
+/// described image, or says more than a button would.
+priv fn button_reads(mut c: Place, h: [u8], t: Tree, i: u64, heading: u64) -> bool {
+    if heading > 0 {
+        // The letters of a heading are those outside its buttons.
+        if letters(mut c, h, t, i, 1) == 0 || letters(mut c, h, t, heading, 1) > 0 { return false }
+        for j in (heading + 1)..i { if t.nodes[j].tag == K_BUTTON || c.peek == 0 { return false }; c.peek -= 1 }
+        return true
+    }
+    let at = i + 1
+    while at < t.nodes[i].end.to_u64() && c.peek > 0 {
+        let x = t.nodes[at]
+        c.peek -= 1
+        if x.what & W_HEADING != 0 { return true }
+        if x.tag == K_IMG { let alt = node_attr(h, x, K_ALT); if alt.on && std.bytes.trim_ascii(h[alt.s..alt.e]).len > 0 { return true } }
+        at += 1
+    }
+    letters(mut c, h, t, i, 151) > 150
+}
+
+priv const K_ALT: u64 = k("alt");

@@ -1,0 +1,61 @@
+/// PDFs and Office files, through the converter packages.
+namespace fcb
+
+/// The extension of a URL's path in lower case, or nothing.
+priv fn url_extension(url: str) -> str {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return "" }
+    doc.extension(u.path)
+}
+
+/// What a response is, from its bytes, its type and the extension of its URL.
+priv fn document_kind(body: [u8], mime: str, url: str) -> doc.Kind { file_kind(body, mime, url_extension(url)) }
+
+/// What a file is. An Office file that neither its type nor its name gives away says so inside.
+priv fn file_kind(body: [u8], mime: str, ext: str) -> doc.Kind {
+    let kind = doc.sniff(body, mime, ext)
+    let packed = body.starts_with(b"PK\x03\x04") || body.starts_with(b"\xd0\xcf\x11\xe0")
+    if kind == doc.Kind.Web && packed && office.detect(body) is .Some(_) { return .Office }
+    kind
+}
+
+/// Bytes in, Markdown out. `None` for a kind that no package converts.
+priv fn convert_document(kind: doc.Kind, body: [u8], mime: str, ext: str, limits: doc.Limits) -> Option<doc.Converted> {
+    match kind {
+        .Pdf => .Some(pdf.convert(body, limits)),
+        .Office => .Some(office.convert(body, mime, ext, limits)),
+        .Web => .None,
+    }
+}
+
+priv fn code_of(r: doc.Reason) -> str {
+    match r {
+        .TooLarge => "RESPONSE_TOO_LARGE",
+        .TooSlow => "SCRAPE_TIMEOUT",
+        .WrongType | .Damaged | .Encrypted | .Unsupported => "DOCUMENT_PARSE_FAILED",
+    }
+}
+
+priv fn scrape_document(kind: doc.Kind, move body: Vec<u8>, at: str, status: u16, ctype: str, spec: api.ScrapeSpec, deadline_ns: u64) -> api.Scraped needs { Converter } {
+    let .Some(got) = Converter.convert(kind, body, mime_of(ctype), url_extension(at), doc.Limits { deadline_ns }) else {
+        return .Failed(api.Fault { code: "UNSUPPORTED_CONTENT_TYPE", error: "fcb does not parse '${mime_of(ctype)}' on this machine." })
+    }
+    match move got {
+        .Refused { reason, message } => .Failed(api.Fault { code: code_of(reason), error: message }),
+        .Done(d) => {
+            let p = api.Page { url: at.clone(), status, content_type: ctype.clone(), engine: if kind == doc.Kind.Pdf { "local-pdf" } else { "local-document" } }
+            if d.title.len() > 0 { p.metadata.text("title", d.title) }
+            let named: Vec<str> = ["title", "numPages"]
+            for (name, value) in d.metadata {
+                if api.reserved(name) || named.contains(name) { continue }
+                p.metadata.text(name, value)
+                named.push(name.clone())
+            }
+            if kind == doc.Kind.Pdf && d.pages > 0 { p.metadata.number("numPages", d.pages) }
+            if d.needs_ocr.len() > 0 && d.warning.len() == 0 { p.warnings.push("${d.needs_ocr.len()} page(s) of this PDF are scanned images; the local engine has no OCR, so their text is missing.") }
+            if d.warning.len() > 0 { p.warnings.push(d.warning) }
+            p.unread = d.needs_ocr.len() > 0 && (d.needs_ocr.len() >= d.pages || d.markdown.trim().len() == 0)
+            if spec.wants("markdown") { p.markdown = .Some(d.markdown) }
+            .Page(p)
+        }
+    }
+}

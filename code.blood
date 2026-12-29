@@ -1,0 +1,89 @@
+/// The language of a code block, when the page says it.
+namespace fcb
+
+/// Class prefixes that name a language (Local's list).
+priv const LANGUAGE_CLASS: [str; 9] = ["mw-highlight-lang-", "language-", "lang-", "highlight-source-", "highlight-", "brush:", "sourceCode-", "hljs-language-", "source-"]
+priv const NO_LANGUAGE: [str; 10] = ["none", "text", "plain", "plaintext", "default", "notranslate", "highlight", "code", "wrap", "nohighlight"]
+
+priv fn language_byte(b: u8) -> bool { is_alpha(b) || (b >= '0' && b <= '9') || b == '+' || b == '#' }
+
+/// A language's name in lower case, or "" when it is not one.
+priv fn clean_language(t: [u8]) -> str {
+    let s: u64 = 0
+    let e = t.len
+    while s < e && !language_byte(t[s]) { s += 1 }
+    while e > s && !language_byte(t[e - 1]) { e -= 1 }
+    if s == e || e - s > 24 { return "" }
+    for i in s..e { if !language_byte(t[i]) && t[i] != '-' && t[i] != '_' { return "" } }
+    let name = std.text.lower(std.text.from_utf8_lossy(t[s..e]))
+    for no in NO_LANGUAGE { if name == no { return "" } }
+    name
+}
+
+/// What the attributes of one tag say. The language a page is written in, `lang`, is something else.
+priv fn language_in(h: [u8], s: u64, e: u64) -> str {
+    let i = s
+    while next_attr(h, mut i, e) is .Some((n, v)) {
+        let x = key(h, n.s, n.e)
+        if x == k("data-lang") || x == k("data-language") {
+            let name = clean_language(h[v.s..v.e])
+            if name.len() > 0 { return name }
+        }
+        if x != k("class") { continue }
+        let at = v.s
+        while at < v.e {
+            while at < v.e && is_ws(h[at]) { at += 1 }
+            let from = at
+            while at < v.e && !is_ws(h[at]) { at += 1 }
+            if from == at || (h[from] != 'l' && h[from] != 'h' && h[from] != 'b' && h[from] != 's' && h[from] != 'm') { continue }
+            for prefix in LANGUAGE_CLASS {
+                let w: [u8] = prefix
+                if !std.bytes.starts_with(h[from..at], w) { continue }
+                let name = clean_language(h[(from + w.len)..at])
+                if name.len() > 0 { return name }
+            }
+        }
+    }
+    ""
+}
+
+/// The language of the pre element `i`: from its own tag, from a code element that its text is in,
+/// or from up to three elements around it.
+priv fn code_language(h: [u8], t: Tree, i: u64) -> str {
+    let own = tag_language(h, t.nodes[i])
+    if own.len() > 0 { return own }
+    let end = std.num.min(t.nodes[i].end.to_u64(), i + 32)
+    let inner = i + 1
+    while inner < end && t.nodes[inner].tag != K_CODE {
+        let x = t.nodes[inner]
+        if x.tag == 0 && std.bytes.trim_ascii(h[x.at.to_u64()..x.after.to_u64()]).len > 0 { break }
+        inner = if x.what & W_SKIP != 0 { std.num.max(x.end.to_u64(), inner + 1) } else { inner + 1 }
+    }
+    if inner < end && t.nodes[inner].tag == K_CODE {
+        let name = tag_language(h, t.nodes[inner])
+        if name.len() > 0 { return name }
+    }
+    let up = t.nodes[i].parent.to_u64()
+    for _ in 0..3 {
+        if up == 0 { break }
+        let name = tag_language(h, t.nodes[up])
+        if name.len() > 0 { return name }
+        if is_sphinx_python(h, t, up, i) { return "python" }
+        up = t.nodes[up].parent.to_u64()
+    }
+    ""
+}
+
+/// Sphinx marks code that nobody gave a language as "default": Python, unless its text does not
+/// read as that, and then it has no colours.
+priv fn is_sphinx_python(h: [u8], t: Tree, up: u64, i: u64) -> bool {
+    let class = node_attr(h, t.nodes[up], K_CLASS)
+    if !class.on || std.bytes.find(h, class.s, class.e, "highlight-default") == class.e { return false }
+    for j in (i + 1)..std.num.min(t.nodes[i].end.to_u64(), i + 20) { if t.nodes[j].tag == K_SPAN && node_attr(h, t.nodes[j], K_CLASS).on { return true } }
+    false
+}
+
+priv fn tag_language(h: [u8], x: Node) -> str {
+    if x.after.to_u64() <= x.attrs.to_u64() + 1 { return "" }
+    language_in(h, x.attrs.to_u64(), x.after.to_u64() - 1)
+}

@@ -1,0 +1,140 @@
+/// Files made to crash, hang or fill the memory.
+namespace fcb.office
+
+/// One small document of every kind.
+priv fn samples() -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    v.push(docx_of("${wp("H1", wr("Title"))}${docx_item("0", "x")}<w:tbl><w:tr>${docx_cell("<w:gridSpan w:val=\"2\"/>", "C")}</w:tr></w:tbl>", [("word/styles.xml", DOCX_STYLES), ("word/_rels/document.xml.rels", rels_of([("rId1", "styles", "styles.xml")]))]))
+    v.push(pptx_of(pptx_shape("title", pptx_para(">", "Hello")), []))
+    v.push(xlsx_of([("One", "<sheetData><row r=\"1\"><c r=\"A1\" s=\"1\"><v>45000</v></c></row></sheetData>")], [("xl/styles.xml", SHEET_STYLES)]))
+    v.push(xls_of("One", joined_bytes([xls_label(0, 0, "Name"), xls_rk(1, 1, 42)])))
+    v.push(odf_of("text", "", "<text:p>A <text:a xlink:href=\"https://e.com/\">link</text:a></text:p>"))
+    v.push(odf_of("spreadsheet", "", "<table:table table:name=\"T\"><table:table-row><table:table-cell table:number-columns-repeated=\"3\"><text:p>1</text:p></table:table-cell></table:table-row></table:table>"))
+    v.push(epub_of("<table><tr><td colspan=\"2\">x</td></tr></table>"))
+    v.push(bytes_of("{\\rtf1{\\fonttbl{\\f0 T;}}\\trowd\\cellx10\\intbl a\\cell\\row{\\field{\\*\\fldinst HYPERLINK \"https://e.com\"}{\\fldrslt x}}\\'e9\\u8364?}"))
+    v.push(doc_of("a\u{7}\u{7}\u{13} HYPERLINK \"x\" \u{14}y\u{15}\r", [(0, 0, [0x16, 0x24, 1]), (2, 0, [0x16, 0x24, 1, 0x17, 0x24, 1]), (3, 1, [])]))
+    v.push(ppt_of(ppt_text(0, "Hello"), ppt_text(4, "box"), ppt_text(2, "note")))
+    v
+}
+
+/// Whether the file was read or refused with a sentence.
+priv fn sound(body: [u8]) -> bool {
+    match read_as(body) { .Done(d) => d.warning.len() == 0 || d.warning.ends_with("."), .Refused { message, .. } => message.ends_with(".") }
+}
+
+test "every sample can be read, and its bytes say what it is" {
+    let v = samples()
+    let kinds = [Format.Docx, Format.Pptx, Format.Xlsx, Format.Xls, Format.Odt, Format.Ods, Format.Epub, Format.Rtf, Format.Doc, Format.Ppt]
+    for i in 0..v.len() {
+        assert !md(v[i]).starts_with("refused")
+        assert detect(v[i]) == .Some(kinds[i])
+    }
+    assert detect(b"PK\x03\x04") is .None
+    assert detect(b"<html>") is .None
+    assert detect(zipped([("a.txt", "x")])) is .None
+    assert md(zipped([("a.txt", "x")])) == "refused: The file is no Office document that can be read."
+    assert md(b"") == "refused: The file is no Office document that can be read."
+}
+
+test "a file cut anywhere is read or refused" {
+    for d in samples() {
+        let step = d.len() / 150 + 1
+        let bad: u64 = 0
+        let n: u64 = 0
+        while n < d.len() { if !sound(d.view_of()[..n]) { bad += 1 }; n += step }
+        assert bad == 0
+    }
+}
+
+test "a file with flipped bits is read or refused" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for d in samples() {
+        for _ in 0..60 {
+            let x = d.clone()
+            for _ in 0..1 + r.below(6) {
+                let at = r.below(x.len())
+                match r.below(4) {
+                    0 => { x[at] = x[at] ^ (1u8 << r.below(8).to_u8()) },
+                    1 => { x[at] = 0xff },
+                    2 => { x[at] = 0 },
+                    _ => { x[at] = r.below(256).to_u8() },
+                }
+            }
+            assert sound(x)
+        }
+    }
+}
+
+priv fn many_of(s: str, n: u64) -> str { let o: str = ""; for _ in 0..n { o.push(s) }; o }
+
+test "deep nesting is cut or refused" {
+    let deep = "${many_of("<w:tbl><w:tr><w:tc>", 20_000)}${wp("", wr("x"))}${many_of("</w:tc></w:tr></w:tbl>", 20_000)}"
+    assert sound(docx_of(deep, []))
+    assert sound(docx_of(wp("", "${many_of("<m:oMath><m:d><m:e>", 5000)}x"), []))
+    assert sound(epub_of("${many_of("<div><blockquote><ul><li>", 20_000)}x"))
+    assert sound(bytes_of("{\\rtf1 ${many_of("{\\b ", 200_000)}x"))
+    assert sound(odf_of("text", "", "${many_of("<text:list><text:list-item>", 20_000)}<text:p>x</text:p>"))
+    assert sound(pptx_of(many_of("<p:grpSp>", 20_000), []))
+}
+
+test "an entity is never fetched or expanded" {
+    let dtd = "<!DOCTYPE x [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;\"><!ENTITY f SYSTEM \"file:///etc/passwd\">]>"
+    let d = zipped([("_rels/.rels", rels_of([("rId1", "officeDocument", "word/document.xml")])), ("word/document.xml", "$dtd<w:document $NS_ALL><w:body>${wp("", wr("[&b;&f;]"))}</w:body></w:document>")])
+    let got = md(d)
+    assert !got.contains("root:") && !got.contains("aaaa")
+}
+
+test "styles and lists that are based on each other" {
+    let styles = "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:style w:type=\"paragraph\" w:styleId=\"A\"><w:name w:val=\"a\"/><w:basedOn w:val=\"B\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"B\"><w:name w:val=\"b\"/><w:basedOn w:val=\"A\"/></w:style></w:styles>"
+    let d = docx_of(wp("A", wr("x")), [("word/styles.xml", styles), ("word/_rels/document.xml.rels", rels_of([("rId1", "styles", "styles.xml")]))])
+    assert md(d) == "x"
+}
+
+test "limits: unpacked size, length and time" {
+    let big = docx_of(wp("", wr(many_of("word ", 20_000))), [])
+    match convert(big, "", "", fcb.doc.Limits { max_unpacked: 10_000 }) {
+        .Refused { reason, .. } => { assert reason == fcb.doc.Reason.TooLarge },
+        .Done(_) => { assert false },
+    }
+    let long = docx_of(many_of(wp("", wr("word")), 1000), [])
+    match convert(long, "", "", fcb.doc.Limits { max_markdown: 100 }) {
+        .Done(d) => { assert d.markdown.len() <= 100 && d.warning.len() > 0 && d.markdown.starts_with("word\n\nword") },
+        .Refused { .. } => { assert false },
+    }
+    match convert(long, "", "", fcb.doc.Limits { deadline_ns: 1 }) {
+        .Refused { reason, .. } => { assert reason == fcb.doc.Reason.TooSlow },
+        .Done(_) => { assert false },
+    }
+}
+
+test "every character of every symbol font" {
+    for font in 0..7u64 {
+        for c in 0..256u32 {
+            let shown = symbol(font, 0xf000 + c)
+            assert shown != 0 && (c < 0x21 || c == 0x7f || font == 0 || font == 6 || shown != 0x20)
+        }
+    }
+    assert symbol(1, 0xf061) == 0x3b1 && symbol(2, 0xfc) == 0x2713 && symbol(5, 0xf0ff) == 0x1f54a && symbol(1, 0x2261) == 0x2261
+}
+
+test "a part named twice is shown once" {
+    let cell = "<sheetData><row><c><v>1</v></c></row></sheetData>"
+    let twice = rels_of([("rId1", "worksheet", "worksheets/sheet1.xml"), ("rId2", "worksheet", "worksheets/sheet1.xml")])
+    let d = xlsx_of([("First", cell.clone()), ("Second", cell)], [("xl/_rels/workbook.xml.rels", twice)])
+    assert md(d).contains("## First") && !md(d).contains("## Second")
+    assert warned(d).len() > 0
+}
+
+test "spans can't fill the memory" {
+    let cell = docx_cell("<w:gridSpan w:val=\"4000000000\"/>", "x")
+    assert sound(docx_of("<w:tbl><w:tr>${many_of(cell, 100)}</w:tr></w:tbl>", []))
+    assert sound(epub_of("<table>${many_of("<tr><td colspan=\"99999\" rowspan=\"99999\">x</td></tr>", 100)}</table>"))
+}
+
+test "a small file can't ask for millions of cells" {
+    let cell = "<table:table-cell table:number-columns-repeated=\"999999999\" office:value-type=\"string\"><text:p>X</text:p></table:table-cell>"
+    match read_as(odf_of("spreadsheet", "", "<table:table><table:table-row table:number-rows-repeated=\"999999999\">$cell</table:table-row></table:table>")) {
+        .Done(d) => { assert d.markdown.len() < 2_000_000 && d.warning.contains("its end is missing") },
+        _ => { assert false },
+    }
+}

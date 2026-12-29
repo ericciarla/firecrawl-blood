@@ -1,0 +1,6 @@
+/// Text in the encodings of the web, to UTF-8.
+Package {
+    name: "fcb.charset"
+    version: "0.4.0"
+    caps: []
+}

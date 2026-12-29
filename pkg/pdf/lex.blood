@@ -1,0 +1,333 @@
+/// Tokens and values. The same reader serves the file's objects, content streams and CMaps.
+namespace fcb.pdf
+
+/// 1 white space, 2 delimiter, 0 anything else.
+priv const CLASS: [u8; 256] = byte_classes()
+
+priv fn byte_classes() -> [u8; 256] {
+    let t = [0u8; 256]
+    t[0] = 1; t[9] = 1; t[10] = 1; t[12] = 1; t[13] = 1; t[32] = 1
+    t[40] = 2; t[41] = 2; t[60] = 2; t[62] = 2; t[91] = 2; t[93] = 2; t[123] = 2; t[125] = 2; t[47] = 2; t[37] = 2
+    t
+}
+
+@inline(always) priv fn is_space(b: u8) -> bool { CLASS[b.to_u64()] == 1 }
+@inline(always) priv fn is_plain(b: u8) -> bool { CLASS[b.to_u64()] == 0 }
+
+@derive(Copy)
+priv enum Tok {
+    End
+    Value(Obj)
+    ArrayOpen
+    ArrayClose
+    DictOpen
+    DictClose
+    Word { key: u64, from: u64, to: u64 }
+}
+
+/// Past white space and comments.
+@overflow(wrap)
+priv fn skip_space(d: [u8], from: u64) -> u64 {
+    let p = from
+    while p < d.len() {
+        let b = d[p]
+        if is_space(b) { p += 1 }
+        else if b == '%' { while p < d.len() && d[p] != '\n' && d[p] != '\r' { p += 1 } }
+        else { break }
+    }
+    p
+}
+
+/// The next token, leaving `p` after it. Always moves forward unless at the end.
+@overflow(wrap)
+priv fn token(d: [u8], mut p: u64, mut a: Arena) -> Tok {
+    p = skip_space(d, p)
+    if p >= d.len() { return .End }
+    let b = d[p]
+    if b >= '0' && b <= '9' || b == '-' || b == '+' || b == '.' { return number(d, mut p) }
+    if b == '/' { return .Value(read_name(d, mut p, mut a)) }
+    if b == '(' { return .Value(read_string(d, mut p, mut a)) }
+    if b == '<' {
+        if at(d, p + 1) == '<' { p += 2; return .DictOpen }
+        return .Value(read_hex(d, mut p, mut a))
+    }
+    if b == '>' {
+        if at(d, p + 1) == '>' { p += 2; return .DictClose }
+        p += 1
+        return .Word { key: 0, from: p - 1, to: p }
+    }
+    if b == '[' { p += 1; return .ArrayOpen }
+    if b == ']' { p += 1; return .ArrayClose }
+    if b == ')' { p += 1; return .Word { key: 0, from: p - 1, to: p } }
+    if b == '{' || b == '}' { p += 1; return .Word { key: b.to_u64(), from: p - 1, to: p } }
+    let from = p
+    while p < d.len() && is_plain(d[p]) { p += 1 }
+    let key = key_of(d[from..p])
+    if key == K_TRUE { return .Value(.Bool(true)) }
+    if key == K_FALSE { return .Value(.Bool(false)) }
+    if key == K_NULL { return .Value(.Null) }
+    .Word { key, from, to: p }
+}
+
+priv const K_TRUE: u64 = k("true")
+priv const K_FALSE: u64 = k("false")
+priv const K_NULL: u64 = k("null")
+priv const K_R: u64 = k("R")
+
+/// A number, read the way viewers read broken ones: extra signs are dropped, and a minus sign
+/// inside ends it. Something that only starts like a number is a word.
+@overflow(wrap)
+priv fn number(d: [u8], mut p: u64) -> Tok {
+    let from = p
+    let neg = false
+    while p < d.len() && (d[p] == '-' || d[p] == '+') {
+        if d[p] == '-' { neg = true }
+        p += 1
+    }
+    let whole: u64 = 0
+    let digits: u64 = 0
+    let big: f64 = 0.0
+    while p < d.len() && is_digit(d[p]) {
+        let v = (d[p] - '0').to_u64()
+        if digits < 18 { whole = whole * 10 + v } else { big = (if digits == 18 { whole.to_f64() } else { big }) * 10.0 + v.to_f64() }
+        digits += 1
+        p += 1
+    }
+    if at(d, p) != '.' {
+        if digits == 0 {
+            while p < d.len() && is_plain(d[p]) { p += 1 }
+            if p == from { p += 1 }
+            return .Word { key: key_of(d[from..p]), from, to: p }
+        }
+        // `0g` and `12345abc` are read as the number and then the rest, as viewers do.
+        if digits > 18 { return .Value(.Real(if neg { -big } else { big })) }
+        let n = whole.to_i64()
+        return .Value(.Int(if neg { -n } else { n }))
+    }
+    p += 1
+    let x = if digits > 18 { big } else { whole.to_f64() }
+    let frac: u64 = 0
+    let places: u64 = 0
+    while p < d.len() && (is_digit(d[p]) || d[p] == '-' || d[p] == '.') {
+        // `12.-5` and `1.2.3` occur in real files; what follows the odd byte is dropped.
+        if !is_digit(d[p]) {
+            while p < d.len() && (is_digit(d[p]) || d[p] == '-' || d[p] == '.') { p += 1 }
+            break
+        }
+        if places < 15 { frac = frac * 10 + (d[p] - '0').to_u64(); places += 1 }
+        p += 1
+    }
+    if places > 0 { x += frac.to_f64() / POWERS[places] }
+    .Value(.Real(if neg { -x } else { x }))
+}
+
+priv const POWERS: [f64; 16] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0]
+
+@overflow(wrap)
+priv fn read_name(d: [u8], mut p: u64, mut a: Arena) -> Obj {
+    p += 1
+    let from = p
+    let escaped = false
+    while p < d.len() && is_plain(d[p]) {
+        if d[p] == '#' { escaped = true }
+        p += 1
+    }
+    let start = a.pool.len()
+    if !escaped {
+        if start < MAX_POOL { a.pool.push_bytes(d[from..p]) }
+        return .Name { key: key_of(d[from..p]), at: start.to_u32(), len: (a.pool.len() - start).to_u32() }
+    }
+    if start >= MAX_POOL { return .Name { key: 0, at: 0, len: 0 } }
+    let i = from
+    while i < p {
+        let hi = hex_of(at(d, i + 1))
+        let lo = hex_of(at(d, i + 2))
+        if d[i] == '#' && i + 2 < p && hi < 16 && lo < 16 {
+            a.pool.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            a.pool.push_byte(d[i])
+            i += 1
+        }
+    }
+    let key = key_of(cut(a.pool.view_of(), start, a.pool.len()))
+    .Name { key, at: start.to_u32(), len: (a.pool.len() - start).to_u32() }
+}
+
+@overflow(wrap)
+priv fn read_string(d: [u8], mut p: u64, mut a: Arena) -> Obj {
+    p += 1
+    let start = a.pool.len()
+    let depth: u64 = 1
+    let room = a.pool.len() < MAX_POOL
+    while p < d.len() {
+        let from = p
+        while p < d.len() && d[p] != '(' && d[p] != ')' && d[p] != 0x5c && d[p] != '\r' { p += 1 }
+        if room && p > from { a.pool.push_bytes(d[from..p]) }
+        if p >= d.len() { break }
+        let b = d[p]
+        p += 1
+        if b == '(' {
+            depth += 1
+            if room { a.pool.push_byte(b) }
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 { break }
+            if room { a.pool.push_byte(b) }
+        } else if b == '\r' {
+            if at(d, p) == '\n' { p += 1 }
+            if room { a.pool.push_byte('\n') }
+        } else {
+            let c = at(d, p)
+            p += 1
+            let out: u8 = match c {
+                'n' => 10, 'r' => 13, 't' => 9, 'b' => 8, 'f' => 12,
+                _ => c,
+            }
+            if c >= '0' && c <= '7' {
+                let v = (c - '0').to_u64()
+                let n: u64 = 1
+                while n < 3 && at(d, p) >= '0' && at(d, p) <= '7' {
+                    v = v * 8 + (d[p] - '0').to_u64()
+                    p += 1
+                    n += 1
+                }
+                out = v.to_u8()
+            } else if c == '\r' {
+                if at(d, p) == '\n' { p += 1 }
+                continue
+            } else if c == '\n' { continue }
+            if room { a.pool.push_byte(out) }
+        }
+    }
+    if p > d.len() { p = d.len() }
+    .Str { at: start.to_u32(), len: (a.pool.len() - start).to_u32() }
+}
+
+@overflow(wrap)
+priv fn read_hex(d: [u8], mut p: u64, mut a: Arena) -> Obj {
+    p += 1
+    let start = a.pool.len()
+    let room = start < MAX_POOL
+    let half = false
+    let hi: u8 = 0
+    while p < d.len() && d[p] != '>' {
+        let v = hex_of(d[p])
+        p += 1
+        if v > 15 { continue }
+        if half { if room { a.pool.push_byte(hi * 16 + v) } } else { hi = v }
+        half = !half
+    }
+    if half && room { a.pool.push_byte(hi * 16) }
+    if p < d.len() { p += 1 }
+    .Str { at: start.to_u32(), len: (a.pool.len() - start).to_u32() }
+}
+
+/// One value, with its arrays and dictionaries. Keywords that make no sense inside are skipped;
+/// `endobj`, `stream` and the end of the data close whatever is open. No recursion.
+@overflow(wrap)
+priv fn value(d: [u8], mut p: u64, mut a: Arena, mut b: Budget) -> Obj {
+    let base = a.tmp.len()
+    let bottom = a.frames.len()
+    let skipping: u64 = 0
+    while true {
+        let before = p
+        let t = token(d, mut p, mut a)
+        if !spend(mut b, 1 + ((p - before) >> 4)) || is_full(a) { break }
+        let depth = a.frames.len() - bottom
+        match t {
+            .End => break,
+            .Value(v) => {
+                if skipping > 0 { continue }
+                a.tmp.push(v)
+                if depth == 0 {
+                    if v is .Int(_) { return with_reference(d, mut p, mut a, base) }
+                    break
+                }
+            },
+            .ArrayOpen | .DictOpen => {
+                if skipping > 0 || depth >= MAX_NESTING { skipping += 1; continue }
+                a.frames.push(Frame { dict: t is .DictOpen, base: a.tmp.len().to_u32() })
+            },
+            .ArrayClose | .DictClose => {
+                if skipping > 0 {
+                    skipping -= 1
+                    if skipping == 0 { a.tmp.push(.Null) }
+                    continue
+                }
+                if depth == 0 { continue }
+                // `]` closes only an array and `>>` only a dictionary; a stray one is skipped.
+                let dict = t is .DictClose
+                if a.frames[a.frames.len() - 1].dict != dict {
+                    if !dict || depth < 2 { continue }
+                    close(mut a)
+                }
+                close(mut a)
+                if a.frames.len() == bottom { break }
+            },
+            .Word { key, .. } => {
+                if key == K_R {
+                    let n = a.tmp.len()
+                    let floor = if depth == 0 { base } else { a.frames[a.frames.len() - 1].base.to_u64() }
+                    if skipping == 0 && n >= floor + 2 && a.tmp[n - 1] is .Int(_) && a.tmp[n - 2] is .Int(_) {
+                        let r = int(a.tmp[n - 2], 0)
+                        a.tmp.truncate(n - 2)
+                        a.tmp.push(if r > 0 && r < MAX_OBJECTS.to_i64() { .Ref(r.to_u32()) } else { .Null })
+                    }
+                } else if key == K_ENDOBJ || key == K_STREAM || key == K_ENDSTREAM || key == K_OBJ { p = before; break }
+                else if depth == 0 { break }
+            },
+        }
+    }
+    while a.frames.len() > bottom { close(mut a) }
+    let v: Obj = if a.tmp.len() > base { a.tmp[base] } else { .Null }
+    a.tmp.truncate(base)
+    v
+}
+
+priv const K_OBJ: u64 = k("obj")
+priv const K_ENDOBJ: u64 = k("endobj")
+priv const K_STREAM: u64 = k("stream")
+priv const K_ENDSTREAM: u64 = k("endstream")
+
+/// A lone integer, or the reference it starts.
+@overflow(wrap)
+priv fn with_reference(d: [u8], mut p: u64, mut a: Arena, base: u64) -> Obj {
+    let first = a.tmp[base]
+    a.tmp.truncate(base)
+    let q = skip_space(d, p)
+    if !is_digit(at(d, q)) { return first }
+    while q < d.len() && is_digit(d[q]) { q += 1 }
+    q = skip_space(d, q)
+    if at(d, q) != 'R' || is_plain(at(d, q + 1)) && q + 1 < d.len() { return first }
+    p = q + 1
+    let n = int(first, 0)
+    if n > 0 && n < MAX_OBJECTS.to_i64() { .Ref(n.to_u32()) } else { .Null }
+}
+
+/// Moves the innermost open array or dictionary from `tmp` into the arena.
+@overflow(wrap)
+priv fn close(mut a: Arena) {
+    let f = a.frames[a.frames.len() - 1]
+    a.frames.truncate(a.frames.len() - 1)
+    let from = f.base.to_u64()
+    let to = a.tmp.len()
+    if !f.dict {
+        let start = a.items.len()
+        for i in from..to { a.items.push(a.tmp[i]) }
+        a.tmp.truncate(from)
+        a.tmp.push(.Array { at: start.to_u32(), len: (to - from).to_u32() })
+        return
+    }
+    let start = a.pairs.len()
+    let i = from
+    while i < to {
+        if a.tmp[i] is .Name { key, at, len } {
+            let v: Obj = if i + 1 < to { a.tmp[i + 1] } else { .Null }
+            a.pairs.push(Pair { key, name_at: at, name_len: len, val: v })
+            i += 2
+        } else { i += 1 }
+    }
+    a.tmp.truncate(from)
+    a.tmp.push(.Dict { at: start.to_u32(), len: (a.pairs.len() - start).to_u32() })
+}

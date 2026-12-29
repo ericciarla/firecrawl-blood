@@ -1,0 +1,455 @@
+/// XHTML as blocks, for EPUB.
+namespace fcb.office
+
+/// What a tag does.
+@derive(Copy, Eq)
+priv enum Ht { Inline, Heading, Para, Bullets, Numbers, Table, Quote, Pre, Rule, Math, Box, Skip, Break, Image, Link, Speech }
+
+/// Tags by name, with a level or a style.
+priv const HTML_TAGS: [(str, Ht, u8); 73] = [
+    ("h1", .Heading, 1), ("h2", .Heading, 2), ("h3", .Heading, 3), ("h4", .Heading, 4), ("h5", .Heading, 5), ("h6", .Heading, 6)
+    ("p", .Para, 0), ("ul", .Bullets, 0), ("menu", .Bullets, 0), ("ol", .Numbers, 0), ("table", .Table, 0), ("blockquote", .Quote, 0)
+    ("pre", .Pre, 0), ("hr", .Rule, 0), ("math", .Math, 0)
+    ("div", .Box, 0), ("section", .Box, 0), ("article", .Box, 0), ("aside", .Box, 0), ("main", .Box, 0), ("nav", .Box, 0)
+    ("header", .Box, 0), ("footer", .Box, 0), ("figure", .Box, 0), ("figcaption", .Box, 0), ("center", .Box, 0), ("details", .Box, 0)
+    ("summary", .Box, 0), ("li", .Box, 0), ("dl", .Box, 0), ("dt", .Box, 0), ("dd", .Box, 0), ("body", .Box, 0), ("address", .Box, 0)
+    ("hgroup", .Box, 0), ("form", .Box, 0), ("fieldset", .Box, 0), ("legend", .Box, 0), ("search", .Box, 0), ("dialog", .Box, 0)
+    ("tr", .Box, 0), ("td", .Box, 0), ("th", .Box, 0), ("caption", .Box, 0)
+    ("script", .Skip, 0), ("style", .Skip, 0), ("head", .Skip, 0), ("template", .Skip, 0), ("noscript", .Skip, 0), ("rt", .Skip, 0)
+    ("rp", .Skip, 0), ("rtc", .Skip, 0)
+    ("br", .Break, 0), ("img", .Image, 0), ("image", .Image, 0), ("a", .Link, 0), ("q", .Speech, 0)
+    ("b", .Inline, BOLD), ("strong", .Inline, BOLD), ("i", .Inline, ITALIC), ("em", .Inline, ITALIC), ("cite", .Inline, ITALIC)
+    ("dfn", .Inline, ITALIC), ("var", .Inline, ITALIC), ("s", .Inline, STRIKE), ("del", .Inline, STRIKE), ("strike", .Inline, STRIKE)
+    ("code", .Inline, CODE), ("kbd", .Inline, CODE), ("samp", .Inline, CODE), ("tt", .Inline, CODE), ("option", .Box, 0), ("title", .Inline, 0)
+]
+
+priv fn html_slots() -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled(256, 0)
+    for i in 0..HTML_TAGS.len() {
+        let k = hash_from(FNV, HTML_TAGS[i].0) & 255
+        while v[k] != 0 { k = (k + 1) & 255 }
+        v[k] = (i + 1).to_u8()
+    }
+    v
+}
+
+priv fn html_keys() -> Vec<u64> {
+    let v: Vec<u64> = []
+    for t in HTML_TAGS { v.push(hx(t.0)) }
+    v
+}
+
+priv fn hx(name: str) -> u64 { q(0, name) }
+
+/// One page, and what is needed to read it.
+struct Page {
+    x: Xml
+    /// The page's name in the archive.
+    path: str
+    slots: Vec<u8>
+    keys: Vec<u64>
+    /// The stylesheets that count here, in order.
+    sheets: Vec<u64> = []
+    all: Vec<Sheets>
+    /// The pages of the book, sorted. A link to one of them stays inside the document.
+    pages: Vec<str>
+    /// The files of the book, sorted.
+    files: Vec<str>
+    spent: u64 = 0
+}
+
+/// Blocks being put together. `edge` says that white space at the start of the next text
+/// has something before it to vanish into.
+struct Flow { blocks: Vec<Block> = [], line: Vec<Inline> = [], edge: bool = true }
+
+fn Flow.push(mut f: Flow, move i: Inline, edge: bool) { f.line.push(i); f.edge = edge }
+
+fn Flow.flush(mut f: Flow) {
+    f.edge = true
+    if f.line.len() == 0 { return }
+    let line = std.mem.replace(mut f.line, [])
+    if holds(line) { f.blocks.push(.Para(line)) }
+}
+
+/// Whether a line shows something or can be linked to.
+priv fn holds(v: Vec<Inline>) -> bool {
+    for i in v { if i is .Anchor(_) { return true } }
+    !inlines_empty(v)
+}
+
+fn Page.tag(p: Page, key: u64) -> u64 {
+    let name = key & LOCAL
+    let k = name & 255
+    while p.slots[k] != 0 {
+        let i = p.slots[k].to_u64() - 1
+        if p.keys[i] == name { return i }
+        k = (k + 1) & 255
+    }
+    HTML_TAGS.len() - 1
+}
+
+fn Page.scoped(p: Page, id: str) -> str { "${p.path}#$id" }
+
+/// What CSS says about an element.
+fn Page.props(p: Page, n: u32) -> CssLook {
+    let out = CssLook {}
+    let tag = p.x.key(n) & LOCAL
+    let none: [u8] = ""
+    for s in p.sheets { p.all[s].apply(rule_key(tag, none), s & 0xff, mut out) }
+    if p.sheets.len() > 0 && p.x.attr_any(n, hx("class")) is .Some(c) {
+        let d: [u8] = c
+        let i = skip_ws(d, 0, d.len())
+        let k: u64 = 0
+        while i < d.len() && k < 32 {
+            let e = i
+            while e < d.len() && !is_ws(d[e]) { e += 1 }
+            for s in p.sheets {
+                p.all[s].apply(rule_key(tag, d[i..e]), s & 0xff, mut out)
+                p.all[s].apply(rule_key(0, d[i..e]), s & 0xff, mut out)
+            }
+            i = skip_ws(d, e, d.len())
+            k += 1
+        }
+    }
+    if p.x.attr_any(n, hx("style")) is .Some(s) { let d: [u8] = s; out.add(css_declarations(d, 0, d.len(), INLINE_RANK << 40)) }
+    out
+}
+
+priv fn styled_with(e: Emphasis, p: CssLook) -> Emphasis {
+    let out = e
+    let bits: [u8; 3] = [BOLD, ITALIC, STRIKE]
+    for i in 0..3u64 {
+        if p.v[i] == 0 { continue }
+        out.set |= bits[i]
+        if (p.v[i] & 1) != 0 { out.on |= bits[i] } else { out.on &= ~bits[i] }
+    }
+    out
+}
+
+fn Page.walk(mut p: Page, n: u32, look: u8, mut f: Flow) fails { Error } {
+    let c = p.x.kid(n)
+    while c != 0 {
+        if p.x.is_text(c) { p.text(c, look, mut f) } else { p.element(c, look, mut f)? }
+        c = p.x.sib(c, n)
+    }
+}
+
+fn Page.text(p: Page, n: u32, look: u8, mut f: Flow) {
+    let s = p.x.str_of(n)
+    let t = collapsed(cleaned(s))
+    if f.edge && t.starts_with(" ") { t = own(t[1..]) }
+    if t.len() == 0 { return }
+    let ends = t.ends_with(" ")
+    add_text(mut f.line, t, look)
+    f.edge = ends
+}
+
+/// Reads the inside of an element as a flow of its own.
+fn Page.inside(mut p: Page, n: u32, look: u8) -> Vec<Block> fails { Error } {
+    let f = Flow {}
+    p.walk(n, look, mut f)?
+    f.flush()
+    f.blocks
+}
+
+/// Reads the inside of an element as one line. Blocks in it are parted by breaks.
+fn Page.line(mut p: Page, n: u32, look: u8, mut edge: bool) -> Vec<Inline> fails { Error } {
+    let f = Flow { edge }
+    p.walk(n, look, mut f)?
+    if f.blocks.len() == 0 {
+        edge = f.edge
+        return if holds(f.line) { f.line } else { [] }
+    }
+    f.flush()
+    let out: Vec<Inline> = []
+    let first = true
+    for b in move f.blocks {
+        if !first { out.push(.Break) }
+        first = false
+        match move b {
+            .Para(content) => { for i in move content { out.push(i) } },
+            .Heading { content, .. } => { for i in move content { out.push(i) } },
+            other => {
+                let text: str = ""
+                block_text(other, mut text)
+                add_text(mut out, collapsed(cleaned(text)), 0)
+            },
+        }
+    }
+    edge = false
+    out
+}
+
+/// All text of a block, without any structure.
+priv fn block_text(b: Block, mut out: str) {
+    if out.len() > 0 && !out.ends_with(" ") { out.push(" ") }
+    match b {
+        .Para(content) => push_plain(content, mut out),
+        .Heading { content, .. } => push_plain(content, mut out),
+        .List(list) => { for i in list.items { for x in i.blocks { block_text(x, mut out) } } },
+        .Table(t) => { for row in t.rows { for s in row { if s is .Cell(cell) { for x in cell.blocks { block_text(x, mut out) } } } } },
+        .Quote(blocks) => { for x in blocks { block_text(x, mut out) } },
+        .Code { text, .. } => out.push(text),
+        .Math(tex) => out.push(tex),
+        .Rule => (),
+    }
+}
+
+fn Page.anchor(p: Page, n: u32, link: bool, mut f: Flow) {
+    if p.x.attr_any(n, hx("id")) is .Some(id) && id.len() > 0 { f.line.push(.Anchor(p.scoped(id))) }
+    if link && p.x.attr_any(n, hx("name")) is .Some(id) && id.len() > 0 { f.line.push(.Anchor(p.scoped(id))) }
+}
+
+fn Page.element(mut p: Page, n: u32, above: u8, mut f: Flow) fails { Error } {
+    let props = p.props(n)
+    if (props.v[P_HIDDEN] & 1) != 0 { return }
+    if p.x.attr_any(n, hx("hidden")) is .Some(_) && props.v[P_HIDDEN] == 0 { return }
+    let (_, does, arg) = HTML_TAGS[p.tag(p.x.key(n))]
+    let tag = Emphasis {}
+    if does == Ht.Inline { tag = Emphasis { set: arg, on: arg } }
+    let look = styled_with(tag, props).over(above)
+    match does {
+        .Heading => {
+            f.flush()
+            let edge = true
+            let content = p.line(n, look, mut edge)?
+            // How the heading itself looks is not emphasis; a `<b>` in it still is.
+            rebase(mut content, look)
+            let id: str = match p.x.attr_any(n, hx("id")) { .Some(v) => if v.len() > 0 { p.scoped(v) } else { "" }, .None => "" }
+            if !inlines_empty(content) { f.blocks.push(.Heading { level: arg, anchor: id, content }); return }
+            let kept: Vec<Inline> = []
+            if id.len() > 0 { kept.push(.Anchor(id)) }
+            for i in move content { if i is .Anchor(_) { kept.push(i) } }
+            if kept.len() > 0 { f.blocks.push(.Para(kept)) }
+        },
+        .Para => {
+            f.flush()
+            p.anchor(n, false, mut f)
+            let edge = true
+            let content = p.line(n, look, mut edge)?
+            for i in move content { f.line.push(i) }
+            f.flush()
+        },
+        .Bullets | .Numbers => { f.flush(); p.list(n, look, does == Ht.Numbers, mut f.blocks)? },
+        .Table => {
+            f.flush()
+            let c = p.x.kid(n)
+            while c != 0 {
+                if (p.x.key(c) & LOCAL) == hx("caption") {
+                    let edge = true
+                    let content = p.line(c, look, mut edge)?
+                    if holds(content) { f.blocks.push(.Para(content)) }
+                    break
+                }
+                c = p.x.sib(c, n)
+            }
+            p.table(n, look, mut f.blocks)?
+        },
+        .Quote => {
+            f.flush()
+            let blocks = p.inside(n, look)?
+            if blocks.len() > 0 { f.blocks.push(.Quote(blocks)) }
+        },
+        .Pre => {
+            f.flush()
+            let text: str = ""
+            for i in (n + 1)..p.x.end(n) {
+                if p.x.is_text(i) { text.push(p.x.str_of(i)) } else if (p.x.key(i) & LOCAL) == hx("br") { text.push("\n") }
+            }
+            if !blank(text) { f.blocks.push(.Code { lang: "", text }) }
+        },
+        .Rule => { f.flush(); f.blocks.push(.Rule); p.walk(n, look, mut f)? },
+        .Math => {
+            let tex = mathml(p.x, n)
+            if tex.len() == 0 { return }
+            if (p.x.attr_any(n, hx("display")) ?? "") == "block" { f.flush(); f.blocks.push(.Math(tex)) } else { f.push(.Math(tex), false) }
+        },
+        .Box => {
+            f.flush()
+            p.anchor(n, false, mut f)
+            p.walk(n, look, mut f)?
+            f.flush()
+        },
+        .Skip => (),
+        .Break => { p.anchor(n, false, mut f); f.push(.Break, true); p.walk(n, look, mut f)? },
+        .Image => {
+            p.anchor(n, false, mut f)
+            let alt = cleaned(p.x.attr_any(n, hx("alt")) ?? "")
+            let src = own(p.x.attr_any(n, hx("src")) ?? p.x.attr_any(n, hx("href")) ?? "")
+            let url: str = ""
+            let there = false
+            if src.len() > 0 {
+                if is_absolute_uri(src) { there = true; url = src }
+                else if resolve(p.path, src) is .Some(t) { there = find_id(p.files, t.path) is .Some(_) }
+            }
+            if there || !blank(alt) { f.push(.Image { alt, url }, false) }
+            // Without its slash the tag takes in what follows it.
+            p.walk(n, look, mut f)?
+        },
+        .Link => {
+            p.anchor(n, true, mut f)
+            let target = p.target(n)
+            let edge = f.edge
+            let content = p.line(n, look, mut edge)?
+            match move target {
+                .Some(t) => { let shows = !inlines_empty(content); f.line.push(.Link { content, to: t.0, url: t.1 }); if shows { f.edge = edge } },
+                .None => { for i in move content { f.line.push(i) }; f.edge = edge },
+            }
+        },
+        .Speech => {
+            p.anchor(n, false, mut f)
+            add_text(mut f.line, "“", look)
+            f.edge = true
+            p.walk(n, look, mut f)?
+            add_text(mut f.line, "”", look)
+            f.edge = false
+        },
+        .Inline => { p.anchor(n, false, mut f); p.walk(n, look, mut f)? },
+    }
+}
+
+/// Where a link goes. Links between pages of the book become links inside the document.
+fn Page.target(p: Page, n: u32) -> Option<(To, str)> {
+    let href = own(p.x.attr_any(n, hx("href"))?)
+    if href.len() == 0 { return .None }
+    if is_absolute_uri(href) { return .Some((To.External, href)) }
+    if resolve(p.path, href) is .Some(t) {
+        if href.starts_with("#") || find_id(p.pages, t.path) is .Some(_) {
+            return .Some((To.Anchor, if t.fragment.len() > 0 { "${t.path}#${t.fragment}" } else { own(t.path) }))
+        }
+    }
+    .Some((To.Relative, href))
+}
+
+fn Page.list(mut p: Page, n: u32, look: u8, ordered: bool, mut out: Vec<Block>) fails { Error } {
+    let marker: Marker = .Bullet
+    let turned = false
+    let next: i64 = 1
+    if ordered {
+        let kind = p.x.attr_any(n, hx("type")) ?? ""
+        marker = if kind == "a" { .LowerAlpha } else if kind == "A" { .UpperAlpha } else if kind == "i" { .LowerRoman } else if kind == "I" { .UpperRoman } else { .Decimal }
+        turned = p.x.attr_any(n, hx("reversed")) is .Some(_)
+        if p.x.attr_any(n, hx("start")) is .Some(v) && signed(trimmed(v)) is .Some(s) { next = s }
+        else if turned {
+            next = 0
+            let c = p.x.kid(n)
+            while c != 0 { if (p.x.key(c) & LOCAL) == hx("li") { next += 1 }; c = p.x.sib(c, n) }
+        }
+    }
+    let items: Vec<Item> = []
+    let numbers: Vec<i64> = []
+    let whole = true
+    let c = p.x.kid(n)
+    while c != 0 {
+        let at = c
+        c = p.x.sib(c, n)
+        if p.x.is_text(at) { continue }
+        if (p.x.key(at) & LOCAL) != hx("li") {
+            // A list or anything else right inside a list belongs to the item before it.
+            let f = Flow {}
+            p.element(at, look, mut f)?
+            f.flush()
+            if f.blocks.len() == 0 { continue }
+            if items.len() == 0 { items.push(Item { blocks: [] }); numbers.push(next) }
+            let k = items.len() - 1
+            for b in move f.blocks { items[k].blocks.push(b) }
+            continue
+        }
+        let props = p.props(at)
+        if (props.v[P_HIDDEN] & 1) != 0 { continue }
+        let f = Flow {}
+        p.anchor(at, false, mut f)
+        p.walk(at, styled_with(Emphasis {}, props).over(look), mut f)?
+        f.flush()
+        if ordered && p.x.attr_any(at, hx("value")) is .Some(v) && signed(trimmed(v)) is .Some(s) { next = s }
+        if next < 1 { whole = false }
+        items.push(Item { blocks: f.blocks })
+        numbers.push(next)
+        next = if turned { next.saturating_sub(1) } else { next.saturating_add(1) }
+    }
+    if items.len() == 0 { return }
+    if !ordered { out.push(.List(List { marker, start: 1, items })); return }
+    if !whole {
+        for i in 0..items.len() { items[i].label = .Some("${numbers[i]}.") }
+        out.push(.List(List { marker, start: 1, items }))
+        return
+    }
+    // Markdown counts on from a list's first number, so a jump starts another list.
+    let cur = List { marker, start: numbers[0].to_u64(), items: [] }
+    let i: u64 = 0
+    for item in move items {
+        if i > 0 && numbers[i - 1].saturating_add(1) != numbers[i] {
+            out.push(.List(std.mem.replace(mut cur, List { marker, start: numbers[i].to_u64(), items: [] })))
+        }
+        cur.items.push(item)
+        i += 1
+    }
+    out.push(.List(cur))
+}
+
+priv fn span_of(v: Option<view str>, most: u64) -> Option<u64> {
+    let n = number(trimmed(v?))?
+    .Some(std.num.min(n, most))
+}
+
+fn Page.table(mut p: Page, n: u32, look: u8, mut out: Vec<Block>) fails { Error } {
+    // Each row with whether it is in the head, and the end of the group it is in.
+    let rows: Vec<(u32, bool, u64)> = []
+    let c = p.x.kid(n)
+    let from: u64 = 0
+    while c != 0 {
+        let k = p.x.key(c) & LOCAL
+        if k == hx("tr") && !p.x.is_text(c) { rows.push((c, false, 0)) }
+        else if k == hx("thead") || k == hx("tbody") || k == hx("tfoot") {
+            for i in from..rows.len() { rows[i].2 = rows.len() }
+            from = rows.len()
+            let r = p.x.kid(c)
+            while r != 0 {
+                if (p.x.key(r) & LOCAL) == hx("tr") && !p.x.is_text(r) { rows.push((r, k == hx("thead"), 0)) }
+                r = p.x.sib(r, c)
+            }
+            for i in from..rows.len() { rows[i].2 = rows.len() }
+            from = rows.len()
+        }
+        c = p.x.sib(c, n)
+    }
+    for i in from..rows.len() { rows[i].2 = rows.len() }
+    let g = Grid {}
+    let header: u64 = 0
+    for i in 0..rows.len() {
+        let tr = rows[i].0
+        let props = p.props(tr)
+        if (props.v[P_HIDDEN] & 1) != 0 { continue }
+        let line = styled_with(Emphasis {}, props).over(look)
+        g.next_row()
+        let names = true
+        let any = false
+        let cell = p.x.kid(tr)
+        while cell != 0 {
+            let at = cell
+            cell = p.x.sib(cell, tr)
+            let k = p.x.key(at) & LOCAL
+            if p.x.is_text(at) || (k != hx("td") && k != hx("th")) { continue }
+            let own_props = p.props(at)
+            if (own_props.v[P_HIDDEN] & 1) != 0 { continue }
+            any = true
+            if k == hx("td") { names = false }
+            let cols = std.num.max(span_of(p.x.attr_any(at, hx("colspan")), 1000) ?? 1, 1)
+            let down = span_of(p.x.attr_any(at, hx("rowspan")), 65534) ?? 1
+            if down == 0 { down = rows[i].2 - i }
+            let f = Flow {}
+            p.anchor(at, false, mut f)
+            p.walk(at, styled_with(Emphasis {}, own_props).over(line), mut f)?
+            f.flush()
+            // A nested table counts its own positions.
+            g.spent = p.spent
+            g.place(f.blocks, cols, down)?
+            p.spent = g.spent
+        }
+        if i == header && (rows[i].1 || (names && any)) { header += 1 }
+    }
+    let t = g.finish()
+    if t.rows.len() == 0 { return }
+    t.header = header_rows(t, header)
+    out.push(.Table(t))
+}

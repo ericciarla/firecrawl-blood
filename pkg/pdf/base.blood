@@ -1,0 +1,139 @@
+/// Limits, the work budget, and byte helpers that never trap.
+namespace fcb.pdf
+
+/// Highest object number a file may use, whatever it claims.
+priv const MAX_OBJECTS: u64 = 4_000_000
+/// Deepest nesting of arrays and dictionaries that is kept; what lies deeper reads as null.
+priv const MAX_NESTING: u64 = 200
+priv const MAX_PAGES: u64 = 200_000
+/// Values one object arena may hold before parsing stops handing out more.
+priv const MAX_VALUES: u64 = 3_000_000
+priv const MAX_POOL: u64 = 96_000_000
+/// Most bytes one stream may decode to.
+priv const MAX_STREAM: u64 = 100_000_000
+/// Decoded object streams kept at once.
+priv const MAX_KEPT_STREAMS: u64 = 24_000_000
+priv const MAX_GLYPHS: u64 = 600_000
+priv const MAX_SEGMENTS: u64 = 60_000
+priv const MAX_FORM_DEPTH: u64 = 12
+priv const MAX_STATES: u64 = 256
+priv const MAX_FONTS: u64 = 4_096
+/// Most bytes the tables of all fonts together may take.
+priv const MAX_FONT_TABLES: u64 = 128_000_000
+priv const MAX_RANGES: u64 = 400_000
+
+/// What stops a hostile or huge file: a deadline, and caps on bytes decoded.
+priv struct Budget {
+    /// A `std.perf.now_ns()` time, or 0 for none.
+    deadline: u64 = 0
+    ticks: u64 = 0
+    /// Bytes that may still be decoded.
+    decode_left: u64
+    /// Operators the current page may still run.
+    ops_left: u64 = 0
+    stopped: bool = false
+    /// Something was too large to be read whole.
+    short: bool = false
+    /// A page, or the file, holds more parts than are ever kept.
+    full: bool = false
+}
+
+/// Charges `n` units of work, and looks at the clock once every 65,536 of them.
+/// Answers whether to go on.
+@inline @overflow(wrap)
+priv fn spend(mut b: Budget, n: u64) -> bool {
+    b.ticks += n
+    if b.ticks < 65536 { return !b.stopped }
+    look_at_clock(mut b)
+}
+
+@cold
+priv fn look_at_clock(mut b: Budget) -> bool {
+    b.ticks = 0
+    if b.deadline != 0 && std.perf.now_ns() >= b.deadline { b.stopped = true }
+    !b.stopped
+}
+
+/// The byte at `i`, or 0 past the end.
+@inline(always)
+priv fn at(d: [u8], i: u64) -> u8 { if i < d.len() { d[i] } else { 0 } }
+
+/// `d[a..b]` with both ends pulled into range.
+@inline
+priv fn cut(d: [u8], a: u64, b: u64) -> [u8] {
+    let hi = if b < d.len() { b } else { d.len() }
+    let lo = if a < hi { a } else { hi }
+    d[lo..hi]
+}
+
+@inline(always) priv fn lesser(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+@inline(always) priv fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+@inline(always) priv fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+@inline(always) priv fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+@inline(always) priv fn sane(x: f64) -> f64 { if x > -1.0e9 && x < 1.0e9 { x } else { 0.0 } }
+
+@inline priv fn be16(d: [u8], i: u64) -> u64 { (at(d, i).to_u64() << 8) | at(d, i.wrapping_add(1)).to_u64() }
+@inline priv fn be32(d: [u8], i: u64) -> u64 { (be16(d, i) << 16) | be16(d, i.wrapping_add(2)) }
+@inline priv fn signed16(x: u64) -> i64 { x.to_u16().to_i16().to_i64() }
+
+@inline priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The value of a hexadecimal digit, or 255.
+@inline
+priv fn hex_of(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    255
+}
+
+/// A name as one integer: up to 8 bytes packed, longer ones hashed with the top bit set.
+@overflow(wrap)
+priv fn key_of(d: [u8]) -> u64 {
+    let k: u64 = 0
+    if d.len() <= 8 {
+        let sh: u64 = 0
+        for b in d {
+            k = k | (b.to_u64() << sh)
+            sh += 8
+        }
+        return k
+    }
+    k = 0xcbf29ce484222325
+    for b in d { k = (k ^ b.to_u64()) * 0x100000001b3 }
+    k | 0x8000000000000000
+}
+
+priv fn k(name: str) -> u64 { key_of(name) }
+
+/// Where `needle` starts in `d` at or after `from`, or `d.len()`.
+priv fn find(d: [u8], from: u64, needle: [u8]) -> u64 {
+    if from >= d.len() { return d.len() }
+    std.bytes.find(d, from, d.len(), needle)
+}
+
+/// Where `needle` last starts in `d[from..to]`, or `to`.
+@overflow(wrap)
+priv fn find_last(d: [u8], from: u64, to: u64, needle: [u8]) -> u64 {
+    let hi = lesser(to, d.len())
+    if needle.len() == 0 || hi < needle.len() { return to }
+    let i = hi - needle.len()
+    while true {
+        if i < from { return to }
+        if d[i] == needle[0] && std.bytes.eq(d[i..(i + needle.len())], needle) { return i }
+        if i == 0 { return to }
+        i -= 1
+    }
+    to
+}
+
+/// Why a file could not be read at all.
+@derive(Copy, Eq, Show)
+priv enum Error {
+    /// The bytes are not a PDF.
+    NotPdf
+    /// The file needs a password.
+    Encrypted
+    /// It looks like a PDF, but no page could be found in it.
+    Damaged
+}

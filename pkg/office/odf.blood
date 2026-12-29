@@ -1,0 +1,709 @@
+/// OpenDocument text and presentations: ODT and ODP. Spreadsheets are read in `ods.blood`.
+namespace fcb.office
+
+priv fn tx(name: str) -> u64 { q(NS_TEXT, name) }
+priv fn dr(name: str) -> u64 { q(NS_DRAW, name) }
+priv fn tb(name: str) -> u64 { q(NS_TABLE, name) }
+
+priv const T_P: u64 = tx("p")
+priv const T_H: u64 = tx("h")
+priv const T_LIST: u64 = tx("list")
+priv const T_STYLE: u64 = tx("style-name")
+priv const TB_TABLE: u64 = tb("table")
+
+/// A level of a list style. `pattern` holds the text around the numbers it shows.
+struct OdfLevel { marker: Marker = .Bullet, start: u64 = 1, pattern: Pattern = Pattern {} }
+
+struct OdfStyle { parent: u64, look: Emphasis, styled: Styled }
+
+struct OdfStyles {
+    /// `p` for a paragraph's or `t` for a text's, and the name; sorted.
+    ids: Vec<str> = []
+    v: Vec<OdfStyle> = []
+    /// What paragraphs and texts start from.
+    base: [Emphasis; 2] = [Emphasis {}; 2]
+    list_ids: Vec<str> = []
+    lists: Vec<Vec<OdfLevel>> = []
+    outline: Vec<OdfLevel> = []
+}
+
+fn Emphasis.on(e: Emphasis, below: Emphasis) -> Emphasis { Emphasis { set: e.set | below.set, on: e.over(below.on) } }
+
+priv fn odf_emphasis(x: Xml, n: u32) -> Emphasis {
+    let e = Emphasis {}
+    let p = x.find(n, q(NS_STYLE, "text-properties"))
+    if p == 0 { return e }
+    if x.attr(p, q(NS_FO, "font-weight")) is .Some(v) {
+        e.set |= BOLD
+        if v == "bold" || (number(v) is .Some(k) && k >= 600) { e.on |= BOLD }
+    }
+    if x.attr(p, q(NS_FO, "font-style")) is .Some(v) { e.set |= ITALIC; if v == "italic" || v == "oblique" { e.on |= ITALIC } }
+    if x.attr(p, q(NS_STYLE, "text-line-through-style")) is .Some(v) { e.set |= STRIKE; if v != "none" { e.on |= STRIKE } }
+    e
+}
+
+/// A start value, held to what counting can't overflow.
+priv fn odf_start(v: str) -> Option<u64> { .Some(std.num.min(number(v)?, 0xffff_ffff)) }
+
+priv fn odf_levels(x: Xml, n: u32) -> Vec<OdfLevel> {
+    let v: Vec<OdfLevel> = []
+    for _ in 0..9 { v.push(OdfLevel {}) }
+    let c = x.kid(n)
+    while c != 0 {
+        let k = x.key(c)
+        if k == tx("list-level-style-number") || k == tx("outline-level-style") {
+            let l = match x.attr(c, tx("level")) { .Some(s) => number(s) ?? 0, .None => 0 }
+            if l >= 1 && l <= 9 {
+                let o = OdfLevel {}
+                let f = x.attr(c, q(NS_STYLE, "num-format")) ?? "1"
+                o.marker = if f == "a" { .LowerAlpha } else if f == "A" { .UpperAlpha } else if f == "i" { .LowerRoman } else if f == "I" { .UpperRoman } else if f == "" { .Bullet } else { .Decimal }
+                if x.attr(c, tx("start-value")) is .Some(s) { o.start = odf_start(s) ?? 1 }
+                let shown = match x.attr(c, tx("display-levels")) { .Some(s) => std.num.clamp(number(s) ?? 1, 1, l), .None => 1 }
+                let text = cleaned(x.attr(c, q(NS_STYLE, "num-prefix")) ?? "")
+                for i in (l - shown)..l {
+                    if i > l - shown { text.push(".") }
+                    text.push_byte((LEVEL_REF + i.to_u8()) & 127)
+                }
+                text.push(cleaned(x.attr(c, q(NS_STYLE, "num-suffix")) ?? ""))
+                o.pattern = Pattern { text }
+                v[l - 1] = o
+            }
+        }
+        c = x.sib(c, n)
+    }
+    v
+}
+
+struct OdfDef { id: str, parent: str, style: OdfStyle }
+
+/// Reads the styles of one part. Those of `content.xml` come second and win.
+priv fn collect_styles(x: Xml, mut s: OdfStyles, mut defs: Vec<OdfDef>, mut lists: Vec<(str, Vec<OdfLevel>)>) {
+    let root = x.kid(0)
+    while root != 0 {
+        let part = x.kid(root)
+        while part != 0 {
+            if x.key(part) == q(NS_OFFICE, "styles") || x.key(part) == q(NS_OFFICE, "automatic-styles") {
+                let c = x.kid(part)
+                while c != 0 {
+                    let k = x.key(c)
+                    if k == q(NS_STYLE, "style") || k == q(NS_STYLE, "default-style") {
+                        let family = x.attr(c, q(NS_STYLE, "family")) ?? ""
+                        let text = family == "text"
+                        if text || family == "paragraph" {
+                            let look = odf_emphasis(x, c)
+                            if k == q(NS_STYLE, "default-style") { let at: u64 = if text { 1 } else { 0 }; s.base[at] = look }
+                            else if x.attr(c, q(NS_STYLE, "name")) is .Some(name) {
+                                let p = if text { "t" } else { "p" }
+                                let above: str = match x.attr(c, q(NS_STYLE, "parent-style-name")) { .Some(v) => "$p$v", .None => "" }
+                                defs.push(OdfDef { id: "$p$name", parent: above, style: OdfStyle { parent: 0, look, styled: styled_by_name(name) } })
+                            }
+                        }
+                    }
+                    else if k == tx("list-style") { if x.attr(c, q(NS_STYLE, "name")) is .Some(name) { lists.push((own(name), odf_levels(x, c))) } }
+                    else if k == tx("outline-style") { s.outline = odf_levels(x, c) }
+                    c = x.sib(c, part)
+                }
+            }
+            part = x.sib(part, root)
+        }
+        root = x.sib(root, 0)
+    }
+}
+
+fn OdfStyles.build(mut s: OdfStyles, move defs: Vec<OdfDef>, move lists: Vec<(str, Vec<OdfLevel>)>) {
+    defs.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    lists.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    for l in move lists { s.list_ids.push(l.0); s.lists.push(l.1) }
+    for d in defs { s.ids.push(own(d.id)) }
+    for i in 0..defs.len() {
+        let st = defs[i].style
+        s.v.push(OdfStyle { parent: find_id(s.ids, defs[i].parent) ?? i, look: st.look, styled: st.styled })
+    }
+    // 0 not seen yet, 1 on the way up, 2 done. A circle ends where it closes.
+    let state: Vec<u8> = std.Vec.filled(s.v.len(), 0u8)
+    let way: Vec<u64> = []
+    for i in 0..s.v.len() {
+        let at = i
+        while state[at] == 0 { state[at] = 1; way.push(at); at = s.v[at].parent }
+        if way.len() > 0 && state[at] == 1 { let top = way[way.len() - 1]; s.v[top].parent = top }
+        while way.try_pop() is .Some(k) {
+            state[k] = 2
+            let p = s.v[k].parent
+            if p == k { continue }
+            s.v[k].look = s.v[k].look.on(s.v[p].look)
+            if s.v[k].styled == Styled.None { s.v[k].styled = s.v[p].styled }
+        }
+    }
+}
+
+/// What a named style adds, over what all of its family start from.
+fn OdfStyles.look(s: OdfStyles, text: bool, name: str) -> Emphasis {
+    let at: u64 = if text { 1 } else { 0 }
+    let base = s.base[at]
+    if name.len() == 0 { return base }
+    match find_id(s.ids, if text { "t$name" } else { "p$name" }) { .Some(i) => s.v[i].look.on(base), .None => base }
+}
+
+struct Odf {
+    pkg: Pkg
+    styles: OdfStyles = OdfStyles {}
+    notes: Vec<Note> = []
+    /// Where a list goes on that says so: by its style and depth, or by its id.
+    counts: std.BTreeMap<str, u64>
+    heads: [u64; 9] = [0; 9]
+    /// Bits of the heading levels that have counted.
+    begun: u32 = 0
+    spent: u64 = 0
+}
+
+/// Reads the styles and the content of a package. `content.xml` stays open for the caller.
+priv fn odf_open(move pkg: Pkg) -> (Odf, str) fails { Error } {
+    if pkg.xml("META-INF/manifest.xml")? is .Some(x) && x.below_any(0, 0, q(NS_MANIFEST, "encryption-data")) != 0 { fail .Encrypted }
+    let d = Odf { pkg, counts: std.BTreeMap.new() }
+    let defs: Vec<OdfDef> = []
+    let lists: Vec<(str, Vec<OdfLevel>)> = []
+    if d.pkg.xml("styles.xml")? is .Some(x) { collect_styles(x, mut d.styles, mut defs, mut lists) }
+    let .Some(raw) = d.pkg.part("content.xml")? else { fail .Missing("content.xml") }
+    let text = xml_text(move raw)
+    // The styles come before the body, which may be far larger.
+    let cut = find_seq(text, 0, b"<office:body")
+    let head = Xml.parse_text(own(text[..cut]))?
+    collect_styles(head, mut d.styles, mut defs, mut lists)
+    d.styles.build(move defs, move lists)
+    (d, text)
+}
+
+/// ODT and ODP: the document, the package and how many slides there are.
+priv fn odf(move pkg: Pkg) -> (Doc, Pkg, u64) fails { Error } {
+    let o = odf_open(move pkg)?
+    let d = o.0
+    let x = Xml.parse_text(own(o.1))?
+    let root = x.find(0, q(NS_OFFICE, "document-content"))
+    let body: u32 = if root != 0 { x.find(root, q(NS_OFFICE, "body")) } else { 0 }
+    if body == 0 { fail malformed("content.xml has no document body") }
+    let out = Doc {}
+    let pages: u64 = 0
+    let c = x.kid(body)
+    while c != 0 {
+        let k = x.key(c)
+        if k == q(NS_OFFICE, "text") { d.container(x, c, mut out.blocks)? }
+        else if k == q(NS_OFFICE, "presentation") || k == q(NS_OFFICE, "drawing") {
+            let p = x.find(c, dr("page"))
+            while p != 0 {
+                if d.pkg.limits.expired() { fail .Late }
+                pages += 1
+                d.slide(x, p, mut out.blocks)?
+                p = x.find_after(p, c, dr("page"))
+            }
+        }
+        c = x.sib(c, body)
+    }
+    out.notes = std.mem.replace(mut d.notes, [])
+    (out, d.pkg, pages)
+}
+
+fn Odf.container(mut d: Odf, x: Xml, n: u32, mut out: Vec<Block>) fails { Error } {
+    let runs = Runs {}
+    let c = x.kid(n)
+    while c != 0 {
+        d.block(x, c, mut out, mut runs)?
+        c = x.sib(c, n)
+    }
+    runs.flush_styled(mut out)
+}
+
+fn Odf.block(mut d: Odf, x: Xml, n: u32, mut out: Vec<Block>, mut runs: Runs) fails { Error } {
+    let k = x.key(n)
+    if k == 0 { return }
+    if k == T_P {
+        let name = x.attr(n, T_STYLE) ?? ""
+        let line: Vec<Inline> = []
+        let boxes: Vec<Block> = []
+        d.inlines(x, n, d.styles.look(false, name), mut line, mut boxes)?
+        let kind = match find_id(d.styles.ids, "p$name") { .Some(i) => d.styles.v[i].styled, .None => Styled.None }
+        if kind == Styled.None { runs.flush_styled(mut out); out.push(.Para(line)) }
+        else { runs.push_styled(kind, line, mut out) }
+        if boxes.len() > 0 { runs.flush_styled(mut out); for b in move boxes { out.push(b) } }
+        return
+    }
+    runs.flush_styled(mut out)
+    if k == T_H { d.heading(x, n, mut out)? }
+    else if k == T_LIST { d.list(x, n, 0, "", [], mut out)? }
+    else if k == TB_TABLE { d.table(x, n, mut out)? }
+    else if k == tx("section") || k == tx("index-body") || k == tx("index-title") || k == tx("table-of-content") || k == tx("alphabetical-index")
+        || k == tx("bibliography") || k == tx("illustration-index") || k == tx("table-index") || k == tx("object-index") || k == tx("user-index") {
+        d.container(x, n, mut out)?
+    }
+    else if (k >> 56) == NS_DRAW {
+        // A frame that is tied to the page rather than to a paragraph.
+        let line: Vec<Inline> = []
+        let boxes: Vec<Block> = []
+        d.shape(x, n, mut line, mut boxes)?
+        if !inlines_empty(line) { out.push(.Para(line)) }
+        for b in move boxes { out.push(b) }
+    }
+}
+
+fn Odf.heading(mut d: Odf, x: Xml, n: u32, mut out: Vec<Block>) fails { Error } {
+    let level = match x.attr(n, tx("outline-level")) { .Some(v) => std.num.clamp(number(v) ?? 1, 1, 9), .None => 1 }
+    let look = d.styles.look(false, x.attr(n, T_STYLE) ?? "")
+    let line: Vec<Inline> = []
+    let boxes: Vec<Block> = []
+    d.inlines(x, n, look, mut line, mut boxes)?
+    if !inlines_empty(line) {
+        rebase(mut line, look.on)
+        // Links to a heading name it by its text.
+        let anchor = plain_text(line)
+        let label = d.heading_number(x, n, level - 1)
+        if label.len() > 0 { line.insert(0, plain(label)) ?? () }
+        out.push(.Heading { level: level.to_u8(), anchor, content: line })
+    }
+    for b in move boxes { out.push(b) }
+}
+
+/// The number of a heading with a space after it, or an empty text.
+fn Odf.heading_number(mut d: Odf, x: Xml, n: u32, l: u64) -> str {
+    if d.styles.outline.len() == 0 { return "" }
+    let marker = d.styles.outline[l].marker
+    if !marker.ordered() || (x.attr(n, tx("is-list-header")) is .Some(v) && v == "true") { return "" }
+    let again = x.attr(n, tx("restart-numbering")) is .Some(r) && r == "true"
+    let bit = 1u32 << l.to_u32()
+    let value = if (d.begun & bit) != 0 && !again { d.heads[l].saturating_add(1) } else { d.styles.outline[l].start }
+    if x.attr(n, tx("start-value")) is .Some(s) && odf_start(s) is .Some(v) { value = v }
+    d.heads[l] = value
+    d.begun = (d.begun | bit) & ((bit << 1) - 1)
+    let values: [u64; 9] = [0; 9]
+    let kinds: [Marker; 9] = [.Decimal; 9]
+    for i in 0..9u64 {
+        kinds[i] = d.styles.outline[i].marker
+        values[i] = if (d.begun & (1u32 << i.to_u32())) != 0 { d.heads[i] } else { d.styles.outline[i].start }
+    }
+    shown_number(number_label(d.styles.outline[l].pattern, marker, value, kinds, values), marker, value)
+}
+
+/// A list. Its headers stand beside it as plain blocks, and a start value in its middle begins a
+/// new one. `above` holds the numbers of the items around it.
+fn Odf.list(mut d: Odf, x: Xml, n: u32, depth: u64, inherited: str, above: Vec<u64>, mut out: Vec<Block>) fails { Error } {
+    let name = own(x.attr(n, T_STYLE) ?? inherited)
+    let l = std.num.min(depth, 8)
+    let style = find_id(d.styles.list_ids, name)
+    let marker: Marker = .Bullet
+    let start: u64 = 1
+    if style is .Some(i) { marker = d.styles.lists[i][l].marker; start = d.styles.lists[i][l].start }
+    let ordered = marker.ordered()
+    let key = "$name\0$depth"
+    if ordered {
+        if x.attr(n, tx("continue-list")) is .Some(id) { if d.counts.get_cloned("\0$id") is .Some(v) { start = v } }
+        else if x.attr(n, tx("continue-numbering")) is .Some(c) && c == "true" && d.counts.get_cloned(key) is .Some(v) { start = v }
+    }
+    let cur = List { marker, start, items: [] }
+    let next = start
+    let first = true
+    let any = false
+    let c = x.kid(n)
+    while c != 0 {
+        let item = c
+        c = x.sib(c, n)
+        let header = x.key(item) == tx("list-header")
+        if !header && x.key(item) != tx("list-item") { continue }
+        if !header && ordered && x.attr(item, tx("start-value")) is .Some(s) && odf_start(s) is .Some(v) {
+            if first { cur.start = v }
+            else {
+                let done = std.mem.replace(mut cur, List { marker, start: v, items: [] })
+                if done.items.len() > 0 { out.push(.List(done)); any = true }
+            }
+        }
+        let number = cur.start.saturating_add(cur.items.len())
+        let chain: Vec<u64> = []
+        for v in above { chain.push(v) }
+        chain.push(number)
+        let blocks: Vec<Block> = []
+        let runs = Runs {}
+        let b = x.kid(item)
+        while b != 0 {
+            if x.key(b) == T_LIST { runs.flush_styled(mut blocks); d.list(x, b, depth + 1, name, chain, mut blocks)? }
+            else { d.block(x, b, mut blocks, mut runs)? }
+            b = x.sib(b, item)
+        }
+        runs.flush_styled(mut blocks)
+        if header {
+            let done = std.mem.replace(mut cur, List { marker, start: next, items: [] })
+            if done.items.len() > 0 { out.push(.List(done)); any = true }
+            for e in move blocks { out.push(e) }
+            continue
+        }
+        first = false
+        let label: Option<str> = .None
+        if ordered && style is .Some(i) {
+            let kinds: [Marker; 9] = [.Decimal; 9]
+            let values: [u64; 9] = [0; 9]
+            for k in 0..9u64 {
+                kinds[k] = d.styles.lists[i][k].marker
+                values[k] = if k < chain.len() { chain[k] } else { d.styles.lists[i][k].start }
+            }
+            label = number_label(d.styles.lists[i][l].pattern, marker, number, kinds, values)
+        }
+        cur.items.push(Item { blocks, label })
+        next = cur.start.saturating_add(cur.items.len())
+    }
+    if cur.items.len() > 0 { out.push(.List(cur)); any = true }
+    if ordered && any {
+        let _ = d.counts.insert(key, next)
+        if x.attr_q(n, q(NS_XML, "id")) is .Some(id) { let _ = d.counts.insert("\0$id", next) }
+    }
+}
+
+/// The content of a paragraph. What can't stand in a line, such as a text box, goes to `boxes`.
+fn Odf.inlines(mut d: Odf, x: Xml, n: u32, look: Emphasis, mut out: Vec<Inline>, mut boxes: Vec<Block>) fails { Error } {
+    let c = x.kid(n)
+    while c != 0 {
+        let k = x.key(c)
+        if k == 0 { add_text(mut out, collapsed(cleaned(x.str_of(c))), look.on) }
+        else if k == tx("span") {
+            let to = match x.attr(c, T_STYLE) { .Some(name) => d.styles.look(true, name).on(look), .None => look }
+            d.inlines(x, c, to, mut out, mut boxes)?
+        }
+        else if k == tx("a") {
+            let inner: Vec<Inline> = []
+            d.inlines(x, c, look, mut inner, mut boxes)?
+            let href = x.attr(c, q(NS_XLINK, "href")) ?? ""
+            let t = odf_target(href)
+            if t.1.len() > 0 && !inlines_empty(inner) { out.push(.Link { content: inner, to: t.0, url: t.1 }) }
+            else { for i in move inner { out.push(i) } }
+        }
+        else if k == tx("s") {
+            let count = match x.attr(c, tx("c")) { .Some(v) => number(v) ?? 1, .None => 1 }
+            for _ in 0..std.num.min(count, 20) { add_text(mut out, " ", 0) }
+        }
+        else if k == tx("tab") { add_text(mut out, " ", 0) }
+        else if k == tx("line-break") { out.push(.Break) }
+        else if k == tx("bookmark") || k == tx("bookmark-start") { if x.attr(c, tx("name")) is .Some(v) { out.push(.Anchor(own(v))) } }
+        else if k == tx("note") {
+            let id: str = match x.attr(c, tx("id")) { .Some(v) => own(v), .None => "note${d.notes.len()}" }
+            let b = x.find(c, tx("note-body"))
+            let at = d.notes.len()
+            d.notes.push(Note { id: own(id), blocks: [] })
+            if b != 0 {
+                let blocks: Vec<Block> = []
+                d.container(x, b, mut blocks)?
+                d.notes[at].blocks = blocks
+            }
+            out.push(.Note(id))
+        }
+        else if k == tx("ruby") {
+            let b = x.find(c, tx("ruby-base"))
+            if b != 0 { d.inlines(x, b, look, mut out, mut boxes)? }
+        }
+        else if k == tx("tracked-changes") || k == tx("soft-page-break") || k == q(NS_OFFICE, "annotation") || k == q(NS_OFFICE, "annotation-end") { }
+        else if (k >> 56) == NS_DRAW { d.shape(x, c, mut out, mut boxes)? }
+        else { d.inlines(x, c, look, mut out, mut boxes)? }
+        c = x.sib(c, n)
+    }
+}
+
+/// Where a link goes. One that LibreOffice made for its table of contents ends in `|outline`.
+priv fn odf_target(href: str) -> (To, str) {
+    if !href.starts_with("#") { return classified(own(href)) }
+    let e = href.find("|") ?? href.len()
+    (To.Anchor, unescaped(href[1..e]))
+}
+
+/// A frame or a shape: a text box, a formula, a chart, a picture or a shape with text in it.
+fn Odf.shape(mut d: Odf, x: Xml, n: u32, mut out: Vec<Inline>, mut boxes: Vec<Block>) fails { Error } {
+    let k = x.key(n)
+    if k == dr("g") || k == dr("a") {
+        let c = x.kid(n)
+        while c != 0 { if (x.key(c) >> 56) == NS_DRAW { d.shape(x, c, mut out, mut boxes)? }; c = x.sib(c, n) }
+        return
+    }
+    if k != dr("frame") {
+        // The text of a shape is in the shape itself.
+        let c = x.kid(n)
+        while c != 0 {
+            if x.key(c) == T_P || x.key(c) == T_LIST { d.container(x, n, mut boxes)?; return }
+            c = x.sib(c, n)
+        }
+        return
+    }
+    let b = x.find(n, dr("text-box"))
+    if b != 0 { d.container(x, b, mut boxes)?; return }
+    let t = x.find(n, TB_TABLE)
+    if t != 0 { d.table(x, t, mut boxes)?; return }
+    let ob = x.find(n, dr("object"))
+    if ob != 0 {
+        let math = x.below(ob, 0, q(NS_MATHML, "math"))
+        if math != 0 {
+            let tex = mathml(x, math)
+            if tex.len() > 0 { out.push(.Math(tex)); return }
+        }
+        let href = x.attr(ob, q(NS_XLINK, "href")) ?? ""
+        if href.len() > 0 && !is_absolute_uri(href) && resolve("content.xml", "$href/content.xml") is .Some(t) && t.path != "content.xml" && d.pkg.has(t.path) {
+            if d.pkg.xml(t.path)? is .Some(o) {
+                let m = o.below(0, 0, q(NS_MATHML, "math"))
+                if m == 0 { m = o.find(0, q(0, "math")) }
+                if m != 0 {
+                    let tex = mathml(o, m)
+                    if tex.len() > 0 { out.push(.Math(tex)); return }
+                }
+                if d.chart(o, mut boxes)? { return }
+            }
+        }
+    }
+    let alt: str = ""
+    let s = x.below(n, 0, q(NS_SVG, "title"))
+    if s != 0 { alt = x.text_of(s) }
+    if blank(alt) { s = x.below(n, 0, q(NS_SVG, "desc")); if s != 0 { alt = x.text_of(s) } }
+    alt = cleaned(trimmed(alt))
+    let there = alt.len() > 0
+    let url: str = ""
+    let im = x.below(n, 0, dr("image"))
+    if im != 0 && x.attr(im, q(NS_XLINK, "href")) is .Some(href) && href.len() > 0 {
+        if is_absolute_uri(href) { url = own(href); there = true }
+        else if resolve("content.xml", href) is .Some(t) && d.pkg.has(t.path) { there = true }
+    }
+    if there { out.push(.Image { alt, url }) }
+}
+
+/// A chart inside the document: its title, and the table its numbers come from.
+fn Odf.chart(mut d: Odf, x: Xml, mut out: Vec<Block>) -> bool fails { Error } {
+    let c = x.below(0, 0, q(NS_CHARTML, "chart"))
+    if c == 0 { return false }
+    let t = x.below(c, 0, q(NS_CHARTML, "title"))
+    if t != 0 {
+        let title = own(trimmed(collapsed(cleaned(x.text_of(t)))))
+        if title.len() > 0 { out.push(.Para([.Text { text: title, style: BOLD }])) }
+    }
+    let data = x.below(c, 0, TB_TABLE)
+    if data != 0 { d.table(x, data, mut out)? }
+    true
+}
+
+fn Odf.slide(mut d: Odf, x: Xml, page: u32, mut out: Vec<Block>) fails { Error } {
+    let title: Vec<Block> = []
+    let body: Vec<Block> = []
+    let notes: Vec<Block> = []
+    d.slide_shapes(x, page, mut title, mut body, mut notes)?
+    for b in move title { out.push(b) }
+    for b in move body { out.push(b) }
+    if notes.len() > 0 { out.push(.Quote(notes)) }
+}
+
+fn Odf.slide_shapes(mut d: Odf, x: Xml, n: u32, mut title: Vec<Block>, mut body: Vec<Block>, mut notes: Vec<Block>) fails { Error } {
+    let c = x.kid(n)
+    while c != 0 {
+        let k = x.key(c)
+        if k == q(NS_PRES, "notes") {
+            let f = x.below(c, 0, dr("text-box"))
+            while f != 0 {
+                d.container(x, f, mut notes)?
+                f = x.below(c, x.end(f), dr("text-box"))
+            }
+        }
+        else if k == dr("g") { d.slide_shapes(x, c, mut title, mut body, mut notes)? }
+        else if (k >> 56) == NS_DRAW {
+            let class = x.attr(c, q(NS_PRES, "class")) ?? ""
+            if class != "page-number" && class != "date-time" && class != "footer" && class != "header" {
+                let line: Vec<Inline> = []
+                let inner: Vec<Block> = []
+                d.shape(x, c, mut line, mut inner)?
+                if !inlines_empty(line) {
+                    if line.len() == 1 && line[0] is .Math(tex) { body.push(.Math(own(tex))) } else { body.push(.Para(line)) }
+                }
+                if class == "title" { slide_title(move inner, mut title) } else { for b in move inner { body.push(b) } }
+            }
+        }
+        c = x.sib(c, n)
+    }
+}
+
+/// The paragraphs of a title as one heading.
+priv fn slide_title(move inner: Vec<Block>, mut out: Vec<Block>) {
+    let line: Vec<Inline> = []
+    for b in move inner {
+        match move b {
+            .Para(content) => {
+                if inlines_empty(content) { continue }
+                if line.len() > 0 { line.push(.Break) }
+                for i in move content { line.push(i) }
+            },
+            _ => (),
+        }
+    }
+    if inlines_empty(line) { return }
+    let anchor = plain_text(line)
+    out.push(.Heading { level: 2, anchor, content: line })
+}
+
+struct OdfRows { g: Grid = Grid {}, blank: u64 = 0, header: u64 = 0 }
+
+priv fn repeated(x: Xml, n: u32, key: u64) -> u64 { match x.attr(n, key) { .Some(v) => std.num.max(number(v) ?? 1, 1), .None => 1 } }
+
+fn Odf.table(mut d: Odf, x: Xml, n: u32, mut out: Vec<Block>) fails { Error } {
+    let r = OdfRows {}
+    d.rows(x, n, true, mut r)?
+    let t = r.g.finish()
+    if t.rows.len() == 0 { return }
+    t.header = header_rows(t, r.header)
+    out.push(.Table(t))
+}
+
+fn Odf.spend(mut d: Odf, n: u64) fails { Error } {
+    d.spent = d.spent.saturating_add(n)
+    if d.spent > MAX_EXPANSION { fail too_big("max_expansion", "repeated rows and cells cover over $MAX_EXPANSION positions") }
+}
+
+fn Odf.rows(mut d: Odf, x: Xml, n: u32, top: bool, mut r: OdfRows) fails { Error } {
+    let c = x.kid(n)
+    while c != 0 {
+        let k = x.key(c)
+        if k == tb("table-header-rows") {
+            let before = r.g.rows.len()
+            d.rows(x, c, false, mut r)?
+            if top && r.header == 0 { r.header = r.g.rows.len() - before }
+        }
+        else if k == tb("table-rows") || k == tb("table-row-group") { d.rows(x, c, false, mut r)? }
+        else if k == tb("table-row") {
+            let times = repeated(x, c, tb("number-rows-repeated"))
+            if d.blank_row(x, c) { r.blank = r.blank.saturating_add(times) }
+            else {
+                d.spend(r.blank)?
+                for _ in 0..r.blank { r.g.next_row() }
+                r.blank = 0
+                d.row(x, c, times, mut r)?
+            }
+        }
+        c = x.sib(c, n)
+    }
+}
+
+fn Odf.blank_row(d: Odf, x: Xml, n: u32) -> bool {
+    let c = x.kid(n)
+    while c != 0 {
+        let k = x.key(c)
+        if k == tb("covered-table-cell") { return false }
+        if k == tb("table-cell") {
+            if x.kid(c) != 0 || x.attr(c, tb("number-columns-spanned")) is .Some(_) || x.attr(c, tb("number-rows-spanned")) is .Some(_) || x.attr(c, q(NS_OFFICE, "value-type")) is .Some(_) { return false }
+        }
+        c = x.sib(c, n)
+    }
+    true
+}
+
+fn Odf.row(mut d: Odf, x: Xml, n: u32, times: u64, mut r: OdfRows) fails { Error } {
+    d.spend(times - 1)?
+    for i in 0..times {
+        r.g.next_row()
+        let gap: u64 = 0
+        let c = x.kid(n)
+        while c != 0 {
+            let k = x.key(c)
+            let many = repeated(x, c, tb("number-columns-repeated"))
+            if k == tb("covered-table-cell") {
+                d.fill(mut r, mut gap)?
+                d.spend(many)?
+                for _ in 0..many { r.g.covered() }
+            }
+            else if k == tb("table-cell") {
+                let cols = std.num.min(repeated(x, c, tb("number-columns-spanned")), 65_536)
+                let rows = std.num.min(repeated(x, c, tb("number-rows-spanned")), 1_048_576)
+                let blocks: Vec<Block> = []
+                d.container(x, c, mut blocks)?
+                let says = false
+                for b in blocks { if !block_blank(b) { says = true; break } }
+                if !says {
+                    blocks = []
+                    let v = odf_value(x, c)
+                    if v.len() > 0 { blocks.push(.Para([plain(v)])) }
+                }
+                if blocks.len() == 0 && cols == 1 && rows == 1 { gap = gap.saturating_add(many) }
+                else {
+                    d.fill(mut r, mut gap)?
+                    // Each copy is read again, so its size counts.
+                    d.spend(many.saturating_mul(cols).saturating_add((many - 1 + (if i > 0 { 1 } else { 0 })).saturating_mul((x.end(c) - c).to_u64())))?
+                    for m in 0..many {
+                        if m + 1 == many { r.g.place(std.mem.replace(mut blocks, []), cols, rows)?; break }
+                        let copy: Vec<Block> = []
+                        d.container(x, c, mut copy)?
+                        r.g.place(copy, cols, rows)?
+                    }
+                }
+            }
+            c = x.sib(c, n)
+        }
+    }
+}
+
+/// Places the empty cells before one that says something.
+fn Odf.fill(mut d: Odf, mut r: OdfRows, mut gap: u64) fails { Error } {
+    d.spend(gap)?
+    for _ in 0..gap { r.g.place([], 1, 1)? }
+    gap = 0
+}
+
+/// A cell's value, for one without text of its own.
+priv fn odf_value(x: Xml, n: u32) -> str {
+    let s = Said { kind: office_attr(x, n, "value-type") }
+    if s.kind.len() == 0 { return "" }
+    s.value = office_attr(x, n, "value")
+    s.currency = office_attr(x, n, "currency")
+    s.date = office_attr(x, n, "date-value")
+    s.time = office_attr(x, n, "time-value")
+    s.truth = office_attr(x, n, "boolean-value")
+    s.text = office_attr(x, n, "string-value")
+    s.show()
+}
+
+priv fn office_attr(x: Xml, n: u32, name: str) -> str { match x.attr(n, q(NS_OFFICE, name)) { .Some(v) => own(v), .None => "" } }
+
+/// A cell's typed value, as its attributes give it.
+struct Said { kind: str = "", value: str = "", currency: str = "", date: str = "", time: str = "", truth: str = "", text: str = "" }
+
+fn Said.show(s: Said) -> str {
+    let out: str = ""
+    if s.kind == "float" || s.kind == "percentage" || s.kind == "currency" {
+        let .Some(v) = parse_dec(trimmed(s.value)) else { return cleaned(s.value) }
+        if s.kind == "percentage" && v.d != 0 { v.e += 2 }
+        push_dec(mut out, v)
+        if s.kind == "percentage" { out.push("%") }
+        if s.kind == "currency" && s.currency.len() > 0 { out.push(" "); out.push(s.currency) }
+    }
+    else if s.kind == "date" { out.push(s.date) }
+    else if s.kind == "time" { out = duration_text(s.time) }
+    else if s.kind == "boolean" { out.push(if s.truth == "true" { "TRUE" } else if s.truth.len() > 0 { "FALSE" } else { "" }) }
+    else if s.kind == "string" { out.push(s.text) }
+    cleaned(out)
+}
+
+/// `PT26H30M15S` as `26:30:15`. One with years or months, or too long, stays as it is.
+priv fn duration_text(iso: str) -> str {
+    let d: [u8] = iso
+    // In milliseconds.
+    let total: f64 = 0.0
+    let v: f64 = 0.0
+    let scale: f64 = 0.0
+    let clock = false
+    let minus = d.starts_with(b"-")
+    for c in d {
+        if is_digit(c) {
+            if scale == 0.0 { v = v * 10.0 + (c - '0').to_f64() } else { v += (c - '0').to_f64() * scale; scale = scale / 10.0 }
+            continue
+        }
+        if c == '.' { scale = 0.1; continue }
+        let unit: f64 = 0.0
+        if c == 'T' { clock = true }
+        else if clock { unit = if c == 'H' { 3600.0 } else if c == 'M' { 60.0 } else if c == 'S' { 1.0 } else { 0.0 } }
+        else if c == 'D' { unit = 86400.0 } else if c == 'W' { unit = 604800.0 }
+        else if (c == 'Y' || c == 'M') && v != 0.0 { return own(iso) }
+        total += v * unit * 1000.0
+        v = 0.0
+        scale = 0.0
+    }
+    total = std.f64.round(total)
+    if !(total >= 0.0 && total < 1e15) { return own(iso) }
+    let ms = total.to_u64()
+    let out: str = if minus { "-" } else { "" }
+    out.push_u64(ms / 3_600_000)
+    push_clock(mut out, ms / 1000)
+    if ms % 1000 != 0 { out.push("."); push_padded(mut out, ms % 1000, 3) }
+    out
+}

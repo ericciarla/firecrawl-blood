@@ -1,0 +1,183 @@
+/// Excel workbooks as binary records in a ZIP container: XLSB.
+namespace fcb.office
+
+/// A cursor over the records of a part.
+struct Bin {
+    d: [u8]
+    i: u64 = 0
+    kind: u64 = 0
+    /// The current record's content; `a` moves as it is read.
+    a: u64 = 0
+    b: u64 = 0
+    cut: bool = false
+}
+
+/// Moves to the next record. False at the end.
+fn Bin.next(mut r: Bin) -> bool {
+    let n = r.d.len()
+    if r.i >= n { return false }
+    r.cut = true
+    r.kind = r.d[r.i].to_u64()
+    r.i += 1
+    if r.kind >= 0x80 {
+        if r.i >= n { return false }
+        r.kind = (r.kind & 0x7f) | ((r.d[r.i].to_u64() & 0x7f) << 7)
+        r.i += 1
+    }
+    let size: u64 = 0
+    for k in 0..4u64 {
+        if r.i >= n { return false }
+        let c = r.d[r.i].to_u64()
+        r.i += 1
+        size |= (c & 0x7f) << (7 * k)
+        if c < 0x80 { break }
+    }
+    if size > n - r.i { return false }
+    r.cut = false
+    r.a = r.i
+    r.b = r.i + size
+    r.i = r.b
+    true
+}
+
+fn Bin.skip(mut r: Bin, n: u64) { r.a = std.num.min(r.a + n, r.b) }
+
+/// The next value, or 0 past the end of the record.
+fn Bin.u8(mut r: Bin) -> u64 { let v: u64 = if r.a < r.b { r.d[r.a].to_u64() } else { 0 }; r.skip(1); v }
+fn Bin.u16(mut r: Bin) -> u64 { let v = if r.a + 2 <= r.b { u16_at(r.d, r.a) } else { 0 }; r.skip(2); v }
+fn Bin.u32(mut r: Bin) -> u64 { let v = if r.a + 4 <= r.b { u32_at(r.d, r.a) } else { 0 }; r.skip(4); v }
+
+/// The next text, or an empty one.
+fn Bin.text(mut r: Bin) -> str {
+    let out: str = ""
+    let n = r.u32()
+    if n == 0xffff_ffff { return out }
+    let e = std.num.min(r.a + n * 2, r.b)
+    push_utf16(mut out, r.d, r.a, e)
+    r.a = e
+    out
+}
+
+priv fn xlsb(move pkg: Pkg, main: str, raw: Vec<u8>) -> (std.bytes.Bytes, Pkg, Vec<str>) fails { Error } {
+    let rels = pkg.rels(main)?
+    let b = Book { formats: [NumFmt {}], room: pkg.limits.max_markdown }
+    let sheets: Vec<SheetRef> = []
+    let r = Bin { d: raw }
+    let n: u64 = 0
+    while r.next() {
+        if r.kind == 153 { b.date1904 = (r.u32() & 1) != 0 }
+        else if r.kind == 156 {
+            let state = r.u32()
+            r.skip(4)
+            let id = r.text()
+            let name = cleaned(r.text())
+            n += 1
+            let part = rels.part(main, id)
+            // Without a relationship, the name most programs give it.
+            if part.len() == 0 && resolve(main, "worksheets/sheet$n.bin") is .Some(t) { part = t.path }
+            if state == 0 || state > 2 { sheets.push(SheetRef { name, part }) }
+        }
+    }
+    if r.cut { pkg.warn("the workbook is damaged; its end is missing") }
+    if pkg.optional(rels.typed(main, REL_STRINGS, "sharedStrings.bin"))? is .Some(t) {
+        let r = Bin { d: t }
+        while r.next() {
+            if r.kind != 19 { continue }
+            r.skip(1)
+            let from = b.shared.text.len()
+            push_clean(mut b.shared.text, r.text())
+            b.shared.close(from)
+        }
+    }
+    if pkg.optional(rels.typed(main, REL_STYLES, "styles.bin"))? is .Some(t) { read_bin_styles(t, mut b) }
+    let out = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    let failed: u64 = 0
+    for i in 0..sheets.len() {
+        if pkg.limits.expired() { fail .Late }
+        let name = own(sheets[i].name)
+        names.push(own(name))
+        if !pkg.once(sheets[i].part) { pkg.warn(own(SAME_SHEET)); continue }
+        let got = pkg.optional(sheets[i].part)?
+        let sheet = Sheet {}
+        let fine = match got { .Some(d) => read_bin_sheet(d, b, mut sheet), .None => false }
+        if !fine { pkg.warn("the sheet $name could not be read in full") }
+        if !fine && sheet.cells.len() == 0 { failed += 1; continue }
+        sheet_extras(mut pkg, sheets[i].part, mut sheet)?
+        sheet.write(mut b, if sheets.len() > 1 { name } else { "" }, mut out)
+    }
+    if failed > 0 && failed == sheets.len() { fail malformed("no sheet could be read") }
+    if b.warning.len() > 0 { pkg.warn(own(b.warning)) }
+    if out.len() > 0 { out.push_byte('\n') }
+    (out, pkg, names)
+}
+
+priv fn read_bin_styles(d: [u8], mut b: Book) {
+    let codes: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    let styles: Vec<u64> = []
+    let cells = false
+    let r = Bin { d }
+    while r.next() {
+        if r.kind == 617 { cells = true }
+        else if r.kind == 618 { cells = false }
+        else if r.kind == 44 { let id = r.u16(); let _ = codes.insert(id, r.text()) }
+        else if r.kind == 47 && cells && styles.len() < 65_536 { r.skip(2); styles.push(r.u16()) }
+    }
+    let known: std.BTreeMap<u64, u32> = std.BTreeMap.new()
+    for id in styles { b.add_style(id, codes, mut known) }
+}
+
+/// Reads a worksheet. False when it ends within a record.
+priv fn read_bin_sheet(d: [u8], b: Book, mut o: Sheet) -> bool {
+    let r = Bin { d }
+    let row = MAX_ROWS
+    while r.next() {
+        if r.kind == 0 {
+            row = std.num.min(r.u32(), MAX_ROWS.to_u64()).to_u32()
+            r.skip(7)
+            if (r.u8() & 0x10) != 0 && row < MAX_ROWS { o.hidden_rows.push((row, row)) }
+        }
+        else if r.kind <= 11 || r.kind == 62 {
+            if r.b - r.a < 9 { continue }
+            let col = r.u32()
+            let style = r.u32() & 0xff_ffff
+            if row >= MAX_ROWS || col >= MAX_COLS.to_u64() { continue }
+            let c = col.to_u32()
+            match r.kind {
+                2 => { if packed_number(r.u32()) is .Some(v) { o.add_number(b, row, c, v, style) } },
+                3 | 11 => o.add_word(b, row, c, error_word(r.u8().to_u8())),
+                4 | 10 => { let v = r.u8(); if v < 2 { o.add_word(b, row, c, if v == 1 { "TRUE" } else { "FALSE" }) } },
+                5 | 9 => { if r.a + 8 <= r.b { o.add_float(b, row, c, std.f64.from_bits(u64_at(r.d, r.a)), style) } },
+                6 | 8 => { let t = cleaned(r.text()); o.add_text(b, row, c, t, style) },
+                62 => { r.skip(1); let t = cleaned(r.text()); o.add_text(b, row, c, t, style) },
+                7 => { let i = r.u32(); o.add_shared(b, row, c, i, style) },
+                _ => (),
+            }
+        }
+        else if r.kind == 60 {
+            let first = r.u32()
+            let last = r.u32()
+            r.skip(8)
+            if (r.u16() & 1) != 0 && first <= last && first < MAX_COLS.to_u64() {
+                o.hidden_cols.push((first.to_u32(), (std.num.min(last, MAX_COLS.to_u64() - 1)).to_u32()))
+            }
+        }
+        else if r.kind == 176 || r.kind == 494 {
+            if r.b - r.a < 16 { continue }
+            let merge = r.kind == 176
+            let r1 = r.u32()
+            let r2 = r.u32()
+            let c1 = r.u32()
+            let c2 = r.u32()
+            if std.num.max(r1, r2) >= MAX_ROWS.to_u64() || std.num.max(c1, c2) >= MAX_COLS.to_u64() { continue }
+            let m = Area { r1: std.num.min(r1, r2).to_u32(), r2: std.num.max(r1, r2).to_u32(), c1: std.num.min(c1, c2).to_u32(), c2: std.num.max(c1, c2).to_u32() }
+            if merge { if m.r1 != m.r2 || m.c1 != m.c2 { o.merges.push(m) } }
+            else if o.links.len() < 100_000 {
+                let id = r.text()
+                let place = r.text()
+                o.links.push(Link { area: m, url: "$id $place" })
+            }
+        }
+    }
+    !r.cut
+}

@@ -1,0 +1,80 @@
+/// Office's binary drawings ([MS-ODRAW]): which shape is in which group, and what describes it.
+namespace fcb.office
+
+/// A shape and the outermost group it is in, which is the shape itself when there is none.
+struct ArtShape { id: u64, group: u64, alt: str = "" }
+
+/// A record of a drawing or presentation: its type, version, instance and where its body is.
+@derive(Copy)
+struct ArtRecord { kind: u64 = 0, version: u64 = 0, instance: u64 = 0, a: u64 = 0, b: u64 = 0 }
+
+/// The record at `i`, when all of it is before `end`.
+priv fn art_record(d: [u8], i: u64, end: u64) -> Option<ArtRecord> {
+    if i + 8 > end || end > d.len() { return .None }
+    let head = u16_at(d, i)
+    let b = i + 8 + u32_at(d, i + 4)
+    if b > end { .None } else { .Some(ArtRecord { kind: u16_at(d, i + 2), version: head & 15, instance: head >> 4, a: i + 8, b }) }
+}
+
+/// The description among a shape's properties, or an empty one. The path of a file is none.
+priv fn art_alt(d: [u8], r: ArtRecord) -> str {
+    let long = r.a + r.instance * 6
+    for k in 0..r.instance {
+        let at = r.a + k * 6
+        if at + 6 > r.b { break }
+        let id = u16_at(d, at)
+        if (id & 0x8000) == 0 { continue }
+        let n = u32_at(d, at + 2)
+        if (id & 0x3fff) == 0x0381 {
+            let s: str = ""
+            push_utf16(mut s, d, long, std.num.min(std.num.min(long + n, r.b), long + 8192))
+            if s.ends_with("\0") { s = own(s[..s.len() - 1]) }
+            // PowerPoint sets the name of the picture's file, which is one word.
+            let t: [u8] = s
+            let word = true
+            for c in t { if c == ' ' || c >= 0x80 { word = false; break } }
+            return if word || is_file_path(s) { "" } else { cleaned(s) }
+        }
+        long += n
+    }
+    ""
+}
+
+/// All shapes of the drawings in `d[a..b]`, in order.
+priv fn art_shapes(d: [u8], a: u64, b: u64) -> Vec<ArtShape> {
+    let out: Vec<ArtShape> = []
+    // The containers around the record, and how many of them are groups. The drawing's outermost
+    // group holds everything.
+    let ends: Vec<(u64, bool)> = []
+    let groups: u64 = 0
+    let group: u64 = 0
+    let i = a
+    let end = b
+    loop {
+        while i >= end || i + 8 > end {
+            i = end
+            let .Some(last) = ends.try_pop() else { return out }
+            if last.1 { groups -= 1 }
+            end = if ends.len() > 0 { ends[ends.len() - 1].0 } else { b }
+        }
+        let .Some(r) = art_record(d, i, end) else { i = end; continue }
+        if r.version == 15 && ends.len() < 64 {
+            let is_group = r.kind == 0xf003
+            if is_group { groups += 1; if groups == 2 { group = 0 } }
+            ends.push((r.b, is_group))
+            end = r.b
+            i = r.a
+            continue
+        }
+        // One byte stands before each drawing of a Word file.
+        if ends.len() == 0 && r.kind < 0xf000 { i += 1; continue }
+        if r.kind == 0xf00a {
+            let id = u32_at(d, r.a)
+            if groups < 2 { group = id } else if group == 0 { group = id }
+            out.push(ArtShape { id, group })
+        }
+        else if (r.kind == 0xf00b || r.kind == 0xf122) && out.len() > 0 && out[out.len() - 1].alt.len() == 0 { let alt = art_alt(d, r); out[out.len() - 1].alt = alt }
+        i = r.b
+    }
+    out
+}

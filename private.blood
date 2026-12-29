@@ -1,0 +1,278 @@
+/// What must stay on this machine: addresses that only it or its network knows, wherever in a
+/// request to Firecrawl's cloud they stand.
+namespace fcb
+
+/// Endings that public DNS does not have, so a name with one can only be from this network.
+priv const PRIVATE_ENDINGS: [str; 9] = [".localhost", ".local", ".internal", ".home.arpa", ".lan", ".home", ".corp", ".intranet", ".private"]
+
+priv fn ends_privately(host: str) -> bool {
+    for end in PRIVATE_ENDINGS { if host.ends_with(end) { return true } }
+    false
+}
+
+/// Whether `text` is nothing but a name that public DNS cannot have. The rest of the endings above
+/// also end names in code, such as "std.private".
+priv fn is_private_name(text: str) -> bool {
+    let t: [u8] = std.text.ascii_lower_str(if text.ends_with(".") { text[..(text.len() - 1)].clone() } else { text.clone() })
+    if t.len == 0 || t[0] == '.' { return false }
+    for x in t { if !host_byte(x) { return false } }
+    for end in [".localhost", ".local", ".internal", ".home.arpa", ".lan"] { if t.len > end.len() && ends_in(t, t.len, end) { return true } }
+    false
+}
+
+/// Whether only this machine or its network knows the host of `url`: a private address, a name that
+/// leads to one, or a name that public DNS cannot have. Such a URL is none of the cloud's business.
+pub fn is_private_url(url: str) -> bool needs { http.HostLookup } {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return true }
+    let host = api.host_name(u.host)
+    let bare = std.text.trim_matches(host, "[]")
+    if !(http.parse_ip(bare) is .None) { return http.is_private(bare) }
+    if !host.contains(".") || ends_privately(host) { return true }
+    let found = http.HostLookup.resolve(host) catch { e => return e is http.FetchError.PrivateAddress { .. } }
+    for a in found { if http.is_private(a) && !stands_for_public(a) { return true } }
+    false
+}
+
+/// Addresses that some networks answer for public names: 198.18.0.0/15 by proxies that hand out one
+/// for every name, 64:ff9b::/96 where IPv6 is translated to IPv4.
+priv fn stands_for_public(addr: str) -> bool {
+    match http.parse_ip(addr) {
+        Option.Some { value: http.Ip.V4 { addr } } => (addr >> 17) == 0x6309,
+        Option.Some { value: http.Ip.V6 { hi, lo } } => hi == 0x0064ff9b00000000 && (lo >> 32) == 0,
+        .None => false,
+    }
+}
+
+/// Hosts that one request may name before it is refused as too much to check.
+priv const HOSTS_MAX: u64 = 200
+/// How many layers of percent-encoding or character references are undone. What has more is refused.
+priv const CODED_MAX: u64 = 8
+
+/// One look through a request.
+priv struct Search {
+    /// The private address in it, or "".
+    found: str = ""
+    too_many: bool = false
+    /// What cannot be read here, so that nobody knows what it names, or "".
+    unread: str = ""
+    /// Hosts that turned out to be public.
+    public: Vec<str> = []
+}
+
+priv fn Search.over(s: Search) -> bool { s.too_many || s.found.len() > 0 || s.unread.len() > 0 }
+
+/// Why a request to the cloud must stay here, or "" when it need not. `body` is read as what
+/// `content_type` says it is; files in a form are the caller's to send.
+pub fn kept_here(target: str, content_type: str, body: [u8]) -> str needs { http.HostLookup } {
+    let s = Search {}
+    in_text(mut s, target)
+    if body.len > 0 && !s.over() {
+        let boundary = if std.text.ascii_lower_str(content_type).starts_with("multipart/") { param(content_type, "boundary") ?? "" } else { "" }
+        if boundary.len() > 0 { in_form(mut s, body, boundary) } else { in_body(mut s, content_type, body) }
+    }
+    if s.found.len() > 0 { return "${s.found} can only be reached from this machine or its network, so nothing was sent to Firecrawl cloud." }
+    if s.unread.len() > 0 { return "${s.unread}, so fcb cannot check that it names no private address, and nothing was sent to Firecrawl cloud." }
+    if s.too_many { return "This request names more than $HOSTS_MAX sites. fcb checks that none is private before it sends a request to Firecrawl cloud, so send fewer at a time." }
+    ""
+}
+
+/// The parameter `name` of a header such as Content-Type, without its quotes.
+priv fn param(header: str, name: str) -> Option<str> {
+    let b: [u8] = header
+    let quoted = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= b.len {
+        if i < b.len && quoted && b[i] == '\\' { i += 2; continue }
+        if i < b.len && b[i] == '"' { quoted = !quoted }
+        if i >= b.len || (b[i] == ';' && !quoted) {
+            let part = b[from..std.num.min(i, b.len)]
+            let eq = std.bytes.find_byte(part, 0, part.len, '=')
+            if eq < part.len && std.text.ascii_lower_str(std.text.from_utf8_lossy(std.bytes.trim_ascii(part[..eq]))) == name {
+                return .Some(std.text.trim_matches(std.text.from_utf8_lossy(part[(eq + 1)..]).trim(), "\"").clone())
+            }
+            from = i + 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// `body` as text, if it is UTF-8 and nothing calls it something else. ASCII in UTF-16 passes for
+/// UTF-8 with zeros in it.
+priv fn read_text(content_type: str, body: [u8]) -> Option<str> {
+    let charset = std.text.ascii_lower_str(param(content_type, "charset") ?? "utf-8")
+    if charset != "utf-8" && charset != "utf8" && charset != "us-ascii" { return .None }
+    if std.bytes.find_byte(body, 0, body.len, 0) < body.len { return .None }
+    .Some(std.text.from_utf8_slice(body) catch { std.Malformed { .. } => return .None })
+}
+
+priv fn in_body(mut s: Search, content_type: str, body: [u8]) needs { http.HostLookup } {
+    let .Some(text) = read_text(content_type, body) else { s.unread = "This request is not in UTF-8"; return }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => { in_text(mut s, text); return } }
+    in_json(mut s, v)
+}
+
+/// The value of the header `name` in the head of a part of a form.
+priv fn part_header(head: str, name: str) -> str {
+    for line in head.split("\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.ascii_lower_str(line[..colon].trim()) == name { return line[(colon + 1)..].trim().clone() }
+    }
+    ""
+}
+
+priv fn is_file(disposition: str) -> bool { !(param(disposition, "filename") is .None) || !(param(disposition, "filename*") is .None) }
+
+/// The fields of a form that are not files.
+priv fn in_form(mut s: Search, body: [u8], boundary: str) needs { http.HostLookup } {
+    let mark: [u8] = "--$boundary"
+    let at = std.bytes.find(body, 0, body.len, mark)
+    if at >= body.len { in_body(mut s, "", body); return }
+    while at < body.len && !s.over() {
+        let from = at + mark.len
+        let to = std.bytes.find(body, from, body.len, mark)
+        let part = body[from..to]
+        let head_end = std.bytes.find(part, 0, part.len, "\r\n\r\n")
+        let head = std.text.from_utf8_lossy(part[..head_end])
+        in_text(mut s, head)
+        if head_end < part.len && !is_file(part_header(head, "content-disposition")) {
+            let coding = std.text.ascii_lower_str(part_header(head, "content-transfer-encoding"))
+            if coding.len() > 0 && coding != "7bit" && coding != "8bit" && coding != "binary" { s.unread = "A field of this form is encoded as ${short_of(coding)}"; return }
+            in_body(mut s, part_header(head, "content-type"), part[(head_end + 4)..])
+        }
+        at = to
+    }
+}
+
+/// Goes through JSON without recursion. Under a name that says so, a text is an address even
+/// without its "https://". What to search for may be any word.
+priv fn in_json(mut s: Search, v: std.json.Value) needs { http.HostLookup } {
+    let left: Vec<(view std.json.Value, bool, bool)> = [(v, false, false)]
+    while left.len() > 0 && !s.over() {
+        let (x, is_url, is_query) = left.pop() catch { NotFound { .. } => break }
+        match x {
+            .Str { value } => {
+                in_text(mut s, value)
+                let t = value.trim()
+                if !is_query && !s.over() && is_private_name(t) { s.found = short_of(t) }
+                if is_url && !s.over() && t.len() > 0 && !t.contains("://") && !t.contains(" ") { check_host(mut s, t, authority_of(std.text.trim_matches(t, "/\\"))) }
+            }
+            .List { items } => for i in 0..items.len() { left.push((items.get(i), is_url, is_query)) },
+            .Object { keys, values } => for i in 0..keys.len() {
+                in_text(mut s, keys[i])
+                left.push((values.get(i), names_address(keys[i]), keys[i] == "query"))
+            },
+            .Null | .Bool { .. } | .Number { .. } => {}
+        }
+    }
+}
+
+priv fn names_address(key: str) -> bool {
+    let k = std.text.lower(key)
+    for w in ["url", "uri", "link", "href", "domain", "host", "site", "webhook", "endpoint"] { if k.contains(w) { return true } }
+    false
+}
+
+/// Looks through `text` as it is, and with its percent-encoding and character references undone.
+priv fn in_text(mut s: Search, text: str) needs { http.HostLookup } {
+    let t = text.clone()
+    for _ in 0..CODED_MAX {
+        in_plain(mut s, t)
+        if s.over() { return }
+        let next = undone(t)
+        if next == t { return }
+        t = next
+    }
+    s.unread = "A text in this request is encoded more than $CODED_MAX times over"
+}
+
+priv fn undone(t: str) -> str {
+    let plain = if t.contains("&") { decode_entities(t) } else { t.clone() }
+    if !plain.contains("%") { return plain }
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, plain)
+    out
+}
+
+priv fn host_byte(b: u8) -> bool { is_alpha(b) || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_' || b >= 0x80 }
+
+/// What stands between a "//" and the path, without a user name.
+priv fn authority_of(rest: str) -> str {
+    let b: [u8] = rest
+    let e: u64 = 0
+    while e < b.len && b[e] > 32 && b[e] != '/' && b[e] != '?' && b[e] != '#' && b[e] != '\\' && b[e] != '"' && b[e] != '\'' && b[e] != '<' && b[e] != '>' && b[e] != '`' && b[e] != ')' && b[e] != '|' && b[e] != ',' { e += 1 }
+    let a = rest[..e]
+    let from = try { a.rfind("@")? + 1 } catch { NotFound { .. } => 0 }
+    a[from..].clone()
+}
+
+/// Notes `shown` when `authority`, a host with or without a port, is private.
+priv fn check_host(mut s: Search, shown: str, authority: str) needs { http.HostLookup } {
+    let a = std.text.trim_matches(authority, ".;:!*")
+    if a.len() == 0 || s.public.contains(a) || s.over() { return }
+    // What no host has in it, such as "$$HOST" in a piece of code, leads nowhere.
+    for x in std.bytes.of_str(a) { if !(host_byte(x) || x == ':' || x == '[' || x == ']' || x == '%') { return } }
+    let _ = std.url.parse("http://$a/") catch { std.Malformed { .. } => return }
+    if s.public.len() >= HOSTS_MAX { s.too_many = true; return }
+    if is_private_url("http://$a/") { s.found = short_of(shown); return }
+    s.public.push(a.clone())
+}
+
+priv fn short_of(s: str) -> str { if s.len() > 200 { "${s[..s.floor_char_boundary(200)]}..." } else { s.clone() } }
+
+/// Addresses in running text: after "http:" or "https:", or standing alone where they can be
+/// nothing else, as an IP address or a private name with a port or a path.
+priv fn in_plain(mut s: Search, text: str) needs { http.HostLookup } {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len && !s.over() {
+        let starts = (host_byte(b[i]) || b[i] == ':' || b[i] == '[') && (i == 0 || !(host_byte(b[i - 1]) || b[i - 1] == ':'))
+        if !starts { i += 1; continue }
+        let j = if b[i] == '[' { i + 1 } else { i }
+        let e = j
+        let colons: u64 = 0
+        while e < b.len && (host_byte(b[e]) || b[e] == ':') { if b[e] == ':' { colons += 1 }; e += 1 }
+        let is_path = e < b.len && (b[e] == '/' || b[e] == '\\')
+        if is_path && e > j && b[e - 1] == ':' && std.bytes.eq_ignore_ascii_case(b, j, e - 1, "file") {
+            s.found = short_of("file:${authority_of(std.text.from_utf8_lossy(b[e..std.num.min(e + 200, b.len)]))}")
+            return
+        }
+        if is_path && e > j && b[e - 1] == ':' && ends_with_scheme(b, e - 1) {
+            while e < b.len && (b[e] == '/' || b[e] == '\\') { e += 1 }
+            let a = authority_of(std.text.from_utf8_lossy(b[e..std.num.min(e + 2048, b.len)]))
+            check_host(mut s, "http://$a", a)
+            i = e
+            continue
+        }
+        in_word(mut s, b[j..e], colons, is_path)
+        i = std.num.max(e, i + 1)
+    }
+}
+
+priv fn ends_with_scheme(b: [u8], at: u64) -> bool {
+    for w in ["http", "https", "ws", "wss", "ftp"] { if ends_in(b, at, w) { return true } }
+    false
+}
+
+priv fn ends_in(b: [u8], at: u64, word: str) -> bool {
+    let w: [u8] = word
+    at >= w.len && std.bytes.eq_ignore_ascii_case(b, at - w.len, at, word)
+}
+
+/// A run of letters, digits, dots and colons that could be a host.
+priv fn in_word(mut s: Search, word: [u8], colons: u64, has_path: bool) {
+    if word.len > 300 || word.len < 3 { return }
+    let w = std.text.lower(std.text.trim_matches(std.text.from_utf8_lossy(word), "."))
+    if colons >= 2 {
+        if http.is_private(std.text.trim_matches(w, ".")) && w != "::" { s.found = w }
+        return
+    }
+    let colon = w.find(":") ?? w.len()
+    let name = w[..colon].clone()
+    if !(http.parse_ip(name) is .None) { if http.is_private(name) { s.found = w }; return }
+    let after = if colon < w.len() { w[(colon + 1)..].clone() } else { "" }
+    if after.contains(".") && http.is_private(after) && !(http.parse_ip(after) is .None) { s.found = w; return }
+    let port = colon + 1 < w.len() && w.byte(colon + 1) >= '0' && w.byte(colon + 1) <= '9'
+    if (port || has_path) && (name == "localhost" || ends_privately(name)) { s.found = w }
+}

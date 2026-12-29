@@ -1,0 +1,193 @@
+/// The compound file container of DOC, XLS, PPT and encrypted OOXML: streams kept in chains of
+/// sectors. A damaged chain gives what can be read of it.
+namespace fcb.office
+
+struct CfbEntry { name: str, start: u64, size: u64, stream: bool }
+
+struct Cfb {
+    data: [u8]
+    /// The size of a sector as a power of two.
+    shift: u64
+    mini_shift: u64
+    /// Streams below this size are in the mini stream.
+    cutoff: u64
+    /// The sectors that hold the table of chains.
+    table: Vec<u32> = []
+    mini_table: Vec<u8> = []
+    mini: Vec<u8> = []
+    /// What lies in the root, not in a storage of its own such as an embedded object.
+    root: Vec<CfbEntry> = []
+    limits: fcb.doc.Limits
+    warnings: Vec<str> = []
+}
+
+priv const FREE_FROM: u64 = 0xffff_fffa
+
+priv const CFB_MAGIC: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]
+
+priv fn is_cfb(d: [u8]) -> bool { d.len() >= 512 && std.bytes.eq(d[..8], CFB_MAGIC) }
+
+@inline fn Cfb.place(c: Cfb, sector: u64) -> u64 { (sector + 1) << c.shift }
+
+/// The sector after `s` in its chain.
+fn Cfb.next(c: Cfb, s: u64) -> u64 {
+    let per = (1u64 << c.shift) / 4
+    let i = s / per
+    if i >= c.table.len() { return FREE_FROM }
+    let at = c.place(c.table[i].to_u64()) + (s % per) * 4
+    if at + 4 > c.data.len() { return FREE_FROM }
+    u32_at(c.data, at)
+}
+
+/// The bytes of a chain of sectors, `size` at most.
+fn Cfb.chain(c: Cfb, start: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let len = 1u64 << c.shift
+    let s = start
+    // A chain that visits more sectors than there are goes in circles.
+    let left = c.data.len() >> c.shift
+    while s < FREE_FROM && out.len() < size && left > 0 {
+        // Sectors in a row go in one piece.
+        let n: u64 = 1
+        let after = c.next(s)
+        while after == s + n && out.len() + n * len < size && left > n { n += 1; after = c.next(s + n - 1) }
+        left -= n
+        let a = c.place(s)
+        if a >= c.data.len() { break }
+        let e = std.num.min(std.num.min(a + n * len, a + (size - out.len())), c.data.len())
+        out.push_bytes(c.data[a..e])
+        s = after
+    }
+    out
+}
+
+/// Opens a compound file.
+fn Cfb.open(data: [u8], limits: fcb.doc.Limits) -> Cfb fails { Error } {
+    if !is_cfb(data) { fail malformed("not a compound file") }
+    let shift = u16_at(data, 30)
+    let mini_shift = u16_at(data, 32)
+    if shift < 7 || shift > 16 || mini_shift < 4 || mini_shift > shift { fail malformed("the compound file's header is damaged") }
+    let cutoff = u32_at(data, 56)
+    let c = Cfb { data, shift, mini_shift, cutoff: if cutoff == 0 || cutoff > 65536 { 4096 } else { cutoff }, limits }
+    let most = (data.len() >> shift) + 1
+    for i in 0..109u64 {
+        let s = u32_at(data, 76 + i * 4)
+        if s < FREE_FROM && c.table.len() < most { c.table.push(s.to_u32()) }
+    }
+    let s = u32_at(data, 68)
+    let seen: u64 = 0
+    while s < FREE_FROM && seen < most {
+        seen += 1
+        let a = c.place(s)
+        let n = (1u64 << shift) / 4 - 1
+        if a + (n + 1) * 4 > data.len() { break }
+        for i in 0..n {
+            let f = u32_at(data, a + i * 4)
+            if f < FREE_FROM && c.table.len() < most { c.table.push(f.to_u32()) }
+        }
+        s = u32_at(data, a + n * 4)
+    }
+    let dir = c.chain(u32_at(data, 48), data.len())
+    let count = dir.len() / 128
+    if count == 0 { fail malformed("the compound file has no directory") }
+    let table = c.chain(u32_at(data, 60), data.len())
+    c.mini_table = table
+    let mini = c.chain(u32_at(dir, 116), c.size_at(dir, 0))
+    c.mini = mini
+    // PowerPoint 97 kept what it wrote beside what PowerPoint 95 can read.
+    let inner = c.read_tree(dir, u32_at(dir, 76), "PP97_DUALSTORAGE")
+    if inner != 0 { c.read_tree(dir, inner, "") }
+    // Without a tree, every entry there is.
+    if c.root.len() == 0 { for i in 1..count { c.root.push(c.entry(dir, i)) } }
+    c
+}
+
+/// Reads the tree of entries that hang from `child` into [[Cfb.root]]. Where the content of the
+/// storage called `inner` begins, or 0.
+priv fn Cfb.read_tree(mut c: Cfb, dir: [u8], child: u64, inner: str) -> u64 {
+    let count = dir.len() / 128
+    let seen: Vec<bool> = Vec.filled(count, false)
+    let open: Vec<u64> = [child]
+    let found: u64 = 0
+    c.root.clear()
+    while open.try_pop() is .Some(i) {
+        if i >= count || i == 0 || seen[i] { continue }
+        seen[i] = true
+        open.push(u32_at(dir, i * 128 + 68))
+        open.push(u32_at(dir, i * 128 + 72))
+        let e = c.entry(dir, i)
+        if !e.stream && inner.len() > 0 && same_word(e.name, inner) { let at = u32_at(dir, i * 128 + 76); if at < count { found = at } }
+        c.root.push(e)
+    }
+    found
+}
+
+fn Cfb.size_at(c: Cfb, dir: [u8], i: u64) -> u64 {
+    // In files with short sectors the upper half may hold anything.
+    let n = u32_at(dir, i * 128 + 120)
+    if c.shift == 9 { n } else { std.num.min(u64_at(dir, i * 128 + 120), c.data.len()) }
+}
+
+fn Cfb.entry(c: Cfb, dir: [u8], i: u64) -> CfbEntry {
+    let at = i * 128
+    let n = std.num.min(u16_at(dir, at + 64), 64)
+    let name: str = ""
+    push_utf16(mut name, dir, at, at + (if n >= 2 { n - 2 } else { 0 }))
+    CfbEntry { name, start: u32_at(dir, at + 116), size: c.size_at(dir, i), stream: dir[at + 66] == 2 }
+}
+
+fn Cfb.index(c: Cfb, name: str) -> Option<u64> {
+    for i in 0..c.root.len() { if c.root[i].stream && same_word(c.root[i].name, name) { return .Some(i) } }
+    .None
+}
+
+fn Cfb.has(c: Cfb, name: str) -> bool { c.index(name) is .Some(_) }
+
+/// The bytes of a stream in the root, or `.None`. Cut when the file is.
+fn Cfb.stream(mut c: Cfb, name: str) -> Option<Vec<u8>> fails { Error } {
+    if c.limits.expired() { fail .Late }
+    let .Some(i) = c.index(name) else { return .None }
+    let size = c.root[i].size
+    let out: Vec<u8> = []
+    if size >= c.cutoff { out = c.chain(c.root[i].start, size) }
+    else {
+        let len = 1u64 << c.mini_shift
+        let s = c.root[i].start
+        let left = c.mini.len() >> c.mini_shift
+        while s < FREE_FROM && out.len() < size && left > 0 {
+            left -= 1
+            let a = s << c.mini_shift
+            if a >= c.mini.len() { break }
+            let e = std.num.min(std.num.min(a + len, a + (size - out.len())), c.mini.len())
+            out.push_bytes(c.mini[a..e])
+            s = if s * 4 + 4 <= c.mini_table.len() { u32_at(c.mini_table, s * 4) } else { FREE_FROM }
+        }
+    }
+    if out.len() < size { c.warnings.push("the file is damaged; its end is missing") }
+    .Some(out)
+}
+
+/// Appends the UTF-16 text in `d[a..b]`, little-endian. What is no character becomes U+FFFD.
+priv fn push_utf16(mut out: str, d: [u8], a: u64, b: u64) {
+    let i = a
+    let end = std.num.min(b, d.len())
+    while i + 2 <= end {
+        let c = u16_at(d, i).to_u32()
+        i += 2
+        if c >= 0xd800 && c < 0xdc00 && i + 2 <= end {
+            let l = u16_at(d, i).to_u32()
+            if l >= 0xdc00 && l < 0xe000 {
+                push_scalar(mut out, 0x10000 + ((c - 0xd800) << 10) + (l - 0xdc00))
+                i += 2
+                continue
+            }
+        }
+        push_scalar(mut out, c)
+    }
+}
+
+/// Appends a character by its number, U+FFFD when there is none.
+priv fn push_scalar(mut out: str, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8() & 127); return }
+    out.push_char(std.text.Char(if c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { 0xfffd } else { c }))
+}

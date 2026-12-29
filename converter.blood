@@ -1,0 +1,134 @@
+/// Where documents wait for a conversion, and what becomes of the memory it took.
+namespace fcb
+
+/// Turns documents into Markdown.
+pub shareable service Converter {
+    /// `None` for a kind that no package converts.
+    fn convert(kind: doc.Kind, body: [u8], mime: str, ext: str, limits: doc.Limits) -> Option<doc.Converted>;
+    /// For a program that goes on: gives the memory of conversions back to the system until `close`.
+    fn tidy();
+    fn close();
+}
+
+/// What the C library does with memory that was freed. By default it keeps such memory for each
+/// thread, which adds up to over a gigabyte once 32 of them have read documents.
+@target(os = "linux")
+pub shareable extern service GlibcHeap {
+    fn mallopt(param: i32, value: i32) -> i32 = "mallopt";
+    fn malloc_trim(pad: u64) -> i32 = "malloc_trim";
+}
+
+priv const M_TRIM_THRESHOLD: i32 = -1
+priv const M_MMAP_THRESHOLD: i32 = -3
+priv const HEAP_THRESHOLD: i32 = 4_194_304
+
+/// Before the first thread starts.
+pub fn keep_less() -> bool needs { GlibcHeap } {
+    match std.os.target() {
+        .Linux => GlibcHeap.mallopt(M_MMAP_THRESHOLD, HEAP_THRESHOLD) == 1 && GlibcHeap.mallopt(M_TRIM_THRESHOLD, HEAP_THRESHOLD) == 1,
+        _ => true,
+    }
+}
+
+priv fn give_back() needs { GlibcHeap } {
+    match std.os.target() {
+        .Linux => { let _ = GlibcHeap.malloc_trim(0) }
+        _ => {}
+    }
+}
+
+/// Places for conversions, given out in the order they were asked for.
+pub struct Turns {
+    places: std.sync.Mutex<Waiting>
+    /// Says that there is memory to give back.
+    done: std.sync.Channel<()>
+}
+
+pub struct Waiting {
+    free: u64
+    asked: u64 = 0
+    /// Whoever has waited longest comes first.
+    line: std.Vec<Ticket>
+}
+
+pub linear struct Ticket {
+    number: u64
+    called: std.sync.Shared<std.sync.Latch>
+}
+
+pub fn Turns.of(most: u64) -> Turns {
+    Turns { places: std.sync.Mutex.new(Waiting { free: most, line: std.Vec.new_linear<Ticket>() }), done: std.sync.Channel.new(1) }
+}
+
+pub fn Turns.end(move t: Turns) {
+    let Turns { places, done } = move t
+    let Waiting { line: tickets, .. } = std.sync.Mutex.into_inner(move places)
+    std.Vec.drain_with(move tickets) { move t => t.call() }
+    done.release()
+}
+
+priv fn Ticket.call(move t: Ticket) {
+    let Ticket { called, .. } = move t
+    called.with { l => l.count_down() }
+    called.release()
+}
+
+/// Waits for a place. False when there is none in time.
+pub fn Turns.take(t: Turns, ms: u64) -> bool {
+    let called = std.sync.Shared.new(std.sync.Latch.new(1))
+    defer called.release()
+    let number = t.places.with { mut w =>
+        if w.free > 0 { w.free -= 1; return 0 }
+        w.asked += 1
+        std.Vec.push_linear(mut w.line, Ticket { number: w.asked, called: called.share() })
+        w.asked
+    }
+    if number == 0 { return true }
+    let in_time = called.with { l => l.wait_timeout(std.time.millis(ms.to_i64())) }
+    if in_time { return true }
+    // Too late, unless the call came just now.
+    let gone: Option<Ticket> = t.places.with { mut w =>
+        for i in 0..w.line.len_linear() { if w.line[i].number == number { return .Some(std.Vec.remove(mut w.line, i) catch { std.NotFound {} => return .None }) } }
+        .None
+    }
+    let .Some(mine) = move gone else { return true }
+    mine.call()
+    false
+}
+
+/// Hands a place on to whoever has waited longest.
+pub fn Turns.leave(t: Turns) {
+    let next: Option<Ticket> = t.places.with { mut w =>
+        if w.line.len_linear() == 0 { w.free += 1; return .None }
+        .Some(std.Vec.remove(mut w.line, 0) catch { std.NotFound {} => return .None })
+    }
+    if move next is .Some(n) { n.call() }
+}
+
+/// Converts at most `most` documents at once. The rest wait their turn until their deadline.
+pub layer InTurn(most: u64): Converter needs { GlibcHeap, std.sys.Clock } {
+    let turns: Turns = Turns.of(most)
+    defer Turns.end(move turns)
+
+    fn convert(kind: doc.Kind, body: [u8], mime: str, ext: str, limits: doc.Limits) -> Option<doc.Converted> {
+        if !is_convertible(kind) { return .None }
+        let left = std.num.min(ms_until(limits.deadline_ns), WAIT_MAX_MS)
+        if !turns.take(left) { return .Some(.Refused { reason: .TooSlow, message: "The scrape timed out." }) }
+        defer turns.leave()
+        let got = convert_document(kind, body, mime, ext, limits)
+        let _ = turns.done.try_send(())
+        got
+    }
+    fn tidy() {
+        loop {
+            turns.done.recv() catch { std.sync.ChannelClosed { .. } => return }
+            std.sys.Clock.sleep(std.time.millis(1000))
+            give_back()
+        }
+    }
+    fn close() { turns.done.close() }
+}
+
+priv const WAIT_MAX_MS: u64 = 3_600_000
+
+priv fn is_convertible(kind: doc.Kind) -> bool { kind != doc.Kind.Web }

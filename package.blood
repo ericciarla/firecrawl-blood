@@ -1,14 +1,18 @@
 Package {
     name: "fcb"
-    version: "0.3.3"
+    version: "0.4.0"
     entry: "fcb.main"
+    ffi: Ffi { symbols: ["mallopt", "malloc_trim"] }
     deps: [
+        Dep { name: "fcb.api", source: .Path { path: "pkg/api" }, caps: [] }
+        Dep { name: "fcb.charset", source: .Path { path: "pkg/charset" }, caps: [] }
+        Dep { name: "fcb.doc", source: .Path { path: "pkg/doc" }, caps: [] }
+        Dep { name: "fcb.mcp", source: .Path { path: "pkg/mcp" }, caps: [] }
+        Dep { name: "fcb.office", source: .Path { path: "pkg/office" }, caps: [] }
+        Dep { name: "fcb.pdf", source: .Path { path: "pkg/pdf" }, caps: [] }
+        Dep { name: "fcb.tls12", source: .Path { path: "pkg/tls12" }, caps: [.Fs] }
         Dep { name: "html", source: .Blood, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    ]
-    grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

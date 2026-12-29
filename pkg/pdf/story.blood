@@ -1,0 +1,767 @@
+/// The lines of a whole document, and the paragraphs, headings and lists they form.
+namespace fcb.pdf
+
+/// In `Story.text`, this byte says that the next one holds the style of what follows, plus 64.
+priv const STYLE: u8 = 1
+/// And this one that the next three hold the link of what follows: 1 + its number, or 0 for none.
+priv const LINK: u8 = 2
+
+@overflow(wrap)
+priv fn put_link(mut out: Vec<u8>, link: u32) {
+    out.push(LINK)
+    for sh in 0u32..3 { out.push((64 + (link >> (6 * sh) & 63)).to_u8()) }
+}
+
+/// The link that the bytes at `i` tell of.
+@overflow(wrap)
+priv fn link_at(v: Vec<u8>, i: u64) -> u32 { (at(v, i + 1) & 63).to_u32() | ((at(v, i + 2) & 63).to_u32() << 6) | ((at(v, i + 3) & 63).to_u32() << 12) }
+
+/// How many bytes a note in `Story.text` takes, or 0 where there is text.
+@inline priv fn mark_length(c: u8) -> u64 { if c == STYLE { 2 } else if c == LINK { 4 } else { 0 } }
+
+/// The `turn` of a line of slanted text, which stands after the other text of its page.
+priv const SLANTED_LINE: u8 = 4
+
+priv const BULLET: u8 = 1
+priv const DASH: u8 = 2
+priv const NUMBER: u8 = 3
+
+@derive(Copy)
+priv struct Line {
+    /// Its text lies at `Story.text[text..end]`.
+    text: u32
+    end: u32
+    x0: f32
+    x1: f32
+    y0: f32
+    y1: f32
+    base: f32
+    size: f32
+    /// How wide its first word is, and its first word after a list mark.
+    first: f32
+    /// Where the text after a list mark starts, in the text and on the page.
+    after: u32
+    after_x: f32
+    chars: u32
+    bold: u32
+    italic: u32
+    mono: u32
+    big: u32
+    small: u32
+    digits: u32
+    color: u32
+    page: u32
+    flow: u32
+    /// 1 + the table that stands here, or 0.
+    table: u32
+    /// The list mark it starts with, or 0.
+    mark: u8
+    /// Its last character.
+    last: u32
+    /// Its first character after a list mark.
+    lead: u32
+    /// Whether a wide gap parts its words.
+    split: bool
+    /// Whether it looks like a line of a table of contents: a title, then a page number far to the right.
+    entry: bool
+    gone: bool
+    /// Whether the hyphen it ends with belongs to the word.
+    keeps_hyphen: bool
+    turn: u8
+    /// The heading that the tags of the file say it belongs to, or 0.
+    heading: u32
+}
+
+/// The reach of the lines read in one go.
+@derive(Copy)
+priv struct Flow { x0: f32, x1: f32 }
+
+priv const TEXT: u8 = 0
+priv const HEADING: u8 = 1
+priv const ITEM: u8 = 2
+priv const GRID: u8 = 3
+priv const CAPTION: u8 = 4
+priv const CODE: u8 = 5
+
+/// Lines that belong together: `Story.lines[first..end]`.
+@derive(Copy)
+priv struct Block {
+    first: u32
+    end: u32
+    kind: u8
+    level: u8
+    size: f32
+    chars: u32
+    bold: bool
+    italic: bool
+    caps: bool
+    /// The space above it and below it, in units of its own size; 9 at an edge.
+    above: f32
+    below: f32
+    /// Whether it goes on with the paragraph before it, or stands on the next line of the same block.
+    joins: bool
+    tight: bool
+    color: u32
+}
+
+/// What is known about a page as a whole.
+@derive(Copy)
+priv struct Facts {
+    width: f32 = 0.0
+    height: f32 = 0.0
+    /// Letters and digits, glyphs no one can name, and signs that seldom stand alone.
+    letters: u32 = 0
+    unknown: u32 = 0
+    odd: u32 = 0
+    /// The share of the page that pictures cover, and where the largest comes from.
+    cover: f32 = 0.0
+    scan: u32 = 0
+    /// Shapes with curves.
+    shapes: u32 = 0
+    /// Whether anything on it shows, or may show.
+    painted: bool = false
+    /// Whether what it draws cannot be unpacked.
+    broken: bool = false
+}
+
+priv struct Story {
+    pages: Vec<Facts> = []
+    text: Vec<u8> = []
+    lines: Vec<Line> = []
+    flows: Vec<Flow> = []
+    /// The usual distance between lines for each size, in half points and in order.
+    leadings: Vec<(u32, f32)> = []
+    blocks: Vec<Block> = []
+    /// The level of each heading that the tags name.
+    levels: Vec<u8> = []
+    /// The size of most text.
+    body: f32 = 0.0
+    body_bold: bool = false
+    body_color: u32 = 0
+    /// Whether most of the text is set in letters of one width, as on a typewriter.
+    body_mono: bool = false
+    /// How many pages have slanted text in more directions than are read.
+    scattered: u64 = 0
+}
+
+priv const MAX_LINES: u64 = 6_000_000
+
+/// Adds a page's lines in reading order.
+@overflow(wrap)
+priv fn add_page(mut st: Story, mut l: Layout, s: Sheet, tags: Tags, num: u32, page: u64, turn: u8, mut b: Budget) {
+    let extent = if turn % 2 == 0 { st.pages[page].width } else { st.pages[page].height }
+    let flow_base = st.flows.len().to_u32()
+    for _ in 0..s.flows.to_u64() { st.flows.push(Flow { x0: 1.0e9, x1: -1.0e9 }) }
+    for r in s.rows {
+        if st.lines.len() >= MAX_LINES || !spend(mut b, 64) { return }
+        let first = s.items[s.order[r.first.to_u64()].to_u64()]
+        let line = Line {
+            text: st.text.len().to_u32(), end: 0, x0: first.x0, x1: first.x1, y0: first.y0, y1: first.y1, base: first.base, size: 0.0, first: 0.0,
+            after: 0, after_x: first.x0, chars: 0, bold: 0, italic: 0, mono: 0, big: 0, small: 0, digits: 0, color: 0, page: page.to_u32(),
+            flow: flow_base + r.flow, table: 0, mark: 0, last: 0, lead: 0, split: false, entry: false, gone: false, keeps_hyphen: false, turn, heading: 0,
+        }
+        if first.kind == TABLE {
+            write_table(mut st.text, mut l, s.tables[first.at.to_u64()])
+            line.end = st.text.len().to_u32()
+            line.table = first.at + 1
+            // The text of tables counts less than other text when the size of the body is measured.
+            let (chars, size) = table_type(l, s.tables[first.at.to_u64()])
+            line.size = size
+            line.chars = chars / 2
+            st.lines.push(line)
+            continue
+        }
+        let most: u32 = 0
+        let style: u8 = 0
+        let link: u32 = 0
+        let started = false
+        let head = Lead { first: 0, end: 0, next: -1.0 }
+        // How many of its letters are in the heading noted in `line`.
+        let tagged: u32 = 0
+        for i in r.first.to_u64()..r.end.to_u64() {
+            let item = s.items[s.order[if l.mostly_rtl { r.end.to_u64() - 1 - (i - r.first.to_u64()) } else { i }].to_u64()]
+            let p = l.pieces[item.at.to_u64()]
+            let gap = if l.mostly_rtl { line.x0 - p.x1 } else { p.x0 - line.x1 }
+            line.x0 = f32_min(line.x0, p.x0)
+            line.y0 = f32_min(line.y0, p.y0)
+            line.y1 = f32_max(line.y1, p.y1)
+            if p.chars > most { most = p.chars; line.base = p.base; line.size = p.size; line.color = l.words[p.first.to_u64()].color }
+            if started && gap > 3.0 * p.size { line.split = true }
+            let (from, end) = in_order(mut l, p.first.to_u64(), p.end.to_u64())
+            if !started { head.first = from; head.end = end } else if head.next < 0.0 { head.next = if l.mostly_rtl { extent - p.x1 } else { p.x0 } }
+            write_words(mut st.text, l, from, end, started, mut style, mut link, mut line)
+            if tags.marks.len() > 0 {
+                for w in p.first.to_u64()..p.end.to_u64() {
+                    let id = heading_at(tags, num, l.words[w].mark)
+                    if id == 0 { continue }
+                    if line.heading == 0 { line.heading = id }
+                    if line.heading == id { tagged += l.words[w].end - l.words[w].first }
+                }
+            }
+            started = true
+            line.x1 = f32_max(line.x1, p.x1)
+        }
+        if line.chars == 0 { continue }
+        if tagged * 10 < line.chars * 8 { line.heading = 0 }
+        line.end = st.text.len().to_u32()
+        line.entry = is_entry(line, st.text)
+        // Text that runs from right to left is judged by its mirror image.
+        if l.mostly_rtl { let x = line.x0; line.x0 = extent - line.x1; line.x1 = extent - x; line.after_x = line.x0 }
+        find_mark(l, head, extent, mut line, st.text)
+        let f = st.flows[line.flow.to_u64()]
+        f.x0 = f32_min(f.x0, line.x0)
+        f.x1 = f32_max(f.x1, line.x1)
+        st.flows[line.flow.to_u64()] = f
+        st.lines.push(line)
+    }
+}
+
+/// The usual distance from line to line at each size of text.
+@overflow(wrap)
+priv fn measure_leading(mut st: Story, mut b: Budget) {
+    let gaps: Vec<(u32, f32)> = []
+    for i in 1..st.lines.len() {
+        let p = st.lines[i - 1]
+        let n = st.lines[i]
+        let gap = n.base - p.base
+        if p.page == n.page && p.turn == n.turn && n.turn != SLANTED_LINE && p.table == 0 && n.table == 0 && off(p.size, n.size) < 0.06 * n.size && gap > 0.8 * n.size && gap < 3.2 * n.size { gaps.push(((n.size * 2.0 + 0.5).to_u32(), gap)) }
+    }
+    if !spend(mut b, gaps.len() * 16) { return }
+    gaps.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { order(x.1, y.1) } }
+    let a: u64 = 0
+    while a < gaps.len() {
+        let best: u64 = 0
+        let value: f32 = 0.0
+        let lo = a
+        let i = a
+        while i < gaps.len() && gaps[i].0 == gaps[a].0 {
+            while gaps[i].1 > gaps[lo].1 * 1.05 { lo += 1 }
+            if i - lo + 1 > best { best = i - lo + 1; value = gaps[lo].1 }
+            i += 1
+        }
+        st.leadings.push((gaps[a].0, value))
+        a = i
+    }
+}
+
+/// How far below line `i - 1` the next line of its paragraph should stand.
+@overflow(wrap)
+priv fn leading_at(st: Story, i: u64) -> f32 {
+    let l = st.lines[i]
+    // What the lines around it do counts more than what the document does.
+    let near: [f32; 12] = [0.0; 12]
+    let n: u64 = 0
+    for j in larger(i, 6) - 6..lesser(i + 6, st.lines.len()) {
+        if j == 0 { continue }
+        let p = st.lines[j - 1]
+        let q = st.lines[j]
+        if q.flow != l.flow || p.flow != l.flow || off(q.size, l.size) > 0.06 * l.size || off(p.size, l.size) > 0.06 * l.size { continue }
+        let gap = q.base - p.base
+        if gap > 0.8 * l.size && gap < 3.2 * l.size && n < 12 { near[n] = gap; n += 1 }
+    }
+    let best: f32 = 0.0
+    for a in 0..n {
+        let same: u64 = 0
+        for c in 0..n { if off(near[a], near[c]) < 0.04 * near[a] { same += 1 } }
+        if same >= 3 && (best == 0.0 || near[a] < best) { best = near[a] }
+    }
+    if best > 0.0 { return best }
+    let key = (l.size * 2.0 + 0.5).to_u32()
+    let lo: u64 = 0
+    let hi = st.leadings.len()
+    while lo < hi { let m = (lo + hi) / 2; if st.leadings[m].0 < key { lo = m + 1 } else { hi = m } }
+    if lo < st.leadings.len() && st.leadings[lo].0 == key { return st.leadings[lo].1 }
+    1.25 * l.size
+}
+
+/// Whether a line ends in a page number, after a wide gap or a row of dots.
+@overflow(wrap)
+priv fn is_entry(l: Line, text: Vec<u8>) -> bool {
+    let i = l.end.to_u64()
+    let from = l.text.to_u64()
+    let n: u64 = 0
+    i = before_marks(text, from, i)
+    while i > from && n < 6 && (is_digit(text[i - 1]) || text[i - 1] == 'i' || text[i - 1] == 'v' || text[i - 1] == 'x') { i -= 1; n += 1 }
+    if n == 0 || n > 5 || i == from || l.big + l.small < 3 { return false }
+    i = before_marks(text, from, i)
+    if i == from { return false }
+    if l.split && text[i - 1] == ' ' { return true }
+    let dots: u64 = 0
+    while i > from && (text[i - 1] == '.' || text[i - 1] == ' ' || text[i - 1] == '_') {
+        if text[i - 1] != ' ' { dots += 1 }
+        i = before_marks(text, from, i - 1)
+    }
+    dots >= 4
+}
+
+/// The end of the text before `i` without the notes on style and links that stand there.
+@overflow(wrap)
+priv fn before_marks(text: Vec<u8>, from: u64, i: u64) -> u64 {
+    let e = i
+    loop {
+        if e >= from + 2 && text[e - 2] == STYLE { e -= 2 }
+        else if e >= from + 4 && text[e - 4] == LINK { e -= 4 }
+        else { return e }
+    }
+}
+
+@inline priv fn is_capital(c: u32) -> bool { c >= 'A' && c <= 'Z' || c >= 0xc0 && c <= 0xde && c != 0xd7 || c >= 0x391 && c <= 0x3a9 || c >= 0x400 && c <= 0x42f }
+@inline priv fn is_small(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 0xdf && c <= 0xff && c != 0xf7 || c >= 0x3b1 && c <= 0x3c9 || c >= 0x430 && c <= 0x45f }
+@inline priv fn is_number(c: u32) -> bool { c >= '0' && c <= '9' }
+
+/// Writes words with the spaces between them, and counts what they are made of.
+@overflow(wrap)
+priv fn write_words(mut out: Vec<u8>, l: Layout, from: u64, to: u64, spaced: bool, mut style: u8, mut link: u32, mut line: Line) {
+    let i = from
+    while i < to {
+        let e = i + 1
+        while e < to && l.words[e].glued { e += 1 }
+        // Letters that nothing keeps apart share the style of most of them.
+        let bold: u32 = 0
+        let italic: u32 = 0
+        let mono: u32 = 0
+        let all: u32 = 0
+        for j in i..e {
+            let w = l.words[j]
+            let n = w.end - w.first
+            // The dots that lead to a page number may come from any font.
+            if n > 2 && only_dots(l.letters, w) { line.chars += n; continue }
+            all += n
+            if w.style & BOLD != 0 { bold += n }
+            if w.style & ITALIC != 0 { italic += n }
+            if w.style & MONO != 0 { mono += n }
+        }
+        line.chars += all
+        line.bold += bold
+        line.italic += italic
+        line.mono += mono
+        if line.first == 0.0 { line.first = f32_max(l.words[e - 1].x1 - l.words[i].x0, l.words[i].x1 - l.words[e - 1].x0) }
+        let w0 = l.words[i]
+        // Dots that lead to a page number are one row, however far apart they stand.
+        let leads = e == i + 1 && w0.end == w0.first + 1 && l.letters[w0.first.to_u64()] == '.' && line.last == '.'
+        if (i > from || spaced) && !leads { out.push(' ') }
+        let now: u8 = if all == 0 { style } else { (if bold * 2 > all { BOLD } else { 0 }) | (if italic * 2 > all { ITALIC } else { 0 }) }
+        if now != style { out.push(STYLE); out.push(64 + now); style = now }
+        if w0.link != link {
+            link = w0.link
+            put_link(mut out, link)
+        }
+        for j in i..e {
+            let w = l.words[j]
+            let digits_only = w.raised != 0 && all_digits(l.letters, w) && !is_cents(l, j)
+            for x in w.first.to_u64()..w.end.to_u64() {
+                let c = l.letters[x]
+                // A soft hyphen shows only where it ends a line.
+                if c == 0xad && (x + 1 < l.words[e - 1].end.to_u64() || e < to) { continue }
+                if is_capital(c) { line.big += 1 } else if is_small(c) { line.small += 1 } else if is_number(c) { line.digits += 1 }
+                if line.lead == 0 { line.lead = c }
+                line.last = c
+                if digits_only { c = small_digit(c, w.raised) }
+                put_utf8(mut out, c)
+            }
+        }
+        i = e
+    }
+}
+
+priv fn only_dots(letters: Vec<u32>, w: Word) -> bool {
+    for c in letters[w.first.to_u64()..w.end.to_u64()] { if c != '.' { return false } }
+    true
+}
+
+priv fn all_digits(letters: Vec<u32>, w: Word) -> bool {
+    let any = false
+    for x in w.first.to_u64()..w.end.to_u64() {
+        let c = letters[x]
+        if is_number(c) { any = true } else if c != ',' && c != '-' && c != 0x2013 && c != '+' && c != 0x2212 { return false }
+    }
+    any
+}
+
+/// Whether the word at `i` is the cents of a price: two raised digits after a point that is smaller than the
+/// number before it, or whose currency sign is raised as well. Elsewhere, as in `$24,000.⁴⁶`, they are a note.
+@overflow(wrap)
+priv fn is_cents(l: Layout, i: u64) -> bool {
+    let w = l.words[i]
+    if w.raised != 1 || !w.glued || i == 0 || w.end != w.first + 2 || !is_number(l.letters[w.first.to_u64()]) || !is_number(l.letters[w.end.to_u64() - 1]) { return false }
+    let at = i - 1
+    let point = l.words[at]
+    if point.end == point.first || point.raised != 0 { return false }
+    let c = l.letters[point.end.to_u64() - 1]
+    if c != '.' && c != ',' { return false }
+    if point.end == point.first + 1 {
+        if !point.glued || at == 0 { return false }
+        at -= 1
+        let q = l.words[at]
+        if q.end == q.first || q.raised != 0 || !is_number(l.letters[q.end.to_u64() - 1]) { return false }
+        if point.size < 0.95 * q.size { return true }
+    } else if !is_number(l.letters[point.end.to_u64() - 2]) { return false }
+    if at == 0 || !l.words[at].glued { return false }
+    l.words[at - 1].raised == 1 && is_currency(l, l.words[at - 1])
+}
+
+/// A digit or sign as a superscript or a subscript.
+priv fn small_digit(c: u32, raised: u8) -> u32 {
+    if raised == 1 {
+        if c == '1' { return 0xb9 }
+        if c == '2' || c == '3' { return 0xb0 + (c - '0') }
+        if is_number(c) { return 0x2070 + (c - '0') }
+        if c == '+' { return 0x207a }
+        if c == '-' || c == 0x2212 { return 0x207b }
+        return c
+    }
+    if is_number(c) { return 0x2080 + (c - '0') }
+    if c == '+' { return 0x208a }
+    if c == '-' || c == 0x2212 { return 0x208b }
+    c
+}
+
+/// Adds a character in UTF-8; what cannot stand in text is left out.
+@overflow(wrap)
+priv fn put_utf8(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { if c >= 32 && c != 127 { out.push(c.to_u8()) }; return }
+    if c < 0xa0 || c >= 0xd800 && c < 0xe000 || c > 0x10ffff || c & 0xfffe == 0xfffe { return }
+    if c < 0x800 { out.push((0xc0 | (c >> 6)).to_u8()); out.push((0x80 | (c & 63)).to_u8()); return }
+    if c < 0x10000 { out.push((0xe0 | (c >> 12)).to_u8()) }
+    else { out.push((0xf0 | (c >> 18)).to_u8()); out.push((0x80 | ((c >> 12) & 63)).to_u8()) }
+    if c < 0x10000 { out.push((0x80 | ((c >> 6) & 63)).to_u8()) } else { out.push((0x80 | ((c >> 6) & 63)).to_u8()) }
+    out.push((0x80 | (c & 63)).to_u8())
+}
+
+priv const BULLETS: [u32; 54] = [
+    0x2022, 0x2023, 0x25e6, 0x25cf, 0x25cb, 0x25a0, 0x25a1, 0x25aa, 0x25ab, 0x25c6, 0x25c7, 0x25ba, 0x25b6, 0x27a2, 0x27a4, 0x2713, 0x2714, 0x2756, 0xb7, 0x2043,
+    0x2219, 0x25b8, 0x25b9, 0x2b9a, 0x2794, 0x2192, 0x204c, 0x29bf, 0x25fc, 0x25fb, 0x25fe, 0x25fd, 0x2610, 0x2752, 0x30fb, 0xff65, 0x25b7,
+    0x2751, 0x274d, 0x2b25, 0x2b27, 0x2b29, 0x2b2a, 0x2b24, 0x29eb, 0x26aa, 0x26ab, 0x21e8, 0x1f784, 0x1f786, 0x1f788, 0x1f790, 0x2b1b, 0x2b1c,
+]
+
+priv fn is_bullet(c: u32) -> bool {
+    for x in BULLETS { if x == c { return true } }
+    false
+}
+
+/// Whether a sign says yes or no, so that it must stay in the text it marks.
+priv fn is_tick(c: u32) -> bool { c >= 0x2610 && c <= 0x2612 || c == 0x2713 || c == 0x2714 || c == 0x2717 || c == 0x2718 }
+
+/// The words of the first piece of a line, and where the next piece starts, or -1.
+@derive(Copy)
+priv struct Lead { first: u64, end: u64, next: f32 }
+
+/// Whether a line starts with a bullet or a number, and where its own text starts.
+@overflow(wrap)
+priv fn find_mark(l: Layout, p: Lead, extent: f32, mut line: Line, text: Vec<u8>) {
+    let first = p.first
+    let w = l.words[first]
+    let tick = is_tick(l.letters[w.first.to_u64()])
+    let sure = (is_bullet(l.letters[w.first.to_u64()]) || tick) && l.letters[w.first.to_u64()] != 0xb7 && l.letters[w.first.to_u64()] < 0x2f000
+    if sure && (w.end > w.first + 1 || first + 1 < p.end && l.words[first + 1].glued) {
+        // A bullet with nothing between it and its text.
+        let one = w.end == w.first + 1
+        let i = line.text.to_u64()
+        let end = line.end.to_u64()
+        while i < end && mark_length(text[i]) > 0 { i += mark_length(text[i]) }
+        if i < end { i += 1 }
+        while i < end && text[i] & 0xc0 == 0x80 { i += 1 }
+        if i >= end { return }
+        line.mark = BULLET
+        line.after = if tick { line.text } else { i.to_u32() }
+        line.after_x = if !one { w.x0 + 0.6 * w.size } else if l.mostly_rtl { extent - l.words[first + 1].x1 } else { l.words[first + 1].x0 }
+        line.lead = l.letters[if one { l.words[first + 1].first.to_u64() } else { w.first.to_u64() + 1 }]
+        return
+    }
+    let e = first + 1
+    while e < p.end && l.words[e].glued { e += 1 }
+    let next_x = line.x0
+    if e < p.end { next_x = if l.mostly_rtl { extent - l.words[e].x1 } else { l.words[e].x0 } }
+    else if p.next >= 0.0 { next_x = p.next }
+    else { return }
+    let from = l.words[first].first.to_u64()
+    let to = l.words[e - 1].end.to_u64()
+    let n = to - from
+    let c = l.letters[from]
+    let mark: u8 = 0
+    if n == 1 {
+        if is_bullet(c) || tick || c >= 0xf000 && c < 0xf100 { mark = BULLET }
+        else if c == '-' || c == 0x2013 || c == 0x2014 || c == '*' || c == 0x2212 { mark = DASH }
+    }
+    if mark == 0 && n >= 2 && n <= 6 && is_numbering(l.letters, from, to) { mark = NUMBER }
+    if mark == 0 { return }
+    line.mark = mark
+    line.after_x = next_x
+    // The text after the first space.
+    let i = line.text.to_u64()
+    let end = line.end.to_u64()
+    while i < end && text[i] != ' ' { i += larger(mark_length(text[i]), 1) }
+    line.after = if tick { line.text } else { lesser(i + 1, end).to_u32() }
+    if mark == NUMBER { return }
+    for w in e..p.end { line.lead = l.letters[l.words[w].first.to_u64()]; break }
+}
+
+/// Whether a word numbers a list item: `1.`, `12)`, `(a)`, `iv.`.
+@overflow(wrap)
+priv fn is_numbering(letters: Vec<u32>, from: u64, to: u64) -> bool {
+    let i = from
+    let e = to - 1
+    let close = letters[e]
+    if close != '.' && close != ')' { return false }
+    if letters[i] == '(' { if close != ')' { return false }; i += 1 }
+    let n = e - i
+    if n == 0 || n > 4 { return false }
+    let digits: u64 = 0
+    let roman: u64 = 0
+    for j in i..e {
+        let c = letters[j]
+        if is_number(c) { digits += 1 }
+        let low = c | 32
+        if low == 'i' || low == 'v' || low == 'x' { roman += 1 }
+    }
+    if digits == n { return n <= 3 }
+    if roman == n { return true }
+    n == 1 && (is_small(letters[i]) || is_capital(letters[i]) && close == ')')
+}
+
+/// The size and the look of most of the text.
+@overflow(wrap)
+priv fn measure_body(mut st: Story) {
+    let sizes: Vec<(u32, u32, u32)> = []
+    for l in st.lines {
+        if l.gone || l.chars == 0 || l.turn == SLANTED_LINE { continue }
+        let key = (l.size * 2.0 + 0.5).to_u32()
+        let found = for i in 0..sizes.len() { if sizes[i].0 == key { let x = sizes[i]; sizes[i] = (key, x.1 + l.chars, x.2 + l.bold); break true } } else { false }
+        if !found && sizes.len() < 400 { sizes.push((key, l.chars, l.bold)) }
+    }
+    let best: u32 = 0
+    let usual: f32 = 0.0
+    for x in sizes { if x.1 > best { best = x.1; usual = x.0.to_f32() } }
+    st.body = usual / 2.0
+    // Notes in small type may outweigh the text they belong to.
+    for x in sizes { if x.0.to_f32() == usual && st.body * 2.0 == usual || x.1 * 3 >= best && x.0.to_f32() / 2.0 > st.body && x.0.to_f32() < usual * 1.45 { st.body = x.0.to_f32() / 2.0; st.body_bold = x.2 * 2 > x.1 } }
+    let mono: u64 = 0
+    let all: u64 = 0
+    for l in st.lines { if !l.gone { all += l.chars.to_u64(); mono += l.mono.to_u64() } }
+    st.body_mono = mono * 2 > all
+    let colors: Vec<(u32, u32)> = []
+    for l in st.lines {
+        if off(l.size, st.body) > 0.6 { continue }
+        let found = for i in 0..colors.len() { if colors[i].0 == l.color { colors[i] = (l.color, colors[i].1 + l.chars); break true } } else { false }
+        if !found && colors.len() < 100 { colors.push((l.color, l.chars)) }
+    }
+    best = 0
+    for c in colors { if c.1 > best { best = c.1; st.body_color = c.0 } }
+}
+
+@inline priv fn ends_sentence(c: u32) -> bool { c == '.' || c == '!' || c == '?' || c == ':' || c == ';' || c == 0x3002 || c == 0xff01 || c == 0xff1f || c == 0x201d || c == '"' || c == ')' || c == 0x061f }
+
+/// How far to the right the lines around `i` reach.
+@overflow(wrap)
+priv fn right_edge(st: Story, i: u64) -> f32 {
+    let l = st.lines[i]
+    let x = l.x1
+    let a = i
+    while a > 0 && i - a < 8 {
+        a -= 1
+        let o = st.lines[a]
+        if o.flow != l.flow || o.table != 0 || off(o.size, l.size) > 0.12 * l.size { break }
+        x = f32_max(x, o.x1)
+    }
+    a = i + 1
+    while a < st.lines.len() && a - i < 8 {
+        let o = st.lines[a]
+        if o.flow != l.flow || o.table != 0 || off(o.size, l.size) > 0.12 * l.size { break }
+        x = f32_max(x, o.x1)
+        a += 1
+    }
+    x
+}
+
+priv const GOES_ON: u8 = 0
+priv const NEW_LINE: u8 = 1
+priv const NEW_BLOCK: u8 = 2
+
+/// What line `i` is to the line before it. `start` is the first line of the open block.
+@overflow(wrap)
+priv fn relation(st: Story, start: u64, i: u64) -> u8 {
+    let p = st.lines[i - 1]
+    let n = st.lines[i]
+    if p.table != 0 || n.table != 0 || p.page != n.page || p.turn != n.turn { return NEW_BLOCK }
+    let gap = n.base - p.base
+    let size = f32_max(p.size, n.size)
+    if is_code(st, p) != is_code(st, n) { return NEW_BLOCK }
+    if is_code(st, p) && p.flow == n.flow && gap > 0.2 * size { return if gap < 3.2 * size && off(p.size, n.size) < 0.12 * size { GOES_ON } else { NEW_BLOCK } }
+    if gap <= 0.2 * size || p.x1 < n.x0 || n.x1 < p.x0 { return NEW_BLOCK }
+    // Small capitals at the start of a paragraph may fill its first line.
+    let capitals = p.size < n.size && p.size > 0.65 * n.size && p.big > 6 && p.small * 6 < p.big && !ends_sentence(p.last) && gap < 1.4 * n.size && p.x1 > st.flows[p.flow.to_u64()].x1 - 1.5 * size
+    // A line that begins with a title in small capitals counts as small, though its text goes on in the size of the next line.
+    let titled = p.size < n.size && p.size > 0.65 * n.size && p.small > 0 && is_small(n.lead) && !ends_sentence(p.last) && gap < 1.4 * n.size
+    if off(p.size, n.size) > 0.12 * size && p.chars > 3 && n.chars > 3 && !capitals && !titled { return NEW_BLOCK }
+    if p.heading != n.heading { return NEW_BLOCK }
+    let leading = leading_at(st, i)
+    if n.heading != 0 && gap < 2.6 * size { return GOES_ON }
+    if gap > 1.28 * leading + 0.05 * size && gap > 1.3 * size || gap > 2.6 * size { return NEW_BLOCK }
+    let right = right_edge(st, i - 1)
+    let short = p.x1 + 0.25 * size + n.first < right - 0.15 * size
+    let done = ends_sentence(p.last)
+    if n.mark == BULLET { return NEW_BLOCK }
+    if p.entry { return NEW_LINE }
+    if (p.last == '-' || p.last == 0xad) && is_small(n.lead) && n.mark == 0 && p.chars > 3 { return GOES_ON }
+    if (n.mark == DASH || n.mark == NUMBER) && (short || done || st.lines[start].mark == n.mark && off(st.lines[start].x0, n.x0) < 0.6 * size) { return NEW_BLOCK }
+    let p_bold = p.bold * 10 >= p.chars * 9
+    let n_bold = n.bold * 10 >= n.chars * 9
+    if p_bold && n.bold * 10 < n.chars * 3 && (short || i - start == 1 && p.chars < 60 && n.x0 < p.x0 + 0.5 * size && off(p.x1, right) > size) { return NEW_BLOCK }
+    if n_bold && p.bold * 10 < p.chars * 3 && (short || done) { return NEW_BLOCK }
+    if p_bold && n_bold && p.italic * 10 >= p.chars * 9 != n.italic * 10 >= n.chars * 9 && short { return NEW_BLOCK }
+    if st.lines[start].mark != 0 && n.x0 < st.lines[start].x0 - 0.8 * size {
+        // Only the first line of a numbered paragraph may be indented. The lines after it stand in one place.
+        if i - 1 > start && !short && st.lines[start].mark == NUMBER && off(n.x0, p.x0) < 0.4 * size { return GOES_ON }
+        return if i - 1 == start && !short && !done && st.lines[start].mark == NUMBER && is_small(n.lead) && n.x0 > st.lines[start].x0 - 5.0 * size { GOES_ON } else { NEW_BLOCK }
+    }
+    // Centred lines are short on both sides.
+    let centred = off(p.x0 + p.x1, n.x0 + n.x1) < 1.0 * size && off(p.x0, n.x0) > 0.8 * size
+    if centred { return if p_bold == n_bold { GOES_ON } else { NEW_LINE } }
+    if short { return if done { NEW_BLOCK } else { NEW_LINE } }
+    let step = n.x0 - p.x0
+    let first = st.lines[start]
+    if step > 0.8 * size {
+        // An indent starts a paragraph, unless it is where all lines after the first stand.
+        if first.mark != 0 && i - 1 == start { return GOES_ON }
+        if i + 1 < st.lines.len() {
+            let m = st.lines[i + 1]
+            if m.flow == n.flow && m.base - n.base < 1.3 * leading && off(m.size, n.size) < 0.12 * size {
+                if off(m.x0, n.x0) < 0.4 * size && m.mark == 0 && i - 1 == start { return GOES_ON }
+                // Only the first line of a reference starts at the edge.
+                if i - 1 == start && !done && off(m.x0, p.x0) < 0.4 * size { return GOES_ON }
+                return NEW_BLOCK
+            }
+        }
+        return if done { NEW_BLOCK } else { GOES_ON }
+    }
+    if step < -0.8 * size && i - 1 > start && first.mark == 0 && off(n.x0, first.x0) < 0.6 * size && off(p.x0, st.lines[start + 1].x0) < 0.4 * size && first.x0 < p.x0 - 0.8 * size { return NEW_BLOCK }
+    GOES_ON
+}
+
+/// Whether a line is set as programs are, in a document that is not.
+@inline @overflow(wrap) priv fn is_code(st: Story, l: Line) -> bool { !st.body_mono && l.table == 0 && l.chars > 0 && l.mono * 10 >= l.chars * 9 }
+
+/// Puts the lines together to blocks.
+@overflow(wrap)
+priv fn compose(mut st: Story, mut b: Budget) {
+    let i: u64 = 0
+    let n = st.lines.len()
+    let tight = false
+    while i < n {
+        if st.lines[i].gone { i += 1; continue }
+        let start = i
+        let l = st.lines[i]
+        let k = Block {
+            first: i.to_u32(), end: 0, kind: if l.table != 0 { GRID } else if l.mark != 0 { ITEM } else { TEXT }, level: 0, size: l.size, chars: 0,
+            bold: false, italic: false, caps: false, above: 9.0, below: 9.0, joins: false, tight, color: l.color,
+        }
+        let bold: u32 = 0
+        let italic: u32 = 0
+        let big: u32 = 0
+        let small: u32 = 0
+        let link: u8 = GOES_ON
+        while true {
+            let x = st.lines[i]
+            k.chars += x.chars
+            bold += x.bold
+            italic += x.italic
+            big += x.big
+            small += x.small
+            i += 1
+            if i >= n || !spend(mut b, 32) { link = NEW_BLOCK; break }
+            if st.lines[i].gone { link = NEW_BLOCK; break }
+            link = relation(st, start, i)
+            if link != GOES_ON { break }
+        }
+        tight = link == NEW_LINE
+        k.end = i.to_u32()
+        k.bold = bold * 10 >= k.chars * 9
+        k.italic = italic * 10 >= k.chars * 9
+        k.caps = big >= 3 && small * 12 < big
+        if start > 0 && st.lines[start - 1].page == l.page && st.lines[start - 1].base < l.base { k.above = (l.base - st.lines[start - 1].base) / l.size }
+        if i < n && st.lines[i].page == l.page && st.lines[i].base > st.lines[i - 1].base { k.below = (st.lines[i].base - st.lines[i - 1].base) / l.size }
+        k.joins = carries_on(st, start)
+        if is_code(st, l) && (i - start >= 2 || k.chars >= 12) && reads_as_code(st, start, i) { k.kind = CODE; k.joins = false; tight = false; k.tight = false }
+        st.blocks.push(k)
+    }
+}
+
+/// Whether lines in letters of one width are code or output, and not an address or a phrase set that way.
+@overflow(wrap)
+priv fn reads_as_code(st: Story, from: u64, to: u64) -> bool {
+    if to - from >= 3 { return true }
+    let signs: u64 = 0
+    for i in from..to {
+        let j = st.lines[i].text.to_u64()
+        while j < st.lines[i].end.to_u64() {
+            let c = st.text[j]
+            j += larger(mark_length(c), 1)
+            if c == '@' { return false }
+            if c == '{' || c == '}' || c == ';' || c == '=' || c == '(' || c == '$' || c == '<' || c == '\\' || c == '[' || c == '|' || c == '#' { signs += 1 }
+        }
+        if st.lines[i].small == 0 && signs == 0 { return false }
+    }
+    signs >= 2
+}
+
+/// Whether the block that starts at `i` goes on with the paragraph that ended in another column or on another page.
+@overflow(wrap)
+priv fn carries_on(st: Story, i: u64) -> bool {
+    if st.blocks.len() == 0 { return false }
+    let before = st.blocks[st.blocks.len() - 1]
+    if before.kind == GRID || before.end == 0 { return false }
+    let p = st.lines[before.end.to_u64() - 1]
+    let n = st.lines[i]
+    if p.turn == SLANTED_LINE || n.turn == SLANTED_LINE { return false }
+    if n.table != 0 || n.mark != 0 || p.page == n.page && n.base > p.base && n.x0 < p.x1 && p.x0 < n.x1 && n.base - p.base < 3.0 * n.size { return false }
+    if off(p.size, n.size) > 0.08 * n.size || p.bold * 2 > p.chars != n.bold * 2 > n.chars { return false }
+    if p.last == '-' || p.last == 0xad { return is_small(n.lead) }
+    if ends_sentence(p.last) || p.chars < 12 { return false }
+    is_small(n.lead)
+}
+
+/// Brings the two halves of a paragraph together when a note, a caption or a table stands between
+/// them at the end of a column or a page.
+@overflow(wrap)
+priv fn reunite(mut st: Story, mut b: Budget) {
+    let n = st.blocks.len()
+    if n < 3 || !spend(mut b, n) { return }
+    // For each block, 1 + the block that goes on with it.
+    let next: Vec<u32> = Vec.filled(n, 0)
+    let moved: Vec<bool> = Vec.filled(n, false)
+    let any = false
+    for i in 2..n {
+        let k = st.blocks[i]
+        let l = st.lines[k.first.to_u64()]
+        if k.kind != TEXT || k.joins || k.tight || !is_small(l.lead) || l.turn == SLANTED_LINE { continue }
+        for back in 2..lesser(i, 12) + 1 {
+            // The block right before `i` must be one that can be passed over, and so must the others.
+            let between = st.blocks[i - back + 1]
+            let slanted = st.lines[between.first.to_u64()].turn == SLANTED_LINE
+            if !slanted && between.kind != CAPTION && between.kind != GRID && !(between.kind == TEXT && between.size < 0.95 * k.size) && !(between.kind == ITEM && between.size < 0.95 * k.size) { break }
+            let m = st.blocks[i - back]
+            let p = st.lines[m.end.to_u64() - 1]
+            if m.kind == CAPTION || m.kind == GRID || p.turn == SLANTED_LINE || m.size < 0.95 * k.size { continue }
+            if m.kind != TEXT && m.kind != ITEM || next[i - back] != 0 || p.flow == l.flow || l.page > p.page + 1 { break }
+            let open = if p.last == '-' || p.last == 0xad { true } else { !ends_sentence(p.last) && p.chars >= 12 }
+            if !open || off(m.size, k.size) > 0.05 * k.size || m.bold != k.bold { break }
+            next[i - back] = i.to_u32() + 1
+            moved[i] = true
+            any = true
+            break
+        }
+    }
+    if !any { return }
+    let old = std.mem.take(mut st.blocks)
+    for i in 0..n {
+        if moved[i] { continue }
+        st.blocks.push(old[i])
+        let j = next[i].to_u64()
+        while j != 0 {
+            let k = old[j - 1]
+            k.joins = true
+            st.blocks.push(k)
+            j = next[j - 1].to_u64()
+        }
+    }
+}

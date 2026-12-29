@@ -1,0 +1,1085 @@
+/// From characters to words, and from words to the pieces of lines they stand in.
+namespace fcb.pdf
+
+/// A run of letters with nothing between them, in one style.
+@derive(Copy)
+priv struct Word {
+    x0: f32
+    x1: f32
+    base: f32
+    size: f32
+    /// Where its characters lie in `Layout.letters`.
+    first: u32
+    end: u32
+    style: u8
+    /// 1 above the line, 2 below it, 0 on it.
+    raised: u8
+    /// Nothing separates it from the word before.
+    glued: bool
+    /// SPACE_BEFORE and SPACE_AFTER: whether a space was shown there.
+    spaces: u8
+    font: u32
+    color: u32
+    mark: i32
+    /// 1 + the link it is part of, or 0.
+    link: u32
+}
+
+priv const SPACE_BEFORE: u8 = 1
+priv const SPACE_AFTER: u8 = 2
+
+/// Words next to each other on one line, with no wide gap between them.
+@derive(Copy)
+priv struct Piece {
+    first: u32
+    end: u32
+    x0: f32
+    x1: f32
+    /// The top and the bottom of its letters.
+    y0: f32
+    y1: f32
+    base: f32
+    size: f32
+    chars: u32
+}
+
+/// The text of one page that reads in one direction.
+priv struct Layout {
+    /// A space stands before the first letter and after the last one that is read from the page, so that
+    /// a word without letters, such as a zero-width space, has a place here too.
+    letters: Vec<u32> = [32]
+    words: Vec<Word> = []
+    pieces: Vec<Piece> = []
+    /// Whether some of the text runs from right to left, and whether most of it does.
+    rtl: bool = false
+    mostly_rtl: bool = false
+    /// Whether right-to-left text has the brackets that are seen, not those that were written.
+    faces_back: bool = true
+}
+
+/// A stretch of a run without a wide gap.
+@derive(Copy)
+priv struct Bit {
+    first: u32
+    end: u32
+    x0: f32
+    x1: f32
+    run: u32
+    base: f32
+    size: f32
+    /// Whether a space was shown right before it, and right after it.
+    before: bool = false
+    after: bool = false
+}
+
+/// A gap this wide, in ems, may be what separates columns.
+priv const WIDE_GAP: f32 = 0.85
+
+@inline priv fn f32_max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline priv fn f32_min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline priv fn off(a: f32, b: f32) -> f32 { if a > b { a - b } else { b - a } }
+@inline priv fn order(a: f32, b: f32) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Gathers the runs of one direction into lines.
+@overflow(wrap)
+priv fn lay_out(page: Page, fonts: Vec<Font>, turn: u8, seen_only: bool, mut b: Budget) -> Layout {
+    let out = gather(page, fonts, turn, seen_only, WIDE_GAP, mut b)
+    out.letters.push(32)
+    // The text that a scanner puts behind its picture may have letters narrower than those it stands for.
+    let (gap, pace) = usual_gap(out)
+    if gap > 0.45 { out = gather(page, fonts, turn, seen_only, f32_max(WIDE_GAP, 1.9 * gap), mut b); out.letters.push(32) }
+    join_dots(mut out, mut b)
+    drop_line_numbers(mut out, fonts, mut b)
+    drop_margin_numbers(mut out, fonts, (if turn % 2 == 0 { page.height } else { page.width }).to_f32(), mut b)
+    join_spread(mut out, fonts, mut b)
+    attach_caps(mut out, mut b)
+    // Small letters may have joined two parts of a line that have not joined each other yet.
+    if join_small(mut out, false, mut b) {
+        for _ in 0..3 { if !join_small(mut out, true, mut b) { break } }
+    }
+    part_columns(page, fonts, turn, lines_needed(gap / pace), mut out, mut b)
+    join_numbers(mut out, mut b)
+    find_linked(page, turn, mut out, mut b)
+    turn_words(mut out)
+    out
+}
+
+/// Makes one word of the dots that lead across a line, however far apart they stand, and puts it at the end of the text before it.
+@overflow(wrap)
+priv fn join_dots(mut out: Layout, mut b: Budget) {
+    let dotted: Vec<bool> = []
+    let any = false
+    for i in 0..out.pieces.len() {
+        let p = out.pieces[i]
+        // Words of the piece move up to where the dots before them end.
+        let to = p.first.to_u64()
+        let k = to
+        let end = p.end.to_u64()
+        while k < end {
+            let w = out.words[k]
+            let e = k + 1
+            if is_dot(out, w) { while e < end && is_dot(out, out.words[e]) && out.words[e].first == out.words[e - 1].end { e += 1 } }
+            if e - k >= 3 || is_dot(out, w) && e == end && k == p.first.to_u64() {
+                w.end = out.words[e - 1].end
+                w.x1 = out.words[e - 1].x1
+                out.pieces[i].chars -= lesser(p.chars.to_u64(), e - k).to_u32()
+            } else { e = k + 1 }
+            out.words[to] = w
+            to += 1
+            k = e
+        }
+        out.pieces[i].end = to.to_u32()
+        let last = out.words[to - 1]
+        dotted.push(last.end > last.first && only_dots(out.letters, last))
+        if dotted[i] && to == p.first.to_u64() + 1 { any = true }
+    }
+    if !any || !spend(mut b, out.pieces.len() * 8) { return }
+    let ps = out.pieces.clone()
+    let ids: Vec<u32> = Vec.from_fn(ps.len()) { i => i.to_u32() }
+    ids.sort_by { x, y => { let p = ps[x.to_u64()]; let q = ps[y.to_u64()]; if off(p.base, q.base) > 0.5 { order(p.base, q.base) } else { order(p.x0, q.x0) } } }
+    let gone: Vec<bool> = Vec.filled(ps.len(), false)
+    // The piece that dots may be added to.
+    let host = ps.len()
+    for x in ids {
+        let i = x.to_u64()
+        let p = ps[i]
+        let row = dotted[i] && p.end == p.first + 1
+        if !row || host == ps.len() { host = i; continue }
+        let q = out.pieces[host]
+        let tail = out.words[q.end.to_u64() - 1]
+        if off(p.base, q.base) > 0.12 * p.size || p.x0 < q.x1 - 0.5 || p.x0 - q.x1 > 3.0 * p.size { host = i; continue }
+        let more = out.words[p.first.to_u64()]
+        let joined = Word { first: out.letters.len().to_u32(), end: 0, x1: more.x1, ..more }
+        let count = more.end - more.first
+        if only_dots(out.letters, tail) && tail.end > tail.first {
+            joined.x0 = tail.x0
+            count += tail.end - tail.first
+            for _ in 0..count { out.letters.push('.') }
+            joined.end = out.letters.len().to_u32()
+            out.words[q.end.to_u64() - 1] = joined
+        } else {
+            for _ in 0..count { out.letters.push('.') }
+            joined.end = out.letters.len().to_u32()
+            joined.glued = false
+            let from = out.words.len().to_u32()
+            for w in q.first.to_u64()..q.end.to_u64() { out.words.push(out.words[w]) }
+            out.words.push(joined)
+            out.pieces[host].first = from
+            out.pieces[host].end = out.words.len().to_u32()
+        }
+        out.pieces[host].x1 = p.x1
+        gone[i] = true
+    }
+    let kept: Vec<Piece> = []
+    for i in 0..out.pieces.len() { if !gone[i] { kept.push(out.pieces[i]) } }
+    out.pieces = move kept
+}
+
+@inline @overflow(wrap) priv fn is_dot(l: Layout, w: Word) -> bool { w.end == w.first + 1 && l.letters[w.first.to_u64()] == '.' }
+
+/// Finds the words that lie under a link.
+@overflow(wrap)
+priv fn find_linked(page: Page, turn: u8, mut out: Layout, mut b: Budget) {
+    for a in page.links {
+        if !spend(mut b, out.pieces.len()) { return }
+        let r = turned_area(a, turn, page)
+        for p in out.pieces {
+            let y = p.base - 0.3 * p.size
+            if y < r.y0 || y > r.y1 || p.x1 < r.x0 || p.x0 > r.x1 { continue }
+            for w in p.first.to_u64()..p.end.to_u64() {
+                let x = (out.words[w].x0 + out.words[w].x1) / 2.0
+                if x > r.x0 && x < r.x1 { out.words[w].link = a.link }
+            }
+        }
+    }
+}
+
+priv fn turned_area(a: Area, turn: u8, page: Page) -> Area {
+    let r = turned_rule(Rule { x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1, thick: 0.0 }, turn, page.width.to_f32(), page.height.to_f32())
+    Area { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1, link: a.link }
+}
+
+/// A number that may count the lines between two columns, as in a patent.
+@derive(Copy)
+priv struct Count { word: u32, piece: u32, value: u32, x: f32, y: f32 }
+
+/// Takes out the numbers 5, 10, 15 and so on that stand between two columns and count their lines.
+@overflow(wrap)
+priv fn drop_line_numbers(mut out: Layout, fonts: Vec<Font>, mut b: Budget) {
+    let found: Vec<Count> = []
+    for i in 0..out.pieces.len() {
+        let p = out.pieces[i]
+        for k in p.first.to_u64()..p.end.to_u64() {
+            let w = out.words[k]
+            if w.end - w.first > 2 || w.end == w.first || w.glued || k + 1 < p.end.to_u64() && out.words[k + 1].glued { continue }
+            let value: u32 = 0
+            for c in out.letters[w.first.to_u64()..w.end.to_u64()] { value = if c >= '0' && c <= '9' { value * 10 + c - '0' } else { 1_001 } }
+            if value == 0 || value > 95 || value % 5 != 0 || found.len() >= 400 { continue }
+            found.push(Count { word: k.to_u32(), piece: i.to_u32(), value, x: (w.x0 + w.x1) / 2.0, y: w.base })
+        }
+    }
+    if found.len() < 4 || !spend(mut b, found.len() * 8) { return }
+    found.sort_by { x, y => order(x.y, y.y) }
+    let gone: Vec<Count> = []
+    let i: u64 = 0
+    while i < found.len() && gone.len() == 0 {
+        let first = found[i]
+        i += 1
+        for next in found[i..] {
+            if next.value <= first.value || off(next.x, first.x) > 6.0 { continue }
+            if !spend(mut b, found.len()) { return }
+            // Any two of them give the distance between lines, and that gives the place of all others.
+            let line = (next.y - first.y) / (next.value - first.value).to_f32()
+            if line < 5.0 || line > 40.0 { break }
+            let run: Vec<Count> = [first]
+            for o in found[i..] { if o.value > run[run.len() - 1].value && off(o.x, first.x) < 6.0 && off(o.y, first.y + (o.value - first.value).to_f32() * line) < 0.7 * line { run.push(o) } }
+            if run.len() < 4 { break }
+            let from = first.y - 5.0 * line
+            let to = run[run.len() - 1].y + 5.0 * line
+            let left: u64 = 0
+            let right: u64 = 0
+            for p in out.pieces {
+                if p.base < from || p.base > to || p.chars < 20 { continue }
+                if p.x0 < first.x - 60.0 { left += 1 }
+                if p.x1 > first.x + 60.0 { right += 1 }
+            }
+            if left > 2 * run.len() && right > 2 * run.len() { run.sort_by { x, y => x.word.cmp(y.word) }; gone = move run; break }
+        }
+    }
+    let words: Vec<u32> = []
+    for x in gone { words.push(x.word) }
+    drop_words(mut out, fonts, words)
+}
+
+/// Takes the numbers in the left margin out that count the lines of a page, as in transcripts and manuscripts.
+@overflow(wrap)
+priv fn drop_margin_numbers(mut out: Layout, fonts: Vec<Font>, high: f32, mut b: Budget) {
+    if out.pieces.len() < 10 || !spend(mut b, out.pieces.len() * 12) { return }
+    let edge: f32 = 1.0e9
+    for p in out.pieces { edge = f32_min(edge, p.x0) }
+    let found: Vec<Count> = []
+    for i in 0..out.pieces.len() {
+        let p = out.pieces[i]
+        let w = out.words[p.first.to_u64()]
+        if w.end - w.first > 4 || w.end == w.first || p.x0 > edge + 40.0 || p.end > p.first + 1 && out.words[p.first.to_u64() + 1].glued { continue }
+        let value: u32 = 0
+        for c in out.letters[w.first.to_u64()..w.end.to_u64()] { value = if is_number(c) && value < 100_000 { value * 10 + c - '0' } else { 1_000_000 } }
+        if value < 100_000 { found.push(Count { word: p.first, piece: i.to_u32(), value, x: w.x1, y: w.base }) }
+    }
+    if found.len() < 10 { return }
+    found.sort_by { x, y => order(x.y, y.y) }
+    let run: Vec<Count> = []
+    let step: u32 = 0
+    for x in found {
+        if run.len() == 0 { run.push(x); continue }
+        let last = run[run.len() - 1]
+        if off(x.x, last.x) > 4.0 { continue }
+        let d = x.value.wrapping_sub(last.value)
+        if run.len() == 1 && (d == 1 || d == 5) { step = d; run.push(x); continue }
+        if step == 0 || d != step { if run.len() >= 10 { break }; run.clear(); step = 0; run.push(x); continue }
+        run.push(x)
+    }
+    let n = run.len()
+    if n < 10 || run[n - 1].y - run[0].y < 0.5 * high || run[0].y > 0.3 * high { return }
+    // They count lines, so they are equally far apart.
+    let steps: Vec<f32> = []
+    for i in 1..n { steps.push(run[i].y - run[i - 1].y) }
+    steps.sort_by { x, y => order(x, y) }
+    let usual = steps[steps.len() / 2]
+    let even: u64 = 0
+    for d in steps { if off(d, usual) < 0.06 * usual { even += 1 } }
+    if even * 10 < steps.len() * 9 || !spend(mut b, n * out.pieces.len()) { return }
+    // Beside them there must be running text, not a table or a list.
+    let full: u64 = 0
+    let single: u64 = 0
+    let small: u64 = 0
+    for x in run {
+        let p = out.pieces[x.piece.to_u64()]
+        let count: u64 = 0
+        let next = out.words.len()
+        let x0: f32 = 1.0e9
+        if p.end > p.first + 1 { next = p.first.to_u64() + 1; count = 1; x0 = -1.0e9 }
+        for q in out.pieces { if q.x0 > p.x1 && off(q.base, p.base) < 0.3 * q.size { count += 1; if q.x0 < x0 { x0 = q.x0; next = q.first.to_u64() } } }
+        if count == 0 { continue }
+        full += 1
+        if count == 1 { single += 1 }
+        if is_small(out.letters[out.words[next].first.to_u64()]) { small += 1 }
+    }
+    if small < 2 || small * 10 < n || single * 100 < full * 65 { return }
+    let gone: Vec<u32> = []
+    for x in run { gone.push(x.word) }
+    gone.sort_by { x, y => x.cmp(y) }
+    drop_words(mut out, fonts, gone)
+}
+
+/// Takes the words `gone`, which are in order, out of their pieces.
+@overflow(wrap)
+priv fn drop_words(mut out: Layout, fonts: Vec<Font>, gone: Vec<u32>) {
+    if gone.len() == 0 { return }
+    let old = std.mem.take(mut out.pieces)
+    let at: u64 = 0
+    for p in old {
+        let from = p.first
+        while at < gone.len() && gone[at] < p.end {
+            let w = gone[at]
+            at += 1
+            if w < from { continue }
+            if w > from { add_piece(mut out, fonts, from.to_u64(), w.to_u64()) }
+            from = w + 1
+        }
+        if from == p.first { out.pieces.push(p) } else if from < p.end { add_piece(mut out, fonts, from.to_u64(), p.end.to_u64()) }
+    }
+}
+
+/// Puts together a line whose words were pushed apart, all by the same amount, to fill a column.
+@overflow(wrap)
+priv fn join_spread(mut out: Layout, fonts: Vec<Font>, mut b: Budget) {
+    let n = out.pieces.len()
+    let joins: Vec<(u32, u32)> = []
+    let i: u64 = 0
+    while i + 1 < n {
+        let first = out.pieces[i]
+        let e = i + 1
+        let lo: f32 = 1.0e9
+        let hi: f32 = 0.0
+        let gaps: u64 = 0
+        while e < n {
+            let p = out.pieces[e - 1]
+            let q = out.pieces[e]
+            if q.base != first.base || q.size != first.size || q.first != p.end || q.x0 - p.x1 > 4.0 * p.size { break }
+            // The gaps before this piece and those in it.
+            let least: f32 = q.x0 - p.x1
+            let most: f32 = least
+            for k in q.first.to_u64() + 1..q.end.to_u64() {
+                if out.words[k].glued { continue }
+                let g = out.words[k].x0 - out.words[k - 1].x1
+                least = f32_min(least, g)
+                most = f32_max(most, g)
+            }
+            if e == i + 1 { for k in first.first.to_u64() + 1..first.end.to_u64() {
+                if out.words[k].glued { continue }
+                let g = out.words[k].x0 - out.words[k - 1].x1
+                least = f32_min(least, g)
+                most = f32_max(most, g)
+                gaps += 1
+            } }
+            if f32_max(hi, most) - f32_min(lo, least) > 0.25 * f32_max(hi, most) { break }
+            lo = f32_min(lo, least)
+            hi = f32_max(hi, most)
+            gaps += (q.end - q.first).to_u64()
+            e += 1
+        }
+        if e == i + 1 || gaps < 2 { i += 1; continue }
+        let last = out.pieces[e - 1]
+        if fills_column(out, i, e, first.x0, last.x1, mut b) { joins.push((i.to_u32(), e.to_u32())) }
+        i = e
+    }
+    if joins.len() == 0 { return }
+    let old = std.mem.take(mut out.pieces)
+    let at: u64 = 0
+    for (a, e) in joins {
+        while at < a.to_u64() { out.pieces.push(old[at]); at += 1 }
+        add_piece(mut out, fonts, old[a.to_u64()].first.to_u64(), old[e.to_u64() - 1].end.to_u64())
+        at = e.to_u64()
+    }
+    while at < n { out.pieces.push(old[at]); at += 1 }
+}
+
+/// Puts the large first letter of a chapter or a story in front of the first of the lines beside it.
+@overflow(wrap)
+priv fn attach_caps(mut l: Layout, mut b: Budget) {
+    let n = l.pieces.len()
+    let tried: u64 = 0
+    let gone: Vec<u32> = []
+    for i in 0..n {
+        let p = l.pieces[i]
+        if p.end != p.first + 1 || p.chars != 1 || tried > 100 { continue }
+        let w = l.words[p.first.to_u64()]
+        if !is_capital(l.letters[w.first.to_u64()]) { continue }
+        tried += 1
+        if !spend(mut b, n) { break }
+        let top = p.base - 0.68 * p.size
+        let host = n
+        let beside: u64 = 0
+        for j in 0..n {
+            let q = l.pieces[j]
+            if q.size * 1.7 > p.size || q.chars < 3 || q.x0 - p.x1 < -0.4 * q.size || q.x0 - p.x1 > 1.6 * q.size { continue }
+            if q.base > p.base + 0.3 * q.size || q.base < top { continue }
+            beside += 1
+            if host == n || q.base < l.pieces[host].base { host = j }
+        }
+        if host == n { continue }
+        let q = l.pieces[host]
+        // A letter that only stands taller than its line needs no lines beside it.
+        let level = off(q.base, p.base) < 0.3 * q.size
+        if !level && beside < 2 { continue }
+        for j in 0..n {
+            let o = l.pieces[j]
+            if o.base > q.base && o.base <= p.base + 0.3 * o.size && o.size * 1.7 <= p.size && o.x0 >= p.x1 - 0.4 * o.size && o.x0 - p.x1 <= 1.6 * o.size { l.pieces[j].x0 = p.x0 }
+        }
+        let from = l.words.len()
+        let first = l.words[q.first.to_u64()]
+        l.words.push(Word { x0: w.x0, x1: w.x1, base: first.base, size: first.size, style: first.style, font: first.font, color: first.color, ..w })
+        for k in q.first.to_u64()..q.end.to_u64() { let x = l.words[k]; l.words.push(x) }
+        l.words[from + 1].glued = !stands_alone(l, w, first)
+        l.pieces[host] = Piece { first: from.to_u32(), end: l.words.len().to_u32(), x0: p.x0, chars: q.chars + 1, ..q }
+        gone.push(i.to_u32())
+    }
+    if gone.len() == 0 { return }
+    let kept: Vec<Piece> = []
+    let g: u64 = 0
+    for i in 0..n { if g < gone.len() && gone[g].to_u64() == i { g += 1 } else { kept.push(l.pieces[i]) } }
+    l.pieces = move kept
+}
+
+/// Brings the number of a section, set in the margin or before a wide gap, together with its title.
+@overflow(wrap)
+priv fn join_numbers(mut l: Layout, mut b: Budget) {
+    let n = l.pieces.len()
+    let usual: f32 = -1.0
+    let tried: u64 = 0
+    let gone: Vec<u32> = []
+    // Where numbers such as `2.1` stand: one like `2` in line with them is the number of a section as well.
+    let edges: Vec<f32> = []
+    for p in l.pieces { if p.chars > 2 && p.chars <= 8 && edges.len() < 50 && section_dots(l, p) > 1 && l.words[p.first.to_u64()].style & BOLD != 0 { edges.push(p.x0) } }
+    for i in 0..n {
+        let p = l.pieces[i]
+        if p.chars > 8 || p.end - p.first > 4 || tried > 100 { continue }
+        let first = l.words[p.first.to_u64()]
+        let dots = section_dots(l, p)
+        if dots == 0 { continue }
+        if usual < 0.0 { usual = size_of_most(l) }
+        // In smaller type, a number with a point after it is more likely that of a list.
+        let last = l.words[p.end.to_u64() - 1]
+        let least: f32 = if dots == 1 && l.letters[last.end.to_u64() - 1] == '.' { 1.3 } else { 1.1 }
+        if p.size < least * usual && !(first.style & BOLD != 0 && (dots > 1 || is_near(edges, p.x0))) { continue }
+        tried += 1
+        if !spend(mut b, n) { break }
+        let host = n
+        let after: u64 = 0
+        for j in 0..n {
+            let q = l.pieces[j]
+            if j == i || off(q.base, p.base) > 0.3 * p.size { continue }
+            if q.x0 < p.x1 { if p.x0 - q.x1 < 3.0 * p.size { after = 9 }; continue }
+            after += 1
+            if host == n || q.x0 < l.pieces[host].x0 { host = j }
+        }
+        if after != 1 { continue }
+        let q = l.pieces[host]
+        let head = l.words[q.first.to_u64()]
+        let c = l.letters[head.first.to_u64()]
+        if q.x0 - p.x1 > 7.0 * p.size || q.chars < 3 || off(q.size, p.size) > 0.03 * p.size || off(q.base, p.base) > 0.1 * p.size || head.style & BOLD != first.style & BOLD || head.color != first.color || !is_capital(c) && c < 0x590 { continue }
+        // The entries of a table of contents stay as they are.
+        let listed = for k in q.first.to_u64()..q.end.to_u64() { if trailing_dots(l, l.words[k]) > 0 || k + 2 < q.end.to_u64() && l.letters[l.words[k].first.to_u64()] == '.' && l.letters[l.words[k + 1].first.to_u64()] == '.' { break true } } else { false }
+        if listed { continue }
+        let from = l.words.len()
+        for k in p.first.to_u64()..p.end.to_u64() { let x = l.words[k]; l.words.push(x) }
+        for k in q.first.to_u64()..q.end.to_u64() { let x = l.words[k]; l.words.push(x) }
+        l.words[from + (p.end - p.first).to_u64()].glued = false
+        // Where more lines start at the title than at the number, the number hangs in the margin.
+        let left: u64 = 0
+        let right: u64 = 0
+        for o in l.pieces { if o.chars > 8 { if off(o.x0, p.x0) < 2.0 { left += 1 } else if off(o.x0, q.x0) < 2.0 { right += 1 } } }
+        l.pieces[host] = Piece { first: from.to_u32(), end: l.words.len().to_u32(), chars: q.chars + p.chars, x0: if right > left { q.x0 } else { p.x0 }, ..q }
+        gone.push(i.to_u32())
+    }
+    if gone.len() == 0 { return }
+    let kept: Vec<Piece> = []
+    let g: u64 = 0
+    for i in 0..n { if g < gone.len() && gone[g].to_u64() == i { g += 1 } else { kept.push(l.pieces[i]) } }
+    l.pieces = move kept
+}
+
+/// How many numbers make up the number of a section, as in `2.1`, or 0 when a piece is something else.
+@overflow(wrap)
+priv fn section_dots(l: Layout, p: Piece) -> u32 {
+    let numbers: u32 = 0
+    let digits: u32 = 0
+    for w in p.first.to_u64()..p.end.to_u64() {
+        for j in l.words[w].first.to_u64()..l.words[w].end.to_u64() {
+            let c = l.letters[j]
+            if is_number(c) { if digits == 0 { numbers += 1 }; digits += 1; if digits > 2 { return 0 } }
+            else if c == '.' && digits > 0 { digits = 0 }
+            else { return 0 }
+        }
+    }
+    numbers
+}
+
+/// The size of most of the letters on a page.
+@overflow(wrap)
+priv fn size_of_most(l: Layout) -> f32 {
+    let sizes: Vec<(f32, u32)> = []
+    for p in l.pieces {
+        let found = for i in 0..sizes.len() { if off(sizes[i].0, p.size) < 0.25 { sizes[i] = (sizes[i].0, sizes[i].1 + p.chars); break true } } else { false }
+        if !found && sizes.len() < 60 { sizes.push((p.size, p.chars)) }
+    }
+    let best: (f32, u32) = (0.0, 0)
+    for x in sizes { if x.1 > best.1 { best = x } }
+    best.0
+}
+
+/// Whether a large first letter is a word of its own, as in `A study`: when the page has the
+/// word after it elsewhere, but not the two as one.
+@overflow(wrap)
+priv fn stands_alone(l: Layout, cap: Word, next: Word) -> bool {
+    let c = l.letters[cap.first.to_u64()]
+    if c != 'A' && c != 'I' && c != 'O' && c != 'Y' && c != 'E' && c != 0xc0 && c != 0xc9 { return false }
+    let n = (next.end - next.first).to_u64()
+    let alone = false
+    for w in l.words {
+        if w.glued || w.first == next.first { continue }
+        let m = (w.end - w.first).to_u64()
+        if m == n { if same_letters(l.letters, w.first.to_u64(), next.first.to_u64(), n) { alone = true } }
+        else if m == n + 1 && l.letters[w.first.to_u64()] | 32 == c | 32 { if same_letters(l.letters, w.first.to_u64() + 1, next.first.to_u64(), n) { return false } }
+    }
+    alone
+}
+
+@overflow(wrap)
+priv fn same_letters(v: Vec<u32>, a: u64, z: u64, n: u64) -> bool {
+    for i in 0..n { if v[a + i] != v[z + i] { return false } }
+    true
+}
+
+/// Whether an ordinary line right above or below pieces `from..to` is as wide as they are together.
+@overflow(wrap)
+priv fn fills_column(l: Layout, from: u64, to: u64, x0: f32, x1: f32, mut b: Budget) -> bool {
+    let p = l.pieces[from]
+    for side in 0..2 {
+        for step in 1..40 {
+            if side == 0 && step > from || side == 1 && to + step > l.pieces.len() || !spend(mut b, 1) { break }
+            let q = l.pieces[if side == 0 { from - step } else { to + step - 1 }]
+            if off(q.base, p.base) > 2.2 * p.size { break }
+            if off(q.base, p.base) > 0.6 * p.size && off(q.size, p.size) < 0.1 * p.size && q.end - q.first >= 4 && off(q.x0, x0) < 2.5 * p.size && off(q.x1, x1) < 0.5 * p.size { return true }
+        }
+    }
+    false
+}
+
+/// The usual gap between two words that stand next to each other, and the usual way from one word to the next, in ems.
+@overflow(wrap)
+priv fn usual_gap(l: Layout) -> (f32, f32) {
+    let gaps: Vec<f32> = []
+    let paces: Vec<f32> = []
+    for w in 1..l.words.len() {
+        let u = l.words[w - 1]
+        let v = l.words[w]
+        // Numbers and signs in tables stand further apart than words do.
+        if v.glued || u.base != v.base || u.size <= 0.0 || u.end - u.first < 3 || v.end - v.first < 3 { continue }
+        let g = (v.x0 - u.x1) / u.size
+        if g < 0.0 || g > 2.5 { continue }
+        gaps.push(g)
+        paces.push((v.x0 - u.x0) / u.size)
+    }
+    if gaps.len() < 40 { return (0.28, 2.8) }
+    gaps.sort_by { x, y => order(x, y) }
+    paces.sort_by { x, y => order(x, y) }
+    (gaps[gaps.len() / 2], f32_max(paces[paces.len() / 2], 0.5))
+}
+
+/// How many lines in a row must have a gap in one place before chance cannot be the reason,
+/// when `share` of a line is gaps.
+@overflow(wrap)
+priv fn lines_needed(share: f32) -> u32 {
+    let one = f32_min(share + 0.1, 0.6)
+    let all: f32 = 1.0
+    let n: u32 = 0
+    while all > 0.00001 && n < 30 { all *= one; n += 1 }
+    larger(n.to_u64(), 6).to_u32()
+}
+
+@overflow(wrap)
+priv fn gather(page: Page, fonts: Vec<Font>, turn: u8, seen_only: bool, wide: f32, mut b: Budget) -> Layout {
+    let out = Layout {}
+    let bits: Vec<Bit> = []
+    for i in 0..page.runs.len() {
+        let r = page.runs[i]
+        if r.turn != turn || seen_only && r.style & UNSEEN != 0 || r.end <= r.first { continue }
+        cut_run(page, r, i.to_u32(), wide, mut bits)
+    }
+    if !spend(mut b, bits.len() * 8) { return out }
+    bits.sort_by { x, y => order(x.base, y.base) }
+    let areas: Vec<Area> = []
+    for a in page.links { areas.push(turned_area(a, turn, page)) }
+    let near: Vec<Area> = []
+    let i: u64 = 0
+    let level: Vec<Bit> = []
+    while i < bits.len() {
+        let start = bits[i]
+        level.clear()
+        while i < bits.len() && bits[i].base - start.base <= 0.22 * f32_min(start.size, bits[i].size) + 0.01 { level.push(bits[i]); i += 1 }
+        if level.len() == 0 { level.push(start); i += 1 }
+        level.sort_by { x, y => order(x.x0, y.x0) }
+        if !spend(mut b, level.len() * 8 + areas.len()) { return out }
+        near.clear()
+        let y = start.base - 0.3 * start.size
+        for a in areas { if y >= a.y0 && y <= a.y1 && near.len() < 40 { near.push(a) } }
+        build_pieces(page, fonts, level, near, wide, mut out)
+    }
+    out
+}
+
+/// A strip without words that goes on from line to line.
+@derive(Copy)
+priv struct Strait { lo: f32, hi: f32, y: f32, n: u32, wide: u32, left: u32, right: u32, sure: bool, id: u32 }
+
+/// A gap between two words of a line that may be a strip between columns.
+@derive(Copy)
+priv struct Gap { piece: u32, word: u32, strait: u32 }
+
+/// Cuts lines that run on from one column into the next, because the strip between the columns is narrow.
+@overflow(wrap)
+priv fn part_columns(page: Page, fonts: Vec<Font>, turn: u8, least: u32, mut out: Layout, mut b: Budget) {
+    let ids: Vec<u32> = Vec.from_fn(out.pieces.len()) { i => i.to_u32() }
+    if ids.len() < 3 || !spend(mut b, out.words.len() * 4) { return }
+    let ps = out.pieces.clone()
+    ids.sort_by { x, y => order(ps[x.to_u64()].base, ps[y.to_u64()].base) }
+    let rules: Vec<Rule> = []
+    for r in page.rules {
+        let t = turned_rule(r, turn, page.width.to_f32(), page.height.to_f32())
+        if t.x1 - t.x0 <= 2.0 && t.y1 - t.y0 > 20.0 && rules.len() < 400 { rules.push(t) }
+    }
+    let open: Vec<Strait> = []
+    let done: Vec<Strait> = []
+    let gaps: Vec<Gap> = []
+    let count: u32 = 0
+    for i in ids {
+        let p = ps[i.to_u64()]
+        let size = p.size
+        if !spend(mut b, 8 + open.len() * 2) { return }
+        // Strips that this line crosses, and strips left behind, are at an end.
+        let k: u64 = 0
+        while k < open.len() {
+            let s = open[k]
+            if p.base - s.y > 2.6 * size { done.push(s); open[k] = open[open.len() - 1]; open.truncate(open.len() - 1); continue }
+            k += 1
+        }
+        let met: Vec<u32> = []
+        let chars: u32 = 0
+        for w in p.first.to_u64() + 1..p.end.to_u64() {
+            let u = out.words[w - 1]
+            let v = out.words[w]
+            chars += u.end - u.first
+            let g = v.x0 - u.x1
+            if v.glued || g < 0.3 * size { continue }
+            let ruled = for r in rules { if r.x0 >= u.x1 - 0.5 && r.x1 <= v.x0 + 0.5 && r.y0 <= p.base && r.y1 >= p.base - 0.6 * size { break true } } else { false }
+            let into: u64 = open.len()
+            for k in 0..open.len() {
+                let s = open[k]
+                if f32_min(s.hi, v.x0) - f32_max(s.lo, u.x1) >= 0.25 * size && !met.contains(s.id) { into = k; break }
+            }
+            if into == open.len() {
+                if open.len() >= 200 { continue }
+                open.push(Strait { lo: u.x1, hi: v.x0, y: p.base, n: 0, wide: 0, left: 0, right: 0, sure: false, id: count })
+                count += 1
+            }
+            let s = open[into]
+            // A page that was scanned a little askew lets the strip wander.
+            s.lo = f32_max(s.lo - 0.03 * size, u.x1)
+            s.hi = f32_min(s.hi + 0.03 * size, v.x0)
+            s.y = p.base
+            s.n += 1
+            if g >= 0.45 * size { s.wide += 1 }
+            s.left += chars
+            s.right += p.chars - lesser(p.chars.to_u64(), chars.to_u64()).to_u32()
+            if ruled { s.sure = true }
+            open[into] = s
+            met.push(s.id)
+            gaps.push(Gap { piece: i, word: w.to_u32(), strait: s.id })
+        }
+        k = 0
+        while k < open.len() {
+            let s = open[k]
+            if !met.contains(s.id) && p.x0 < s.lo && p.x1 > s.hi { done.push(s); open[k] = open[open.len() - 1]; open.truncate(open.len() - 1); continue }
+            // A line that ends before the strip, or starts after it, lets it go on.
+            if !met.contains(s.id) && (p.x1 <= s.lo + 0.3 * size || p.x0 >= s.hi - 0.3 * size) { open[k].y = p.base }
+            k += 1
+        }
+    }
+    for s in open { done.push(s) }
+    let good: Vec<bool> = Vec.from_fn(count.to_u64()) { _ => false }
+    let any = false
+    for s in done {
+        if s.sure && s.n >= 2 || s.n >= least && s.wide * 10 >= s.n * 8 && s.left >= s.n * 10 && s.right >= s.n * 10 { good[s.id.to_u64()] = true; any = true }
+    }
+    if !any { return }
+    let cuts: Vec<(u32, u32)> = []
+    for g in gaps { if good[g.strait.to_u64()] { cuts.push((g.piece, g.word)) } }
+    cuts.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    out.pieces.clear()
+    let c: u64 = 0
+    for i in 0..ps.len() {
+        let from = ps[i].first.to_u64()
+        if c >= cuts.len() || cuts[c].0.to_u64() != i { out.pieces.push(ps[i]); continue }
+        while c < cuts.len() && cuts[c].0.to_u64() == i { add_piece(mut out, fonts, from, cuts[c].1.to_u64()); from = cuts[c].1.to_u64(); c += 1 }
+        add_piece(mut out, fonts, from, ps[i].end.to_u64())
+    }
+}
+
+/// Cuts a run where nothing is shown for a while.
+@overflow(wrap)
+priv fn cut_run(page: Page, r: Run, index: u32, wide: f32, mut bits: Vec<Bit>) {
+    let first = r.first.to_u64()
+    let end = r.end.to_u64()
+    let from = first
+    let started = false
+    let space = false
+    let bit = Bit { first: 0, end: 0, x0: 0.0, x1: 0.0, run: index, base: r.base, size: r.size }
+    while from < end {
+        let c = page.chars[from]
+        if c.c == 0 { from += 1; continue }
+        if c.c == 32 { space = true; from += 1; continue }
+        let lo = f32_min(c.from, c.to)
+        let hi = f32_max(c.from, c.to)
+        if started && (lo - bit.x1 > wide * r.size || lo < bit.x0 - r.size) { bit.after = space; bits.push(bit); started = false }
+        if !started { bit.first = from.to_u32(); bit.x0 = lo; bit.x1 = hi; bit.before = space; bit.after = false; started = true }
+        space = false
+        bit.x1 = f32_max(bit.x1, hi)
+        bit.end = (from + 1).to_u32()
+        from += 1
+    }
+    if started { bit.after = space; bits.push(bit) }
+    else if space {
+        // Nothing but a space: a bit without letters.
+        let c = page.chars[first]
+        bits.push(Bit { x0: f32_min(c.from, c.to), x1: f32_min(c.from, c.to), ..bit })
+    }
+}
+
+/// Whether two bits show the same letters in the same place, as shadows and false bold do.
+@overflow(wrap)
+priv fn is_double(page: Page, a: Bit, b: Bit) -> bool {
+    if a.end - a.first != b.end - b.first || off(a.x0, b.x0) > 0.2 * a.size || off(a.x1, b.x1) > 0.2 * a.size { return false }
+    for i in 0..(a.end - a.first).to_u64() { if page.chars[a.first.to_u64() + i].c != page.chars[b.first.to_u64() + i].c { return false } }
+    true
+}
+
+/// How many letters at the start of a bit are drawn already at the end of the one before it: a page
+/// that is printed in tiles shows a letter on the edge of two tiles in both.
+@overflow(wrap)
+priv fn drawn_before(page: Page, a: Bit, b: Bit) -> u32 {
+    if a.end == a.first || b.x0 > a.x1 || off(a.size, b.size) > 0.05 * b.size { return 0 }
+    let near = 0.08 * b.size
+    let j = a.end
+    let steps: u32 = 0
+    while j > a.first && steps < 300 {
+        j -= 1
+        steps += 1
+        let c = page.chars[j.to_u64()]
+        if f32_min(c.from, c.to) < b.x0 - near { return 0 }
+        let k: u32 = 0
+        while j + k < a.end && b.first + k < b.end {
+            let x = page.chars[(j + k).to_u64()]
+            let y = page.chars[(b.first + k).to_u64()]
+            if x.c != y.c || off(x.from, y.from) > near { break }
+            k += 1
+        }
+        // All that is left of the one before must be there again.
+        if k > 0 && (j + k == a.end || b.first + k == b.end) { return k }
+    }
+    0
+}
+
+/// A letter that was put into a line, and where.
+@derive(Copy)
+priv struct Put { c: u32, x: f32, base: f32, size: f32 }
+
+/// Whether one of the last letters is the same in the same place: false bold draws each letter several times.
+@overflow(wrap)
+priv fn was_put(last: Vec<Put>, c: u32, x: f32, end: f32, base: f32, size: f32) -> bool {
+    let near = f32_min(0.08 * size, 0.3 * (end - x))
+    for i in larger(last.len(), 8) - 8..last.len() { let p = last[i]; if p.c == c && off(p.x, x) < near && off(p.base, base) < 0.08 * size && off(p.size, size) < 0.05 * size { return true } }
+    false
+}
+
+/// Turns the bits of one level, sorted from left to right, into words and pieces.
+@overflow(wrap)
+priv fn build_pieces(page: Page, fonts: Vec<Font>, level: Vec<Bit>, links: Vec<Area>, wide: f32, mut out: Layout) {
+    let open = false
+    let last_x: f32 = 0.0
+    let from_word = out.words.len()
+    // Whether a space came after the last bit.
+    let spaces = false
+    let before: u32 = 0
+    // The link under the last character.
+    let under: u32 = 0
+    let last: Vec<Put> = []
+    for i in 0..level.len() {
+        let bit = level[i]
+        if bit.end == bit.first {
+            spaces = true
+            if open { out.words[out.words.len() - 1].spaces |= SPACE_AFTER }
+            continue
+        }
+        if i > 0 && is_double(page, level[i - 1], bit) || i > 1 && is_double(page, level[i - 2], bit) { continue }
+        let twice = if i > 0 { drawn_before(page, level[i - 1], bit) } else { 0 }
+        let from = bit.first
+        bit.first += twice
+        while bit.first < bit.end {
+            let c = page.chars[bit.first.to_u64()]
+            if c.c == 32 { bit.before = true } else if c.c != 0 && !was_put(last, c.c, f32_min(c.from, c.to), f32_max(c.from, c.to), bit.base, bit.size) { break }
+            bit.first += 1
+        }
+        if bit.first >= bit.end { continue }
+        if bit.first > from { let c = page.chars[bit.first.to_u64()]; bit.x0 = f32_min(c.from, c.to) }
+        let run = page.runs[bit.run.to_u64()]
+        let font = fonts[run.font.to_u64()]
+        let size = bit.size
+        if open {
+            let gap = bit.x0 - last_x
+            let w = out.words[out.words.len() - 1]
+            // A large first letter stands beside several lines and belongs to the highest.
+            let large = out.words.len() == from_word + 1 && w.end == w.first + 1 && w.size > 1.7 * size && is_capital(out.letters[w.first.to_u64()])
+            if gap > wide * f32_min(size, level[i - 1].size) || gap < -0.8 * size || large {
+                end_piece(mut out, fonts, from_word)
+                from_word = out.words.len()
+                open = false
+            }
+        }
+        let least = f32_min(f32_max(0.4 * font.space * run.stretch, if font.space > 0.0 { 0.1 } else { 0.12 } * f32_min(run.stretch, 1.0)), 0.13) * size
+        let pitch = letter_spacing(page, bit)
+        if pitch > 0.06 * size { least += pitch }
+        let shown = bit.before || spaces
+        let spaced = !open || shown && bit.x0 - last_x > -0.1 * size
+        spaces = bit.after
+        let fresh = true
+        for j in bit.first.to_u64()..bit.end.to_u64() {
+            let c = page.chars[j]
+            if c.c == 0 { continue }
+            if c.c == 32 { spaced = true; continue }
+            let lo = f32_min(c.from, c.to)
+            let hi = f32_max(c.from, c.to)
+            if was_put(last, c.c, lo, hi, bit.base, size) { continue }
+            last.push(Put { c: c.c, x: lo, base: bit.base, size })
+            if open && lo - last_x > least && !is_mark(c.c) {
+                // Chinese and Japanese put air around figures and Latin words, which is no space.
+                let w = out.words[out.words.len() - 1]
+                if lo - last_x > 0.38 * size || !is_unspaced(c.c) && !(w.end > w.first && is_unspaced(out.letters[w.end.to_u64() - 1])) { spaced = true }
+            }
+            if spaced || !open { before = 0 }
+            // An accent belongs to the word it is drawn over, whatever font it is in.
+            if fresh && before != 0 && is_accent(c.c) && (lo + hi) / 2.0 < last_x { fresh = false }
+            // A link may begin or end within a word.
+            let link = area_at(links, (lo + hi) / 2.0)
+            let edge = link != under && open && ends_link(out.letters[out.letters.len() - 1], c.c, under, link)
+            under = link
+            if spaced || fresh || !open || edge {
+                if spaced || !open || edge || !same_look(out.words[out.words.len() - 1], run) {
+                    out.words.push(Word {
+                        x0: lo, x1: hi, base: run.base, size, first: out.letters.len().to_u32(), end: 0, style: run.style & 7,
+                        raised: 0, glued: open && !spaced, spaces: if shown { SPACE_BEFORE } else { 0 }, font: run.font, color: run.color, mark: run.mark, link: 0,
+                    })
+                }
+                open = true
+                spaced = false
+                shown = false
+                fresh = false
+            }
+            let w = out.words.len() - 1
+            let whole: u32 = 0
+            if before != 0 && (is_accent(c.c) || is_accent(before)) {
+                // An accent is drawn over the letter before it or after it.
+                if is_accent(c.c) && (lo + hi) / 2.0 < last_x + 0.05 * size { whole = with_accent(before, c.c) }
+                else if is_accent(before) && lo < last_x { whole = with_accent(c.c, before) }
+            }
+            if whole != 0 { out.letters[out.letters.len() - 1] = whole; before = whole } else { put_letter(mut out.letters, c.c); before = c.c }
+            out.words[w].end = out.letters.len().to_u32()
+            out.words[w].x1 = f32_max(out.words[w].x1, hi)
+            last_x = if out.words.len() == from_word + 1 && out.words[w].end == out.words[w].first + 1 { hi } else { f32_max(last_x, hi) }
+        }
+        if bit.after && open { out.words[out.words.len() - 1].spaces |= SPACE_AFTER }
+    }
+    if open { end_piece(mut out, fonts, from_word) }
+}
+
+@inline priv fn area_at(links: Vec<Area>, x: f32) -> u32 { for a in links { if x >= a.x0 && x <= a.x1 { return a.link } }; 0 }
+
+/// Whether a link's edge between two characters is one between words too.
+priv fn ends_link(last: u32, next: u32, old: u32, new: u32) -> bool {
+    is_unspaced(last) || is_unspaced(next) || new == 0 && is_outer(next) || old == 0 && is_outer(last)
+}
+
+@inline priv fn same_look(w: Word, r: Run) -> bool { w.style == r.style & 7 && w.mark == r.mark && w.color == r.color && off(w.size, r.size) < 0.1 * r.size && off(w.base, r.base) < 0.1 * r.size }
+
+/// The usual gap between the letters of a stretch that is spaced out, or 0.
+@overflow(wrap)
+priv fn letter_spacing(page: Page, b: Bit) -> f32 {
+    let n = (b.end - b.first).to_u64()
+    if n < 4 { return 0.0 }
+    let gaps: Vec<f32> = []
+    let last: f32 = 0.0
+    let have = false
+    for j in b.first.to_u64()..lesser(b.end.to_u64(), b.first.to_u64() + 200) {
+        let c = page.chars[j]
+        if c.c == 32 || c.c == 0 { have = false; continue }
+        if have { gaps.push(f32_min(c.from, c.to) - last) }
+        last = f32_max(c.from, c.to)
+        have = true
+    }
+    if gaps.len() < 3 { return 0.0 }
+    gaps.sort_by { x, y => order(x, y) }
+    f32_max(gaps[gaps.len() / 5], 0.0)
+}
+
+/// Adds a character, with ligatures and presentation forms taken apart.
+priv fn put_letter(mut letters: Vec<u32>, c: u32) {
+    if c >= 0xfb00 && c <= 0xfb06 {
+        for x in LIGATURES[(c - 0xfb00).to_u64()] { if x != 0 { letters.push(x.to_u32()) } }
+        return
+    }
+    if c == 0x200b || c == 0xfeff || c == 0x200e || c == 0x200f { return }
+    if c >= 0x2000 && c <= 0x200a { letters.push(32); return }
+    letters.push(c)
+}
+priv const LIGATURES: [[u8; 3]; 7] = [b"ff\0", b"fi\0", b"fl\0", b"ffi", b"ffl", b"st\0", b"st\0"]
+
+/// Closes the piece whose words start at `from`.
+priv fn end_piece(mut out: Layout, fonts: Vec<Font>, from: u64) { add_piece(mut out, fonts, from, out.words.len()) }
+
+/// Adds the piece that is made of `words[from..n]`.
+@overflow(wrap)
+priv fn add_piece(mut out: Layout, fonts: Vec<Font>, from: u64, n: u64) {
+    if from >= n { return }
+    let first = out.words[from]
+    let p = Piece { first: from.to_u32(), end: n.to_u32(), x0: first.x0, x1: first.x1, y0: first.base, y1: first.base, base: first.base, size: 0.0, chars: 0 }
+    let most: u32 = 0
+    for i in from..n {
+        let w = out.words[i]
+        let font = fonts[w.font.to_u64()]
+        p.x0 = f32_min(p.x0, w.x0)
+        p.x1 = f32_max(p.x1, w.x1)
+        p.y0 = f32_min(p.y0, w.base - f32_min(font.ascent, 0.95) * w.size)
+        p.y1 = f32_max(p.y1, w.base + f32_min(font.descent, 0.3) * w.size)
+        p.chars += w.end - w.first
+        // The size and the baseline of most of its letters are the piece's own.
+        if w.end - w.first > most { most = w.end - w.first; p.size = w.size; p.base = w.base }
+    }
+    out.pieces.push(p)
+}
+
+/// Puts superscripts, subscripts and stragglers into the lines they belong to. Says whether there were any.
+/// With `over_raised` it joins only parts of a line with such small letters between them.
+@overflow(wrap)
+priv fn join_small(mut out: Layout, over_raised: bool, mut b: Budget) -> bool {
+    let n = out.pieces.len()
+    if n < 2 { return false }
+    let order_by: Vec<u32> = Vec.from_fn(n) { i => i.to_u32() }
+    let ps = out.pieces.clone()
+    order_by.sort_by { x, y => order(ps[x.to_u64()].base, ps[y.to_u64()].base) }
+    // The piece each piece went into, itself to begin with.
+    let into: Vec<u32> = Vec.from_fn(n) { i => i.to_u32() }
+    let any = false
+    for a in 0..n {
+        let i = order_by[a].to_u64()
+        let p = ps[i]
+        let best = n
+        let best_far: f32 = 1.0e9
+        if !spend(mut b, 16) { return false }
+        for side in 0..2 {
+            for step in 1..64 {
+                if side == 0 && step > a || side == 1 && a + step >= n { break }
+                let j = order_by[if side == 0 { a - step } else { a + step }].to_u64()
+                let q = ps[j]
+                if off(q.base, p.base) > 0.75 * f32_max(p.size, q.size) { break }
+                // Only into a line of larger letters, or the longer of two alike.
+                let smaller = p.size < q.size * 0.86
+                let alike = off(p.size, q.size) <= q.size * 0.14 && off(p.base, q.base) < 0.45 * q.size && (p.chars < q.chars || p.chars == q.chars && i > j)
+                // A bullet larger than its line goes into the line.
+                let bullet = p.chars == 1 && q.chars > 3 && p.size > q.size && p.x0 < q.x0 && off(p.base, q.base) < 0.45 * p.size && is_sign(out, p)
+                if !smaller && !alike && !bullet { continue }
+                if over_raised {
+                    let (l, r) = if p.x0 < q.x0 { (p, q) } else { (q, p) }
+                    if !alike || out.words[l.end.to_u64() - 1].raised == 0 && out.words[r.first.to_u64()].raised == 0 { continue }
+                }
+                if smaller && q.chars <= 2 && p.chars > 3 && q.size > 1.3 * p.size && is_sign(out, q) { continue }
+                if smaller && (p.chars > 40 || q.chars == 1 && p.chars > 3 && q.size > 1.7 * p.size) { continue }
+                let gap = if p.x0 >= q.x1 { p.x0 - q.x1 } else if q.x0 >= p.x1 { q.x0 - p.x1 } else { 0.0 }
+                let near = if smaller { 0.35 } else { 0.7 } * q.size
+                // Between two lines, small letters are far more often raised from the lower one than sunk from the upper
+                // one. Parts of one line are only told apart by how near they stand.
+                let same = !smaller && (p.size > 0.95 * q.size || off(p.base, q.base) < 0.25 * q.size)
+                let far = if same { gap } else if p.base > q.base { gap + 2.0 * (p.base - q.base) } else { gap + q.base - p.base }
+                if gap > near || far >= best_far { continue }
+                if gap == 0.0 && !fits_between(out.words, q, p) { continue }
+                best = j
+                best_far = far
+            }
+        }
+        if best < n { into[i] = best.to_u32(); any = true }
+    }
+    if !any { return false }
+    let root: Vec<u32> = []
+    for i in 0..n {
+        let r = i
+        for _ in 0..32 { if into[r].to_u64() == r { break }; r = into[r].to_u64() }
+        root.push(if into[r].to_u64() == r { r.to_u32() } else { i.to_u32() })
+    }
+    let members: Vec<(u32, u32)> = []
+    for i in 0..n { members.push((root[i], i.to_u32())) }
+    members.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    let fresh: Vec<Piece> = []
+    let a: u64 = 0
+    let words: Vec<Word> = []
+    while a < n {
+        let e = a + 1
+        while e < n && members[e].0 == members[a].0 { e += 1 }
+        let host = ps[members[a].0.to_u64()]
+        let p = host
+        if e - a > 1 {
+            words.clear()
+            for m in a..e {
+                let q = ps[members[m].1.to_u64()]
+                p.x0 = f32_min(p.x0, q.x0)
+                p.x1 = f32_max(p.x1, q.x1)
+                if members[m].1 != members[a].0 { p.chars += q.chars }
+                for w in q.first.to_u64()..q.end.to_u64() {
+                    let x = out.words[w]
+                    if x.size < host.size * 0.86 || q.size < host.size * 0.86 {
+                        if x.base < host.base - 0.12 * host.size { x.raised = 1 }
+                        else if x.base > host.base + 0.06 * host.size { x.raised = 2 }
+                    }
+                    words.push(x)
+                }
+            }
+            words.sort_by { x, y => order(x.x0, y.x0) }
+            p.first = out.words.len().to_u32()
+            for i in 0..words.len() {
+                let w = words[i]
+                if i > 0 {
+                    let gap = w.x0 - words[i - 1].x1
+                    if w.raised != words[i - 1].raised || w.base != words[i - 1].base {
+                        let shown = w.spaces & SPACE_BEFORE != 0 || words[i - 1].spaces & SPACE_AFTER != 0
+                        w.glued = gap < if shown { 0.08 } else { 0.16 } * host.size
+                    }
+                }
+                out.words.push(w)
+            }
+            p.end = out.words.len().to_u32()
+        }
+        fresh.push(p)
+        a = e
+    }
+    out.pieces = move fresh
+    true
+}
+
+/// Whether a piece starts with a sign, not a letter or a figure.
+@overflow(wrap)
+priv fn is_sign(l: Layout, p: Piece) -> bool {
+    let w = l.words[p.first.to_u64()]
+    if w.end == w.first { return false }
+    let c = l.letters[w.first.to_u64()]
+    !is_ltr(c) && !is_rtl(c) && !is_digit_sign(c) && !(c >= 0x3041 && c < 0x30fb) && !(c >= 0x3400 && c < 0xd800)
+}
+
+/// Whether `p` lies in a gap between the words of `q`, and not over them.
+@overflow(wrap)
+priv fn fits_between(words: Vec<Word>, q: Piece, p: Piece) -> bool {
+    let covered: f32 = 0.0
+    for i in q.first.to_u64()..q.end.to_u64() {
+        let w = words[i]
+        covered += f32_max(0.0, f32_min(w.x1, p.x1) - f32_max(w.x0, p.x0))
+    }
+    covered <= 0.3 * (p.x1 - p.x0)
+}

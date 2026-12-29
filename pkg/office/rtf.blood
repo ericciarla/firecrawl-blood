@@ -1,0 +1,907 @@
+/// RTF, read in one pass: groups, control words and text, with the tables of fonts, styles and
+/// lists taken where they stand, which is before the text that uses them.
+namespace fcb.office
+
+@derive(Copy, Eq)
+priv enum Lexeme { Open, Close, Word, Symbol, Hex, Text, Bin, End }
+
+/// The words that mean something here. Many words that do the same share a name.
+@derive(Copy, Eq)
+priv enum Rw {
+    Other
+    // Text
+    Unicode, UnicodeSkip, Font, Bold, Italic, Strike, Plain, Style, Par, Pard, Line, Tab, Char, Deleted
+    // Tables
+    InTable, Depth, RowStart, RowHeader, MergeFirst, MergeNext, MergeTop, MergeBelow, CellEnd, Cell, NestCell, Row, NestRow
+    // Lists
+    Outline, ListLevel, ListNumber, ListText, Legacy
+    // Things in the text
+    Field, FieldCode, FieldResult, Footnote, Endnote, Bookmark, Shown, Picture, PictureKind, PictureOther, Math, MathPicture, Element, Default, Checked
+    Either, EitherUnicode, PropName, PropValue
+    // Groups that don't show: for good, or unless a word inside says so
+    Dead, Quiet
+    // The front of the file
+    CodePage, OldSet, DefaultFont, Fonts, Charset, FontPage, Styles, BasedOn, Lists, List, ListId, LevelStart, LevelKind, LevelFrom
+    LevelText, LevelNumbers, LevelLegal, Overrides, Override, OverrideLevel
+    // Facts
+    Info, Fact, Time, Year, Month, Day, Hour, Minute, Count
+}
+
+priv const RTF_WORDS: [(str, Rw, u32); 165] = [
+    ("u", .Unicode, 0), ("uc", .UnicodeSkip, 0), ("f", .Font, 0), ("b", .Bold, 0), ("i", .Italic, 0), ("strike", .Strike, 0)
+    ("striked", .Strike, 0), ("plain", .Plain, 0), ("s", .Style, 0), ("par", .Par, 0), ("sect", .Par, 0), ("pard", .Pard, 0)
+    ("line", .Line, 0), ("lbr", .Line, 0), ("page", .Line, 0), ("column", .Line, 0), ("tab", .Char, 0x20), ("deleted", .Deleted, 0)
+    ("emdash", .Char, 0x2014), ("endash", .Char, 0x2013), ("lquote", .Char, 0x2018), ("rquote", .Char, 0x2019)
+    ("ldblquote", .Char, 0x201c), ("rdblquote", .Char, 0x201d), ("bullet", .Char, 0x2022), ("enspace", .Char, 0x20)
+    ("emspace", .Char, 0x20), ("qmspace", .Char, 0x20)
+    ("intbl", .InTable, 0), ("itap", .Depth, 0), ("trowd", .RowStart, 0), ("trhdr", .RowHeader, 0), ("clmgf", .MergeFirst, 0)
+    ("clmrg", .MergeNext, 0), ("clvmgf", .MergeTop, 0), ("clvmrg", .MergeBelow, 0), ("cellx", .CellEnd, 0), ("cell", .Cell, 0)
+    ("nestcell", .NestCell, 0), ("row", .Row, 0), ("nestrow", .NestRow, 0), ("nesttableprops", .Shown, 0)
+    ("outlinelevel", .Outline, 0), ("ilvl", .ListLevel, 0), ("ls", .ListNumber, 0), ("listtext", .ListText, 0), ("pntext", .ListText, 0)
+    ("pnlvlblt", .Legacy, 0), ("pnlvlbody", .Legacy, 1), ("pndec", .Legacy, 1), ("pnlcltr", .Legacy, 2), ("pnucltr", .Legacy, 3)
+    ("pnlcrm", .Legacy, 4), ("pnucrm", .Legacy, 5)
+    ("field", .Field, 0), ("fldinst", .FieldCode, 0), ("fldrslt", .FieldResult, 0), ("footnote", .Footnote, 0), ("ftnalt", .Endnote, 0)
+    ("bkmkstart", .Bookmark, 0), ("shppict", .Shown, 0), ("shptxt", .Shown, 0), ("result", .Shown, 0), ("pict", .Picture, 0)
+    ("pngblip", .PictureKind, 0), ("jpegblip", .PictureKind, 0), ("emfblip", .PictureKind, 0), ("wmetafile", .PictureKind, 0)
+    ("macpict", .PictureOther, 0), ("dibitmap", .PictureOther, 0), ("wbitmap", .PictureOther, 0), ("mmath", .Math, 0)
+    ("mmathPict", .MathPicture, 0), ("ffdefres", .Default, 0), ("ffres", .Checked, 0), ("pnseclvl", .Dead, 0), ("upr", .Either, 0), ("ud", .EitherUnicode, 0), ("sn", .PropName, 0), ("sv", .PropValue, 0)
+    ("header", .Dead, 0), ("footer", .Dead, 0), ("headerl", .Dead, 0), ("headerr", .Dead, 0), ("headerf", .Dead, 0)
+    ("footerl", .Dead, 0), ("footerr", .Dead, 0), ("footerf", .Dead, 0), ("ftnsep", .Dead, 0), ("ftnsepc", .Dead, 0)
+    ("aftnsep", .Dead, 0), ("aftnsepc", .Dead, 0), ("nonshppict", .Dead, 0), ("annotation", .Dead, 0), ("atnid", .Dead, 0)
+    ("atnauthor", .Dead, 0), ("colortbl", .Dead, 0), ("xmlnstbl", .Dead, 0), ("themedata", .Dead, 0), ("colorschememapping", .Dead, 0)
+    ("datastore", .Dead, 0), ("latentstyles", .Dead, 0), ("rsidtbl", .Dead, 0), ("generator", .Dead, 0), ("filetbl", .Dead, 0)
+    ("revtbl", .Dead, 0), ("datafield", .Dead, 0), ("bkmkend", .Dead, 0), ("template", .Dead, 0), ("defchp", .Dead, 0)
+    ("defpap", .Dead, 0), ("panose", .Dead, 0), ("falt", .Dead, 0), ("blipuid", .Dead, 0), ("wgrffmtfilter", .Dead, 0)
+    ("pgdsctbl", .Dead, 0), ("docvar", .Dead, 0), ("userprops", .Dead, 0), ("background", .Dead, 0), ("pgptbl", .Dead, 0)
+    ("object", .Quiet, 0), ("objdata", .Quiet, 0), ("sp", .Quiet, 0), ("shpinst", .Quiet, 0)
+    ("ansicpg", .CodePage, 0), ("mac", .OldSet, 10000), ("pc", .OldSet, 437), ("pca", .OldSet, 850), ("deff", .DefaultFont, 0)
+    ("fonttbl", .Fonts, 0), ("fcharset", .Charset, 0), ("cpg", .FontPage, 0), ("stylesheet", .Styles, 0), ("sbasedon", .BasedOn, 0)
+    ("listtable", .Lists, 0), ("list", .List, 0), ("listid", .ListId, 0), ("listlevel", .LevelStart, 0), ("levelnfc", .LevelKind, 0)
+    ("levelnfcn", .LevelKind, 0), ("levelstartat", .LevelFrom, 0), ("leveltext", .LevelText, 0), ("levelnumbers", .LevelNumbers, 0)
+    ("levellegal", .LevelLegal, 0), ("listoverridetable", .Overrides, 0), ("listoverride", .Override, 0), ("lfolevel", .OverrideLevel, 0)
+    ("info", .Info, 0), ("title", .Fact, 1), ("author", .Fact, 2), ("operator", .Fact, 3), ("subject", .Fact, 4), ("doccomm", .Fact, 5)
+    ("keywords", .Fact, 6), ("category", .Fact, 7), ("company", .Fact, 8), ("creatim", .Time, 1), ("revtim", .Time, 2), ("yr", .Year, 0)
+    ("mo", .Month, 0), ("dy", .Day, 0), ("hr", .Hour, 0), ("min", .Minute, 0), ("nofpages", .Count, 1), ("nofwords", .Count, 2)
+]
+priv const RTF_FACTS: [str; 9] = ["", "title", "author", "lastModifiedBy", "subject", "description", "keywords", "category", "company"]
+
+/// Formula elements, whose words are these names after an `m`.
+priv const RTF_MATH: [str; 124] = [
+    "acc", "accPr", "aln", "alnScr", "argPr", "argSz", "bar", "barPr", "baseJc", "begChr", "borderBox", "borderBoxPr", "box", "boxPr", "brk"
+    "brkBin", "brkBinSub", "cGp", "cGpRule", "chr", "count", "cSp", "ctrlPr", "d", "defJc", "deg", "degHide", "den", "diff", "dispDef", "dPr", "e"
+    "endChr", "eqArr", "eqArrPr", "f", "fName", "fPr", "func", "funcPr", "groupChr", "groupChrPr", "grow", "hideBot", "hideLeft", "hideRight"
+    "hideTop", "interSp", "intLim", "intraSp", "jc", "lim", "limLoc", "limLow", "limLowPr", "limUpp", "limUppPr", "lit", "lMargin", "m", "mathFont"
+    "mathPr", "maxDist", "mc", "mcJc", "mcPr", "mcs", "mPr", "mr", "nary", "naryLim", "naryPr", "noBreak", "nor", "num", "objDist", "oMath"
+    "oMathPara", "oMathParaPr", "opEmu", "phant", "phantPr", "plcHide", "pos", "postSp", "preSp", "r", "rad", "radPr", "rMargin", "rPr", "rSp"
+    "rSpRule", "scr", "sepChr", "show", "shp", "smallFrac", "sPre", "sPrePr", "sSub", "sSubPr", "sSubSup", "sSubSupPr", "sSup", "sSupPr"
+    "strikeBLTR", "strikeH", "strikeTLBR", "strikeV", "sty", "sub", "subHide", "sup", "supHide", "t", "transp", "type", "vertJc", "wrapIndent"
+    "wrapRight", "zeroAsc", "zeroDesc", "zeroWid"
+]
+
+/// Where in the file the reader is, and what the last token was.
+struct Lex {
+    d: [u8]
+    i: u64
+    /// The text of a word or a run of text.
+    a: u64
+    b: u64
+    /// The number after a word.
+    num: i64
+    has: bool
+    /// The character of a symbol or a byte written in hex.
+    byte: u8
+    /// A table from a word's hash to its place in [[RTF_WORDS]] and then [[RTF_MATH]], plus one.
+    slots: Vec<u16>
+}
+
+priv fn lex(d: [u8]) -> Lex {
+    let slots: Vec<u16> = Vec.filled(1024, 0)
+    for i in 0..(RTF_WORDS.len() + RTF_MATH.len()) {
+        let k = (if i < RTF_WORDS.len() { hash_from(FNV, RTF_WORDS[i].0) } else { hash_from(hash_from(FNV, "m"), RTF_MATH[i - RTF_WORDS.len()]) }) & 1023
+        while slots[k] != 0 { k = (k + 1) & 1023 }
+        slots[k] = (i + 1).to_u16()
+    }
+    Lex { d, i: 0, a: 0, b: 0, num: 0, has: false, byte: 0, slots }
+}
+
+fn Lex.next(mut x: Lex) -> Lexeme {
+    let d = x.d
+    let n = d.len()
+    while x.i < n {
+        let c = d[x.i]
+        x.i += 1
+        if c == '{' { return .Open }
+        if c == '}' { return .Close }
+        if c == '\\' { return x.control() }
+        if c == '\r' || c == '\n' || c == 0 { continue }
+        x.a = x.i - 1
+        let i = x.i
+        while i < n && !(d[i] == '\\' || d[i] == '{' || d[i] == '}' || d[i] == '\n' || d[i] == '\r' || d[i] == 0) { i += 1 }
+        x.i = i
+        x.b = i
+        return .Text
+    }
+    .End
+}
+
+fn Lex.control(mut x: Lex) -> Lexeme {
+    let d = x.d
+    let n = d.len()
+    if x.i >= n { return .End }
+    let c = d[x.i]
+    let i = x.i
+    while i < n && is_letter(d[i]) { i += 1 }
+    if i == x.i {
+        x.i += 1
+        x.byte = c
+        if c != '\'' { return .Symbol }
+        if x.i + 2 > n { x.i = n; return .End }
+        let hi = nibble(d[x.i])
+        let lo = nibble(d[x.i + 1])
+        if hi > 15 || lo > 15 { x.a = x.i - 1; x.b = x.i; return .Text }
+        x.byte = hi * 16 + lo
+        x.i += 2
+        return .Hex
+    }
+    x.a = x.i
+    x.b = i
+    let minus = i < n && d[i] == '-'
+    let k: u64 = if minus { i + 1 } else { i }
+    let v: i64 = 0
+    x.has = k < n && is_digit(d[k])
+    if x.has {
+        while k < n && is_digit(d[k]) { if v < 0x1_0000_0000 { v = v * 10 + (d[k] - '0').to_i64() }; k += 1 }
+        i = k
+    }
+    x.num = std.num.clamp(if minus { -v } else { v }, -2_147_483_648, 2_147_483_647)
+    // One space after a word belongs to it.
+    if i < n && d[i] == ' ' { i += 1 }
+    x.i = i
+    if x.b - x.a == 3 && std.bytes.eq(d[x.a..x.b], b"bin") {
+        x.i = std.num.min(n, i + std.num.max(if x.has { x.num } else { 0 }, 0).to_u64())
+        return .Bin
+    }
+    .Word
+}
+
+/// Which word this is, with the number that goes with its name.
+fn Lex.word(x: Lex) -> (Rw, u32) {
+    let w = x.d[x.a..x.b]
+    let k = hash_from(FNV, w) & 1023
+    while x.slots[k] != 0 {
+        let i = x.slots[k].to_u64() - 1
+        if i >= RTF_WORDS.len() {
+            if std.bytes.eq(RTF_MATH[i - RTF_WORDS.len()], w[1..]) && w[0] == 'm' { return (.Element, 0) }
+        }
+        else if std.bytes.eq(RTF_WORDS[i].0, w) { return (RTF_WORDS[i].1, RTF_WORDS[i].2) }
+        k = (k + 1) & 1023
+    }
+    (.Other, 0)
+}
+
+/// The value of a hex digit, or 255.
+priv fn nibble(c: u8) -> u8 {
+    if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+}
+
+/// Whether a property word such as `\b` switches on.
+fn Lex.on(x: Lex) -> bool { !x.has || x.num != 0 }
+
+@derive(Copy, Eq)
+priv enum Take { Nothing, Label, Code, Name, Picture, Prop, Alt, Formula }
+
+/// What a group inherits and gives back at its end.
+@derive(Copy)
+struct RtfState {
+    style: u8 = 0
+    /// The emphasis that the paragraph's style itself has.
+    base: u8 = 0
+    font: i64 = -1
+    skip: u64 = 1
+    in_table: bool = false
+    depth: u64 = 1
+    level: u64 = 0
+    list: Option<i64> = .None
+    heading: u8 = 0
+    styled: Styled = .None
+    quiet: bool = false
+    dead: bool = false
+    deleted: bool = false
+    take: Take = .Nothing
+    note: bool = false
+    /// In `\upr`, 1 for the group itself and 2 for the versions of the text in it.
+    either: u8 = 0
+}
+
+struct RtfStyle { look: Emphasis = Emphasis {}, heading: u8 = 0, styled: Styled = .None, base: Option<i64> = .None, done: bool = false }
+
+/// Something open since the group at `depth`, with where the line was then.
+struct RtfField {
+    depth: u64
+    start: u64
+    code: str = ""
+    /// A check box's state: 0 none, 1 off, 2 on.
+    check: u8 = 0
+}
+
+struct RtfTable {
+    rows: Vec<EdgeRow> = []
+    /// What the row's cells are like, and the next one's description.
+    props: Vec<CellProp> = []
+    at: u64 = 0
+    prop: CellProp = CellProp {}
+    header: bool = false
+    cells: Vec<EdgeCell> = []
+    /// The cell being read.
+    blocks: Vec<Block> = []
+    runs: Runs = Runs {}
+}
+
+/// A formula being read, as the elements that OOXML would have.
+struct RtfMath {
+    x: Xml
+    /// The elements open, with the depth of each one's group. The first is the formula itself.
+    open: Vec<(u64, u32)>
+    /// The depth of a group that has not said yet which element it is.
+    fresh: u64 = 0
+    depth: u64
+}
+
+priv const MAX_RTF_DEPTH: u64 = 10_000
+
+struct Rtf {
+    x: Lex
+    limits: fcb.doc.Limits
+    st: RtfState = RtfState {}
+    stack: Vec<RtfState> = []
+    /// Groups open past [[MAX_RTF_DEPTH]].
+    beyond: u64 = 0
+    page: u64 = 1252
+    default_font: i64 = -1
+    fonts: std.BTreeMap<i64, u64>
+    styles: std.BTreeMap<i64, RtfStyle>
+    /// Lists by the number that paragraphs use, and the definitions they come from.
+    lists: std.BTreeMap<i64, u64>
+    numbers: Vec<Numbers> = []
+    bases: std.BTreeMap<i64, u64>
+    levels: Vec<Vec<Level>> = []
+    legacy: Option<Marker> = .None
+    legacy_numbers: Numbers
+    /// Bytes to decode together, characters still to leave out, and half of a pair.
+    pending: std.bytes.Bytes
+    skip: u64 = 0
+    high: u32 = 0
+    line: Vec<Inline> = []
+    /// Text up to here belongs to something that is open, so nothing is joined to it.
+    fence: u64 = 0
+    blocks: Vec<Block> = []
+    runs: Runs = Runs {}
+    tables: Vec<RtfTable> = []
+    spent: u64 = 0
+    fields: Vec<RtfField> = []
+    notes: Vec<(u64, u64)> = []
+    done_notes: Vec<Note> = []
+    name: str = ""
+    label: Option<str> = .None
+    /// The depth of a picture's group, or 0, what kind it is, whether it has data, and what describes it.
+    picture: u64 = 0
+    picture_known: bool = false
+    picture_data: bool = false
+    prop: str = ""
+    alt: str = ""
+    math: Option<RtfMath> = .None
+    /// The paragraph has a formula that stands on its own line.
+    display: bool = false
+}
+
+/// Reads an RTF document. The second value says what is missing.
+priv fn rtf(d: [u8], limits: fcb.doc.Limits, mut facts: Facts) -> (Doc, Vec<str>) fails { Error } {
+    let at = std.num.min(find_seq(d, 0, b"{"), d.len())
+    let r = Rtf {
+        x: lex(d[at..]), limits, fonts: std.BTreeMap.new(), styles: std.BTreeMap.new(), lists: std.BTreeMap.new()
+        bases: std.BTreeMap.new(), pending: std.bytes.Bytes.new(), legacy_numbers: plain_numbers()
+    }
+    let warnings: Vec<str> = []
+    let n: u64 = 0
+    loop {
+        n += 1
+        if (n & 4095) == 0 && limits.expired() { fail .Late }
+        match r.x.next() {
+            .Open => r.open(),
+            .Close => r.close(),
+            .Word => r.word(mut facts)?,
+            .Symbol => r.symbol()?,
+            .Hex => r.byte(),
+            .Text => r.text(),
+            .Bin => { if r.st.take == Take.Picture && r.stack.len() == r.picture { r.picture_data = true } },
+            .End => break,
+        }
+    }
+    if r.stack.len() + r.beyond > 0 { warnings.push("The file ends in the middle, so what follows is missing.") }
+    r.finish()?
+    (Doc { blocks: std.mem.replace(mut r.blocks, []), notes: std.mem.replace(mut r.done_notes, []) }, warnings)
+}
+
+priv fn plain_numbers() -> Numbers {
+    let v: Vec<Level> = []
+    for _ in 0..9 { v.push(Level {}) }
+    Numbers { levels: v }
+}
+
+fn Rtf.finish(mut r: Rtf) fails { Error } {
+    r.flush()
+    r.finish_math()
+    r.close_fields(0)
+    r.close_notes(0)
+    r.st.note = false
+    r.end_paragraph()?
+    let k = r.tables.len()
+    while k > 0 {
+        if r.tables[k - 1].blocks.len() > 0 || r.tables[k - 1].cells.len() > 0 { r.end_row(k)? }
+        k -= 1
+    }
+    k = r.tables.len()
+    while k > 1 { r.fold_table(k)?; k -= 1 }
+    r.flush_table()?
+    let runs = std.mem.replace(mut r.runs, Runs {})
+    runs.flush(mut r.blocks)
+}
+
+@inline fn Rtf.shows(r: Rtf) -> bool { !(r.st.quiet || r.st.dead || r.st.deleted) }
+
+@inline fn Rtf.takes(r: Rtf) -> bool { r.st.take != Take.Nothing || r.shows() }
+
+fn Rtf.open(mut r: Rtf) {
+    r.flush()
+    r.skip = 0
+    if r.stack.len() >= MAX_RTF_DEPTH { r.beyond += 1; return }
+    r.stack.push(r.st)
+    if r.st.either == 1 { r.st.either = 2; r.st.quiet = true }
+    if r.st.take == Take.Formula && r.math is .Some(_) { r.math_group() }
+}
+
+fn Rtf.close(mut r: Rtf) {
+    r.flush()
+    r.skip = 0
+    if r.beyond > 0 { r.beyond -= 1; return }
+    let was = r.st
+    if r.stack.try_pop() is .Some(s) { r.st = s }
+    let depth = r.stack.len()
+    r.close_fields(depth)
+    r.close_notes(depth)
+    if was.take == Take.Name && r.st.take != Take.Name { r.close_bookmark() }
+    if r.picture > depth { r.close_picture() }
+    if r.math is .Some(_) { r.math_close(depth) }
+}
+
+fn Rtf.close_fields(mut r: Rtf, depth: u64) {
+    while r.fields.len() > 0 && r.fields[r.fields.len() - 1].depth > depth {
+        let .Some(f) = r.fields.try_pop() else { return }
+        let content = r.cut(f.start)
+        if f.check != 0 && inlines_empty(content) && starts_word(f.code, "FORMCHECKBOX") { r.line.push(.Check { on: f.check == 2 }); continue }
+        for i in move field_result(f.code, move content) { r.line.push(i) }
+    }
+}
+
+/// Takes what the line has from `start` on.
+fn Rtf.cut(mut r: Rtf, start: u64) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    if start == 0 { return std.mem.replace(mut r.line, []) }
+    while r.line.len() > start { if r.line.try_pop() is .Some(i) { out.push(i) } }
+    out.reverse()
+    out
+}
+
+fn Rtf.close_notes(mut r: Rtf, depth: u64) {
+    while r.notes.len() > 0 && r.notes[r.notes.len() - 1].0 > depth {
+        let .Some(n) = r.notes.try_pop() else { return }
+        let content = r.cut(n.1)
+        if inlines_empty(content) { continue }
+        let id = "rtf${r.done_notes.len()}"
+        r.line.push(.Note(own(id)))
+        r.done_notes.push(Note { id, blocks: [.Para(content)] })
+    }
+}
+
+fn Rtf.close_bookmark(mut r: Rtf) {
+    let name = own(trimmed(r.name))
+    r.name = ""
+    if name.len() > 0 && name != "_GoBack" { r.line.push(.Anchor(name)) }
+}
+
+fn Rtf.close_picture(mut r: Rtf) {
+    r.picture = 0
+    let alt = std.mem.replace(mut r.alt, "")
+    // LibreOffice writes where the picture came from.
+    if is_file_path(alt) { alt = "" }
+    if r.picture_known && r.picture_data { r.line.push(.Image { alt, url: "" }) }
+}
+
+fn Rtf.symbol(mut r: Rtf) fails { Error } {
+    match r.x.byte {
+        '~' => r.char(0xa0),
+        '_' => r.char('-'),
+        '*' => { r.st.quiet = true },
+        '\\' | '{' | '}' => r.char(r.x.byte.to_u32()),
+        // A backslash at the end of a line is the same as `\par`.
+        '\n' | '\r' => r.par()?,
+        _ => (),
+    }
+}
+
+fn Rtf.byte(mut r: Rtf) {
+    if r.st.take == Take.Picture { if r.stack.len() == r.picture { r.picture_data = true }; return }
+    if !r.takes() { return }
+    if r.skip > 0 { r.skip -= 1; return }
+    r.pending.push_byte(r.x.byte)
+}
+
+fn Rtf.text(mut r: Rtf) {
+    if r.st.take == Take.Picture { if r.stack.len() == r.picture { r.picture_data = true }; return }
+    if !r.takes() { return }
+    let a = r.x.a
+    let b = r.x.b
+    let left = std.num.min(r.skip, b - a)
+    r.skip -= left
+    a += left
+    if a == b { return }
+    let p = std.mem.replace(mut r.pending, std.bytes.Bytes.new())
+    p.push_bytes(r.x.d[a..b])
+    r.pending = p
+}
+
+/// One character that a word or a symbol stands for.
+fn Rtf.char(mut r: Rtf, c: u32) {
+    if !r.takes() { return }
+    if r.skip > 0 { r.skip -= 1; return }
+    r.flush()
+    let s = std.bytes.Bytes.with_capacity(4)
+    s.push_scalar(if c >= 0xf020 && c <= 0xf0ff && r.font_page() > SYMBOL_PAGE { symbol(r.font_page() - SYMBOL_PAGE, c) } else { c })
+    r.put(s.into_str_lossy())
+}
+
+/// `\u`, half a pair at a time.
+fn Rtf.unicode(mut r: Rtf) {
+    if !r.takes() { return }
+    r.flush()
+    r.skip = r.st.skip
+    if !r.x.has { r.skip = 0; return }
+    let c = (if r.x.num < 0 { r.x.num + 65536 } else { r.x.num }).to_u32()
+    let high = r.high
+    r.high = 0
+    if c >= 0xd800 && c < 0xdc00 { r.high = c; return }
+    if c >= 0xdc00 && c < 0xe000 {
+        if high == 0 { return }
+        c = 0x10000 + ((high - 0xd800) << 10) + (c - 0xdc00)
+    }
+    if c > 0x10ffff { return }
+    let skip = r.skip
+    r.skip = 0
+    r.char(c)
+    r.skip = skip
+}
+
+/// The code page of the font in use, or 0.
+fn Rtf.font_page(r: Rtf) -> u64 { r.fonts.get_cloned(if r.st.font < 0 { r.default_font } else { r.st.font }) ?? 0 }
+
+/// Decodes the bytes read so far with the character set of the font they are in.
+fn Rtf.flush(mut r: Rtf) {
+    if r.pending.len() == 0 { return }
+    let page = r.font_page()
+    if page > SYMBOL_PAGE {
+        let text = symbol_bytes(page - SYMBOL_PAGE, r.pending.view_of())
+        r.pending.clear()
+        r.put(text)
+        return
+    }
+    let text = coded(r.pending.view_of(), page_label(if page == 0 { r.page } else { page }))
+    r.pending.clear()
+    r.put(text)
+}
+
+fn Rtf.put(mut r: Rtf, s: str) {
+    match r.st.take {
+        .Nothing => {
+            if !r.shows() { return }
+            if r.line.len() > r.fence { add_clean(mut r.line, s, r.st.style); return }
+            let text = cleaned(s)
+            if text.len() > 0 { r.line.push(.Text { text, style: r.st.style }) }
+        },
+        .Label => { let l = r.label.take() ?? ""; if l.len() < 1000 { push_clean(mut l, s) }; r.label = .Some(l) },
+        .Code => { let k = r.fields.len(); if k > 0 && r.fields[k - 1].code.len() < 65536 { push_clean(mut r.fields[k - 1].code, s) } },
+        .Name => { if r.name.len() < 1000 { push_clean(mut r.name, s) } },
+        .Prop => { if r.prop.len() < 4096 { push_clean(mut r.prop, s) } },
+        .Alt => { if r.alt.len() < 65536 { push_clean(mut r.alt, s) } },
+        .Formula => { let t = cleaned(s); if r.math.take() is .Some(m) { m.text(t); r.math = .Some(m) } },
+        .Picture => (),
+    }
+}
+
+/// Whether words about tables count here.
+fn Rtf.tabular(r: Rtf) -> bool { r.shows() && !r.st.note }
+
+/// The table at a depth from 1 on.
+fn Rtf.reach(mut r: Rtf, depth: u64) -> u64 {
+    while r.tables.len() < depth { r.tables.push(RtfTable {}) }
+    depth - 1
+}
+
+fn Rtf.word(mut r: Rtf, mut facts: Facts) fails { Error } {
+    let (w, arg) = r.x.word()
+    if w == Rw.Other { return }
+    let num = r.x.num
+    let has = r.x.has
+    match w {
+        .Unicode => r.unicode(),
+        .UnicodeSkip => { r.st.skip = if has { std.num.clamp(num, 0, 1000).to_u64() } else { 1 } },
+        .Font => { r.flush(); r.st.font = if has { std.num.max(num, 0) } else { -1 } },
+        .Bold => r.style(BOLD),
+        .Italic => r.style(ITALIC),
+        .Strike => r.style(STRIKE),
+        .Plain => { r.flush(); r.st.style = 0; r.st.deleted = false },
+        .Deleted => { r.flush(); r.st.deleted = r.x.on() },
+        .Style => {
+            if has && r.styles.get_view(num) is .Some(s) {
+                let look = s.look
+                let heading = s.heading
+                let styled = s.styled
+                r.flush()
+                r.st.heading = heading
+                r.st.styled = styled
+                r.st.style = look.over(r.st.style)
+                r.st.base = r.st.style
+            }
+        },
+        .Par => r.par()?,
+        .Pard => {
+            r.flush()
+            r.st.in_table = false
+            r.st.depth = 1
+            r.st.level = 0
+            r.st.list = .None
+            r.st.heading = 0
+            r.st.styled = .None
+            r.st.base = 0
+            if r.st.take != Take.Label { r.legacy = .None }
+        },
+        .Line => { r.flush(); if r.shows() && r.st.take == Take.Nothing { r.line.push(.Break) } },
+        .Tab | .Char => r.char(arg),
+        .InTable => { r.st.in_table = true },
+        .Depth => {
+            r.st.depth = if has { std.num.clamp(num, 0, 8).to_u64() } else { 1 }
+            if r.st.depth > 1 { r.st.in_table = true }
+        },
+        .RowStart => {
+            if r.tabular() {
+                let t = r.reach(std.num.max(r.st.depth, 1))
+                r.tables[t].props.clear()
+                r.tables[t].at = 0
+                r.tables[t].prop = CellProp {}
+                r.tables[t].header = false
+            }
+        },
+        .RowHeader => { if r.tabular() { let t = r.reach(std.num.max(r.st.depth, 1)); r.tables[t].header = true } },
+        .MergeFirst | .MergeNext | .MergeTop | .MergeBelow | .CellEnd => {
+            if !r.tabular() { return }
+            let t = r.reach(std.num.max(r.st.depth, 1))
+            match w {
+                .MergeFirst => { r.tables[t].prop.first = true },
+                .MergeNext => { r.tables[t].prop.follows = true },
+                .MergeTop => { r.tables[t].prop.top = true },
+                .MergeBelow => { r.tables[t].prop.below = true },
+                _ => {
+                    let p = r.tables[t].prop
+                    p.right = if has { num } else { 0 }
+                    r.tables[t].props.push(p)
+                    r.tables[t].prop = CellProp {}
+                },
+            }
+        },
+        .Cell => { r.flush(); if r.tabular() { r.end_cell(1)? } },
+        .NestCell => { r.flush(); if r.tabular() { r.end_cell(std.num.max(r.st.depth, 2))? } },
+        .Row => { r.flush(); if r.tabular() { r.end_row(1)? } },
+        .NestRow => { r.flush(); if r.tabular() { r.end_row(std.num.max(r.st.depth, 2))? } },
+        .Outline => { if has && num >= 0 && num < 9 { r.st.heading = (num + 1).to_u8() } },
+        .ListLevel => { r.st.level = if has { std.num.clamp(num, 0, 8).to_u64() } else { 0 } },
+        .ListNumber => { r.st.list = if has { .Some(num) } else { .None } },
+        .ListText => {
+            r.flush()
+            if r.st.dead { return }
+            r.st.take = .Label
+            if r.label is .None { r.label = .Some("") }
+        },
+        .Legacy => {
+            if !r.st.dead { r.legacy = .Some(LEGACY_KINDS[arg.to_u64()]) }
+        },
+        .Field => {
+            r.flush()
+            if r.shows() && r.st.take == Take.Nothing && r.fields.len() < MAX_FIELDS {
+                r.fields.push(RtfField { depth: r.stack.len(), start: r.line.len() })
+                r.fence = r.line.len()
+            }
+        },
+        .FieldCode => { r.flush(); if !r.st.dead && r.fields.len() > 0 { r.st.take = .Code }; r.st.quiet = true },
+        .FieldResult => { r.flush(); r.st.take = .Nothing },
+        .Footnote => {
+            r.flush()
+            if r.st.dead { return }
+            r.st.note = true
+            r.st.quiet = false
+            r.st.take = .Nothing
+            r.notes.push((r.stack.len(), r.line.len()))
+            r.fence = r.line.len()
+        },
+        .Bookmark => { r.flush(); if !r.st.dead { r.st.take = .Name } },
+        .Shown => { r.st.quiet = false },
+        .Picture => {
+            if !r.shows() { return }
+            r.flush()
+            r.st.take = .Picture
+            r.picture = r.stack.len()
+            r.picture_known = false
+            r.picture_data = false
+            r.alt = ""
+        },
+        .PictureKind => { r.picture_known = true },
+        .PictureOther => { r.picture_known = false },
+        .PropName | .PropValue => {
+            r.flush()
+            if r.picture == 0 { r.st.quiet = true; return }
+            if w == Rw.PropName { r.prop = ""; r.st.take = .Prop }
+            else { r.st.take = if r.prop == "wzDescription" { .Alt } else { .Nothing } }
+        },
+        .Math => {
+            if !r.shows() || r.math is .Some(_) { return }
+            r.flush()
+            r.st.take = .Formula
+            r.math = .Some(rtf_math(r.stack.len()))
+        },
+        .Element => {
+            if r.st.take != Take.Formula { return }
+            r.flush()
+            if r.math.take() is .Some(m) {
+                m.word(q(NS_M, own(std.text.from_utf8_lossy(r.x.d[(r.x.a + 1)..r.x.b]))), r.stack.len(), if has { .Some(num) } else { .None })
+                r.math = .Some(m)
+            }
+        },
+        .Default | .Checked => {
+            // 25 says that nobody has touched the box.
+            let k = r.fields.len()
+            if k == 0 || !has || num < 0 || num > 1 || (w == Rw.Default && r.fields[k - 1].check != 0) { return }
+            r.fields[k - 1].check = num.to_u8() + 1
+        },
+        .MathPicture => { r.flush(); r.st.take = .Nothing; r.st.quiet = true },
+        .Either => { if r.shows() { r.flush(); r.st.either = 1 } },
+        .EitherUnicode => { if r.st.either == 2 { r.st.quiet = false } },
+        .Dead => { r.flush(); r.st.dead = true; r.st.take = .Nothing },
+        .Quiet => { r.flush(); r.st.quiet = true; if r.picture == 0 { r.st.take = .Nothing } },
+        .CodePage => { if has && num > 0 { r.page = num.to_u64() } },
+        .OldSet => { if arg == 10000 { r.page = 10000 } },
+        .DefaultFont => { if has { r.default_font = num } },
+        .Fonts => { r.st.dead = true; r.read_fonts() },
+        .Styles => { r.st.dead = true; r.read_styles() },
+        .Lists => { r.st.dead = true; r.read_lists() },
+        .Overrides => { r.st.dead = true; r.read_overrides() },
+        .Info => { r.st.dead = true; r.read_info(mut facts) },
+        _ => (),
+    }
+}
+
+priv const LEGACY_KINDS: [Marker; 6] = [.Bullet, .Decimal, .LowerAlpha, .UpperAlpha, .LowerRoman, .UpperRoman]
+
+fn Rtf.style(mut r: Rtf, bit: u8) {
+    r.flush()
+    if r.x.on() { r.st.style |= bit } else { r.st.style &= ~bit }
+}
+
+fn Rtf.par(mut r: Rtf) fails { Error } {
+    r.flush()
+    if r.st.take != Take.Nothing { return }
+    if r.st.note { r.line.push(.Break) } else if !(r.st.quiet || r.st.dead) { r.end_paragraph()? }
+}
+
+fn Rtf.end_paragraph(mut r: Rtf) fails { Error } {
+    let line = std.mem.replace(mut r.line, [])
+    r.fence = 0
+    for i in 0..r.fields.len() { r.fields[i].start = 0 }
+    for i in 0..r.notes.len() { r.notes[i].1 = 0 }
+    let label = r.label.take()
+    let display = r.display
+    r.display = false
+    if r.st.in_table {
+        let t = r.reach(std.num.max(r.st.depth, 1))
+        let kind = r.kind(line, label)
+        let runs = std.mem.replace(mut r.tables[t].runs, Runs {})
+        let blocks = std.mem.replace(mut r.tables[t].blocks, [])
+        settle(move kind, move line, display, mut blocks, mut runs)
+        r.tables[t].runs = runs
+        r.tables[t].blocks = blocks
+        return
+    }
+    r.flush_table()?
+    let kind = r.kind(line, label)
+    let runs = std.mem.replace(mut r.runs, Runs {})
+    settle(move kind, move line, display, mut r.blocks, mut runs)
+    r.runs = runs
+}
+
+/// What the paragraph that ends here is, or `.None` when it is empty and only ends what was
+/// before it.
+fn Rtf.kind(mut r: Rtf, line: Vec<Inline>, label: Option<str>) -> Option<ParaKind> {
+    // The blank lines of code are paragraphs too.
+    if r.st.styled != Styled.None { return .Some(.Styled(r.st.styled)) }
+    if inlines_empty(line) { return .None }
+    let entry = r.entry(label)
+    if r.st.heading != 0 {
+        let text: str = ""
+        if entry is .Some(e) && e.marker.ordered() { text = shown_number(e.label.clone(), e.marker, e.number) }
+        return .Some(.Heading { level: r.st.heading, label: text, base: r.st.base })
+    }
+    if entry.take() is .Some(e) { return .Some(.Item(e)) }
+    .Some(.Plain)
+}
+
+priv fn settle(move kind: Option<ParaKind>, move line: Vec<Inline>, display: bool, mut out: Vec<Block>, mut runs: Runs) {
+    let .Some(k) = kind else { runs.flush(mut out); return }
+    if display && k is .Plain {
+        let only = true
+        for i in line { let fits = match i { .Math(_) => true, .Break => true, .Anchor(_) => true, .Text { text, .. } => blank(text), _ => false }; if !fits { only = false; break } }
+        if only {
+            runs.flush(mut out)
+            for i in move line { match move i { .Math(tex) => out.push(.Math(tex)), _ => () } }
+            return
+        }
+    }
+    emit(move k, [.Line(line)], mut out, mut runs)
+}
+
+/// The place in a list that the paragraph has. This counts it.
+fn Rtf.entry(mut r: Rtf, label: Option<str>) -> Option<ListEntry> {
+    let level = r.st.level
+    let said: str = ""
+    if label is .Some(l) { said = own(trimmed(l)) }
+    if r.st.list is .Some(id) {
+        let list = id.to_u64()
+        if r.lists.get_cloned(id) is .Some(at) {
+            let marker = r.numbers[at].levels[level].marker?
+            let got: (u64, Option<str>) = if marker.ordered() { r.numbers[at].next(level, marker) } else { (0, .None) }
+            return .Some(ListEntry { level, list, marker, number: got.0, label: got.1, blocks: [] })
+        }
+        // Nothing defines this list, so what its label says is all there is.
+        return .Some(ListEntry { level, list, marker: .Bullet, number: 0, label: spoken(said), blocks: [] })
+    }
+    if r.legacy is .Some(marker) {
+        if !marker.ordered() { return .Some(ListEntry { level, list: std.u64.MAX, marker, number: 0, label: .None, blocks: [] }) }
+        let d: [u8] = said
+        let e: u64 = 0
+        while e < d.len() && is_digit(d[e]) { e += 1 }
+        let n: u64 = 0
+        if e > 0 && number(said[..e]) is .Some(v) {
+            n = std.num.min(v, 0xffff_ffff)
+            r.legacy_numbers.values[level] = n
+            r.legacy_numbers.begun |= 1u32 << level.to_u32()
+            r.legacy_numbers.again &= ~(1u32 << level.to_u32())
+            for k in (level + 1)..9 { r.legacy_numbers.again |= 1u32 << k.to_u32() }
+        } else { n = r.legacy_numbers.next(level, marker).0 }
+        return .Some(ListEntry { level, list: std.u64.MAX, marker, number: n, label: .None, blocks: [] })
+    }
+    // Some programs write nothing but the label.
+    if said.len() > 0 { return .Some(ListEntry { level, list: std.u64.MAX - 1, marker: .Bullet, number: 0, label: spoken(said), blocks: [] }) }
+    .None
+}
+
+/// A label that is more than a bullet.
+priv fn spoken(s: str) -> Option<str> {
+    if s.len() == 0 { return .None }
+    let c = scalar(s, 0)
+    if (c >> 32) >= s.len() && !is_alnum(c.to_u32()) { .None } else { .Some(own(s)) }
+}
+
+/// Closes a cell of the row being read, with any table inside it.
+fn Rtf.end_cell(mut r: Rtf, depth: u64) fails { Error } {
+    let t = r.reach(depth)
+    let st = r.st
+    r.st.in_table = true
+    r.st.depth = depth
+    r.end_paragraph()?
+    r.st = st
+    r.fold_table(depth + 1)?
+    let runs = std.mem.replace(mut r.tables[t].runs, Runs {})
+    runs.flush(mut r.tables[t].blocks)
+    let at = r.tables[t].at
+    let prop = if at < r.tables[t].props.len() { r.tables[t].props[at] } else { CellProp {} }
+    r.tables[t].at += 1
+    let blocks = std.mem.replace(mut r.tables[t].blocks, [])
+    r.tables[t].cells.push(EdgeCell { blocks, prop })
+}
+
+fn Rtf.end_row(mut r: Rtf, depth: u64) fails { Error } {
+    let t = r.reach(depth)
+    let runs = std.mem.replace(mut r.tables[t].runs, Runs {})
+    runs.flush(mut r.tables[t].blocks)
+    if r.tables[t].blocks.len() > 0 || !inlines_empty(r.line) { r.end_cell(depth)? }
+    let cells = std.mem.replace(mut r.tables[t].cells, [])
+    r.tables[t].at = 0
+    if cells.len() > 0 { let header = r.tables[t].header; r.tables[t].rows.push(EdgeRow { cells, header }) }
+}
+
+/// Puts a finished table inside the cell around it.
+fn Rtf.fold_table(mut r: Rtf, depth: u64) fails { Error } {
+    if r.tables.len() < depth || r.tables[depth - 1].rows.len() == 0 { return }
+    let rows = std.mem.replace(mut r.tables[depth - 1].rows, [])
+    if edge_table(move rows, mut r.spent)? is .Some(t) {
+        let runs = std.mem.replace(mut r.tables[depth - 2].runs, Runs {})
+        runs.flush(mut r.tables[depth - 2].blocks)
+        r.tables[depth - 2].blocks.push(.Table(t))
+    }
+}
+
+/// Ends the table that the text has left.
+fn Rtf.flush_table(mut r: Rtf) fails { Error } {
+    if r.tables.len() == 0 || r.tables[0].rows.len() == 0 { return }
+    let rows = std.mem.replace(mut r.tables[0].rows, [])
+    if edge_table(move rows, mut r.spent)? is .Some(t) {
+        let runs = std.mem.replace(mut r.runs, Runs {})
+        runs.flush(mut r.blocks)
+        r.blocks.push(.Table(t))
+    }
+}
+
+priv fn rtf_math(depth: u64) -> RtfMath {
+    RtfMath { x: Xml { src: "", extra: "", nodes: [Node { key: NS_OTHER << 56, end: 0, a: 0, b: 0 }], attrs: [] }, open: [(depth, 0)], depth }
+}
+
+/// The first word of a group names an element; any later one is a property of it.
+fn RtfMath.word(mut m: RtfMath, key: u64, depth: u64, value: Option<i64>) {
+    let at = m.x.nodes.len().to_u32()
+    if m.x.nodes.len() > MAX_XML_NODES { return }
+    m.x.nodes.push(Node { key, end: at + 1, a: 0, b: 0 })
+    if m.fresh == depth {
+        m.fresh = 0
+        if m.open.len() < MAX_XML_DEPTH - 8 { m.open.push((depth, at)) }
+        return
+    }
+    if value is .Some(v) { m.text("$v"); m.x.nodes[at.to_u64()].end = m.x.nodes.len().to_u32() }
+}
+
+fn RtfMath.text(mut m: RtfMath, s: str) {
+    if s.len() == 0 || m.x.nodes.len() > MAX_XML_NODES || m.x.extra.len() > 0x4000_0000 { return }
+    let a = m.x.extra.len().to_u32()
+    m.x.extra.push(s)
+    m.x.nodes.push(Node { key: 0, end: m.x.nodes.len().to_u32() + 1, a, b: m.x.extra.len().to_u32() })
+}
+
+fn RtfMath.shut(mut m: RtfMath, depth: u64) {
+    m.fresh = 0
+    let k = m.open.len()
+    while k > 1 && m.open[k - 1].0 > depth {
+        k -= 1
+        m.x.nodes[m.open[k].1.to_u64()].end = m.x.nodes.len().to_u32()
+        m.open.truncate(k)
+    }
+}
+
+fn Rtf.math_group(mut r: Rtf) {
+    if r.math.take() is .Some(m) { m.fresh = r.stack.len(); r.math = .Some(m) }
+}
+
+fn Rtf.math_close(mut r: Rtf, depth: u64) {
+    let .Some(m) = r.math.take() else { return }
+    let over = depth < m.depth
+    m.shut(depth)
+    r.math = .Some(m)
+    if over { r.finish_math() }
+}
+
+fn Rtf.finish_math(mut r: Rtf) {
+    let .Some(m) = r.math.take() else { return }
+    m.shut(0)
+    m.x.nodes[0].end = m.x.nodes.len().to_u32()
+    let para = m.x.find(0, q(NS_M, "oMathPara"))
+    if para != 0 { r.display = true }
+    let lines = omath_lines(m.x, para)
+    for i in 0..lines.len() {
+        if i > 0 { r.line.push(.Break) }
+        r.line.push(.Math(own(lines[i])))
+    }
+}

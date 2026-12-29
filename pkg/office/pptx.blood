@@ -1,0 +1,508 @@
+/// PowerPoint presentations: PPTX, PPTM and PPSX. Each slide's text in shape order with its title
+/// as a heading, then the speaker's notes as a quotation.
+namespace fcb.office
+
+priv fn a(name: str) -> u64 { q(NS_A, name) }
+priv fn p(name: str) -> u64 { q(NS_P, name) }
+
+priv const REL_LAYOUT: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout")
+priv const REL_MASTER: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster")
+priv const REL_NOTES: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide")
+
+priv const A_LEVELS: [u64; 9] = [a("lvl1pPr"), a("lvl2pPr"), a("lvl3pPr"), a("lvl4pPr"), a("lvl5pPr"), a("lvl6pPr"), a("lvl7pPr"), a("lvl8pPr"), a("lvl9pPr")]
+
+/// The namespaces of markup this reader understands, for `mc:AlternateContent`.
+priv const PPTX_KNOWS: u64 = (1 << NS_P) | (1 << NS_A) | (1 << NS_R) | (1 << NS_MC) | (1 << NS_A14)
+
+@derive(Copy, Eq)
+enum Bullet { Inherit, None, Char, Number }
+
+/// The punctuation around an automatic number.
+@derive(Copy, Eq)
+enum Wrap { Period, Right, Both, Plain }
+
+/// A paragraph's properties at one layer.
+@derive(Copy)
+struct Props {
+    look: Emphasis = Emphasis {}
+    bullet: Bullet = .Inherit
+    marker: Marker = .Decimal
+    start: u64 = 1
+    wrap: Wrap = .Period
+}
+
+/// Lays `o` over `b`: what it sets wins.
+fn Props.over(o: Props, b: Props) -> Props {
+    let look = Emphasis { set: b.look.set | o.look.set, on: o.look.over(b.look.on) }
+    if o.bullet == Bullet.Inherit { Props { look, ..b } } else { Props { look, ..o } }
+}
+
+/// Properties by outline level.
+@derive(Copy)
+struct Levels { v: [Props; 9] = [Props {}; 9] }
+
+fn Levels.over(o: Levels, mut b: Levels) { for i in 0..9u64 { b.v[i] = o.v[i].over(b.v[i]) } }
+
+priv fn flag(v: view str) -> bool { v == "1" || v == "true" || v == "on" }
+
+priv fn run_look(x: Xml, n: u32) -> Emphasis {
+    let e = Emphasis {}
+    if n == 0 { return e }
+    if x.attr(n, a("b")) is .Some(v) { e.set |= BOLD; if flag(v) { e.on |= BOLD } }
+    if x.attr(n, a("i")) is .Some(v) { e.set |= ITALIC; if flag(v) { e.on |= ITALIC } }
+    if x.attr(n, a("strike")) is .Some(v) { e.set |= STRIKE; if v == "sngStrike" || v == "dblStrike" { e.on |= STRIKE } }
+    e
+}
+
+priv fn para_props(x: Xml, n: u32) -> Props {
+    let o = Props { look: run_look(x, x.find(n, a("defRPr"))) }
+    if x.find(n, a("buNone")) != 0 { o.bullet = .None; return o }
+    let c = x.find(n, a("buAutoNum"))
+    if c == 0 {
+        if x.find(n, a("buChar")) != 0 { o.bullet = .Char }
+        return o
+    }
+    o.bullet = .Number
+    let t = x.attr(c, a("type")) ?? ""
+    o.marker = if t.starts_with("alphaLc") { .LowerAlpha }
+        else if t.starts_with("alphaUc") { .UpperAlpha }
+        else if t.starts_with("romanLc") { .LowerRoman }
+        else if t.starts_with("romanUc") { .UpperRoman }
+        else { .Decimal }
+    o.wrap = if t.ends_with("ParenBoth") { .Both } else if t.ends_with("ParenR") { .Right } else if t.ends_with("Plain") { .Plain } else { .Period }
+    if x.attr(c, a("startAt")) is .Some(v) { o.start = std.num.clamp(number(v) ?? 1, 1, 32767) }
+    o
+}
+
+/// The levels a list style element sets. `n` may be 0.
+priv fn level_styles(x: Xml, n: u32) -> Levels {
+    let l = Levels {}
+    if n == 0 { return l }
+    let c = x.kid(n)
+    while c != 0 {
+        let k = x.key(c)
+        for i in 0..9u64 { if A_LEVELS[i] == k { l.v[i] = para_props(x, c) } }
+        c = x.sib(c, n)
+    }
+    l
+}
+
+/// What kind of placeholder a shape is. `kind` is empty for a shape that is none.
+struct Holder { kind: str = "", idx: Option<str> = .None }
+
+priv fn holder(x: Xml, sp: u32) -> Holder {
+    let n = x.below(sp, 0, p("ph"))
+    if n == 0 { return Holder {} }
+    Holder {
+        kind: own(x.attr(n, p("type")) ?? "body")
+        idx: match x.attr(n, p("idx")) { .Some(v) => .Some(own(v)), .None => .None }
+    }
+}
+
+fn Holder.is_title(h: Holder) -> bool { h.kind == "title" || h.kind == "ctrTitle" }
+
+struct Prior { holder: Holder, levels: Levels }
+
+priv const MAX_HOLDERS: u64 = 1000
+
+/// The placeholders of a layout or a master, with their list styles.
+priv fn holders(x: Xml) -> Vec<Prior> {
+    let out: Vec<Prior> = []
+    let tree = x.below(0, 0, p("spTree"))
+    if tree == 0 { return out }
+    let sp = x.below(tree, 0, p("sp"))
+    while sp != 0 && out.len() < MAX_HOLDERS {
+        let h = holder(x, sp)
+        if h.kind.len() > 0 {
+            let tx = x.find(sp, p("txBody"))
+            let levels = level_styles(x, if tx != 0 { x.find(tx, a("lstStyle")) } else { 0 })
+            out.push(Prior { holder: h, levels })
+        }
+        sp = x.below(tree, sp + 1, p("sp"))
+    }
+    out
+}
+
+/// Lays the placeholder a shape inherits from over `b`: the one with its index, else of its type.
+priv fn inherit_from(v: Vec<Prior>, h: Holder, mut b: Levels) {
+    if h.idx is .Some(i) {
+        for s in v { if s.holder.idx is .Some(k) && k == i { s.levels.over(mut b); return } }
+    }
+    let title = h.is_title()
+    for s in v {
+        if s.holder.is_title() == title && (title || s.holder.kind == h.kind) { s.levels.over(mut b); return }
+    }
+    for s in v { if s.holder.is_title() == title { s.levels.over(mut b); return } }
+}
+
+struct Layout { holders: Vec<Prior>, master: Option<u64> }
+
+struct Master { title: Levels = Levels {}, body: Levels = Levels {}, other: Levels = Levels {}, holders: Vec<Prior> = [] }
+
+struct Pptx {
+    pkg: Pkg
+    /// The part being read and its relationships.
+    part: str = ""
+    rels: Rels = Rels {}
+    defaults: Levels = Levels {}
+    layouts: Vec<Layout> = []
+    masters: Vec<Master> = []
+    /// Where each layout and master is, by part.
+    known: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    layout: Option<u64> = .None
+    /// The slides' parts, sorted, and their numbers.
+    slides: Vec<str> = []
+    slide_numbers: Vec<u64> = []
+    /// Tells the lists of different shapes apart.
+    lists: u64 = 0
+    spent: u64 = 0
+}
+
+fn Pptx.master_at(mut d: Pptx, part: str) -> Option<u64> fails { Error } {
+    if part.len() == 0 { return .None }
+    if d.known.get_cloned(part) is .Some(i) { return .Some(i) }
+    let m = Master {}
+    if d.pkg.xml(part)? is .Some(x) {
+        let t = x.below(0, 0, p("txStyles"))
+        if t != 0 {
+            m.title = level_styles(x, x.find(t, p("titleStyle")))
+            m.body = level_styles(x, x.find(t, p("bodyStyle")))
+            m.other = level_styles(x, x.find(t, p("otherStyle")))
+        }
+        m.holders = holders(x)
+    }
+    d.masters.push(m)
+    let i = d.masters.len() - 1
+    let _ = d.known.insert(own(part), i)
+    .Some(i)
+}
+
+fn Pptx.layout_at(mut d: Pptx, part: str) -> Option<u64> fails { Error } {
+    if part.len() == 0 { return .None }
+    if d.known.get_cloned(part) is .Some(i) { return .Some(i) }
+    let v: Vec<Prior> = match d.pkg.xml(part)? { .Some(x) => holders(x), .None => [] }
+    let up = d.pkg.rels(part)?.first(part, REL_MASTER)
+    let master = d.master_at(up)?
+    d.layouts.push(Layout { holders: v, master })
+    let i = d.layouts.len() - 1
+    let _ = d.known.insert(own(part), i)
+    .Some(i)
+}
+
+/// What a shape's text starts from: the presentation's defaults, then the master, the layout and
+/// the shape's own list style.
+fn Pptx.levels(d: Pptx, h: Holder, own_style: Levels) -> Levels {
+    let l = d.defaults
+    if d.layout is .Some(i) {
+        let is_holder = h.kind.len() > 0
+        if d.layouts[i].master is .Some(m) {
+            if h.is_title() { d.masters[m].title.over(mut l) }
+            else if is_holder { d.masters[m].body.over(mut l) }
+            else { d.masters[m].other.over(mut l) }
+            if is_holder { inherit_from(d.masters[m].holders, h, mut l) }
+        }
+        if is_holder { inherit_from(d.layouts[i].holders, h, mut l) }
+    }
+    own_style.over(mut l)
+    l
+}
+
+priv fn pptx(move pkg: Pkg) -> (Doc, Pkg, u64) fails { Error } {
+    let d = Pptx { pkg }
+    let main = d.pkg.rels("")?.typed("", REL_MAIN, "ppt/presentation.xml")
+    if !d.pkg.has(main) && d.pkg.has("ppt/presentation.xml") { main = "ppt/presentation.xml" }
+    let paths: Vec<str> = []
+    let rels = d.pkg.rels(main)?
+    let x = d.pkg.main_xml(main)?
+    d.defaults = level_styles(x, x.below(0, 0, p("defaultTextStyle")))
+    let list = x.below(0, 0, p("sldIdLst"))
+    if list != 0 {
+        let c = x.find(list, p("sldId"))
+        while c != 0 {
+            if x.attr_q(c, R_ID) is .Some(id) {
+                let part = rels.part(main, id)
+                if part.len() > 0 { paths.push(part) }
+            }
+            c = x.find_after(c, list, p("sldId"))
+        }
+    }
+    if x.find(0, p("presentation")) == 0 { fail malformed("$main is no presentation") }
+    if paths.len() == 0 {
+        d.pkg.warn("the presentation has no slides")
+        return (Doc {}, d.pkg, 0)
+    }
+    let order: Vec<(str, u64)> = []
+    for i in 0..paths.len() { order.push((own(paths[i]), i + 1)) }
+    order.sort_by { m, n => std.text.cmp(m.0, n.0) }
+    for o in order { d.slides.push(own(o.0)); d.slide_numbers.push(o.1) }
+    let out = Doc {}
+    let failed: u64 = 0
+    for i in 0..paths.len() {
+        if !d.pkg.once(paths[i]) { d.pkg.warn("several slides are the same part, which is shown once"); continue }
+        if !d.slide(paths[i], i + 1, mut out.blocks)? {
+            failed += 1
+            d.pkg.warn("slide ${i + 1} could not be read")
+        }
+    }
+    if failed == paths.len() { fail malformed("no slide could be read") }
+    (out, d.pkg, paths.len())
+}
+
+/// Reads one slide and its notes. False when there is nothing to read.
+fn Pptx.slide(mut d: Pptx, part: str, number: u64, mut out: Vec<Block>) -> bool fails { Error } {
+    let .Some(x) = d.pkg.xml(part)? else { return false }
+    let tree = x.find(0, p("sld"))
+    if tree != 0 { tree = x.find(tree, p("cSld")) }
+    if tree != 0 { tree = x.find(tree, p("spTree")) }
+    if tree == 0 { return false }
+    d.rels = d.pkg.rels(part)?
+    d.part = own(part)
+    d.layout = d.layout_at(d.rels.first(part, REL_LAYOUT))?
+    out.push(.Para([.Anchor("slide-$number")]))
+    d.shapes(x, tree, mut out)?
+    let notes = d.rels.first(part, REL_NOTES)
+    if notes.len() == 0 { return true }
+    let .Some(y) = d.pkg.xml(notes)? else { return true }
+    d.rels = d.pkg.rels(notes)?
+    d.part = notes
+    d.layout = .None
+    let said: Vec<Block> = []
+    let sp = y.below(0, 0, p("sp"))
+    while sp != 0 {
+        let k = holder(y, sp).kind
+        // The picture of the slide and the page's furniture are no notes.
+        if !(k == "sldImg" || k == "sldNum" || k == "hdr" || k == "ftr" || k == "dt") {
+            let tx = y.find(sp, p("txBody"))
+            if tx != 0 { d.text_body(y, tx, Holder {}, mut said) }
+        }
+        sp = y.below(0, sp + 1, p("sp"))
+    }
+    if said.len() > 0 { out.push(.Quote(said)) }
+    true
+}
+
+fn Pptx.shapes(mut d: Pptx, x: Xml, n: u32, mut out: Vec<Block>) fails { Error } {
+    let c = x.kid(n)
+    while c != 0 {
+        let k = x.key(c)
+        if k == p("sp") || k == p("cxnSp") {
+            let h = holder(x, c)
+            let tx = x.find(c, p("txBody"))
+            if tx != 0 && !(h.kind == "sldNum" || h.kind == "dt" || h.kind == "ftr") {
+                if h.is_title() { d.title(x, tx, h, mut out) } else { d.text_body(x, tx, h, mut out) }
+            }
+        }
+        else if k == p("grpSp") { d.shapes(x, c, mut out)? }
+        else if k == p("graphicFrame") { d.frame(x, c, mut out)? }
+        else if k == p("pic") { d.picture(x, c, mut out) }
+        else if k == MC_ALT {
+            let b = x.branch(c, PPTX_KNOWS)
+            if b != 0 { d.shapes(x, b, mut out)? }
+        }
+        c = x.sib(c, n)
+    }
+}
+
+fn Pptx.picture(d: Pptx, x: Xml, n: u32, mut out: Vec<Block>) {
+    let alt: str = ""
+    let c = x.below(n, 0, p("cNvPr"))
+    if c != 0 && x.attr(c, p("descr")) is .Some(t) { alt = cleaned(t) }
+    let there = !blank(alt)
+    let url: str = ""
+    let b = x.below(n, 0, a("blip"))
+    if b != 0 {
+        let id = x.attr_q(b, R_EMBED)
+        if id is .None { id = x.attr_q(b, R_LINK) }
+        if id is .Some(rel) && d.rels.at(rel) is .Some(r) {
+            if d.rels.v[r].external { url = own(d.rels.v[r].target); there = true }
+            else if d.pkg.has(d.rels.part(d.part, rel)) { there = true }
+        }
+    }
+    if there { out.push(.Para([.Image { alt, url }])) }
+}
+
+/// A paragraph's level, its properties over those of `base`, and its text.
+fn Pptx.para(d: Pptx, x: Xml, n: u32, base: Levels) -> (u64, Props, Vec<Inline>) {
+    let ppr = x.find(n, a("pPr"))
+    let level: u64 = 0
+    if ppr != 0 && x.attr(ppr, a("lvl")) is .Some(v) { level = number(v) ?? 0 }
+    let props = base.v[std.num.min(level, 8)]
+    if ppr != 0 { props = para_props(x, ppr).over(props) }
+    (level, props, d.inlines(x, n, props.look.on))
+}
+
+/// A title's paragraphs as one heading.
+fn Pptx.title(d: Pptx, x: Xml, tx: u32, h: Holder, mut out: Vec<Block>) {
+    let base = d.levels(h, level_styles(x, x.find(tx, a("lstStyle"))))
+    let line: Vec<Inline> = []
+    let c = x.find(tx, A_P)
+    while c != 0 {
+        let got = d.para(x, c, base)
+        if !inlines_empty(got.2) {
+            if line.len() > 0 { line.push(.Break) }
+            rebase(mut got.2, got.1.look.on)
+            for i in move got.2 { line.push(i) }
+        }
+        c = x.find_after(c, tx, A_P)
+    }
+    if line.len() > 0 { out.push(.Heading { level: 2, anchor: "", content: line }) }
+}
+
+fn Pptx.text_body(mut d: Pptx, x: Xml, tx: u32, h: Holder, mut out: Vec<Block>) {
+    let base = d.levels(h, level_styles(x, x.find(tx, a("lstStyle"))))
+    d.lists += 1
+    let list = d.lists
+    let counts: [u64; 9] = [0; 9]
+    // How the numbering under way at each level looks and where it began.
+    let going: [Option<(Marker, Wrap, u64)>; 9] = [.None; 9]
+    let run: Vec<ListEntry> = []
+    let c = x.find(tx, A_P)
+    while c != 0 {
+        let got = d.para(x, c, base)
+        c = x.find_after(c, tx, A_P)
+        let level = got.0
+        let b = got.1
+        if inlines_empty(got.2) { flush_list(mut out, mut run); continue }
+        let l = std.num.min(level, 8)
+        // A numbering goes on past paragraphs further in, and only as long as it is set the same.
+        for k in (l + 1)..9 { going[k] = .None }
+        if b.bullet != Bullet.Number { going[l] = .None }
+        if b.bullet == Bullet.Number {
+            let same = going[l] is .Some(g) && g.0 == b.marker && g.1 == b.wrap && g.2 == b.start
+            counts[l] = if same { counts[l] + 1 } else { b.start }
+            going[l] = .Some((b.marker, b.wrap, b.start))
+            let n = b.marker.ordinal(counts[l])
+            let label: Option<str> = match b.wrap { .Period => .None, .Right => .Some("$n)"), .Both => .Some("($n)"), .Plain => .Some(n) }
+            add_entry(mut run, ListEntry { level, list, marker: b.marker, number: counts[l], label, blocks: [.Para(got.2)] })
+        } else if b.bullet == Bullet.Char {
+            add_entry(mut run, ListEntry { level, list, marker: .Bullet, number: 0, label: .None, blocks: [.Para(got.2)] })
+        } else {
+            flush_list(mut out, mut run)
+            push_line(mut out, got.2)
+        }
+    }
+    flush_list(mut out, mut run)
+}
+
+/// Appends a paragraph. One that only holds formulas is a block of formulas.
+priv fn push_line(mut out: Vec<Block>, move v: Vec<Inline>) {
+    let only = false
+    for i in v {
+        match i {
+            .Math(_) => only = true,
+            .Break => (),
+            .Text { text, .. } => { if !blank(text) { out.push(.Para(v)); return } },
+            _ => { out.push(.Para(v)); return },
+        }
+    }
+    if !only { out.push(.Para(v)); return }
+    for i in move v { if i is .Math(t) { out.push(.Math(own(t))) } }
+}
+
+fn Pptx.inlines(d: Pptx, x: Xml, n: u32, base: u8) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    let c = x.kid(n)
+    while c != 0 {
+        let k = x.key(c)
+        if k == a("r") || k == a("fld") {
+            let t = x.find(c, a("t"))
+            let rpr = x.find(c, a("rPr"))
+            let style = run_look(x, rpr).over(base)
+            let link: u32 = if rpr != 0 { x.find(rpr, a("hlinkClick")) } else { 0 }
+            let target: Option<(To, str)> = .None
+            if link != 0 && x.attr_q(link, R_ID) is .Some(id) { target = d.target(id) }
+            if t != 0 {
+                let s = x.text_of(t)
+                if has_symbols(s) && rpr != 0 {
+                    let f = x.find(rpr, a("sym"))
+                    if f == 0 { f = x.find(rpr, a("latin")) }
+                    if f != 0 { s = symbols(symbol_font(x.attr(f, q(0, "typeface")) ?? ""), s) }
+                }
+                match move target {
+                    .Some(to) => {
+                        let text = cleaned(s)
+                        if text.len() > 0 { out.push(.Link { content: [.Text { text, style }], to: to.0, url: to.1 }) }
+                    },
+                    .None => add_clean(mut out, s, style),
+                }
+            }
+        }
+        else if k == a("br") { out.push(.Break) }
+        else if k == q(NS_A14, "m") {
+            let m = x.find(c, M_PARA)
+            let first = true
+            for t in move omath_lines(x, if m != 0 { m } else { c }) {
+                if !first { out.push(.Break) }
+                first = false
+                out.push(.Math(t))
+            }
+        }
+        c = x.sib(c, n)
+    }
+    out
+}
+
+/// Where a relationship links to. Another slide is a place in this document.
+fn Pptx.target(d: Pptx, id: str) -> Option<(To, str)> {
+    let i = d.rels.at(id)?
+    let r = d.rels.v[i].target
+    if d.rels.v[i].external || r.starts_with("#") { return if r.len() > 0 { .Some(classified(own(r))) } else { .None } }
+    if resolve(d.part, r) is .Some(t) && find_id(d.slides, t.path) is .Some(s) { return .Some((To.Anchor, "slide-${d.slide_numbers[s]}")) }
+    .Some((To.Relative, own(r)))
+}
+
+/// A table, an embedded object, a chart or a diagram.
+fn Pptx.frame(mut d: Pptx, x: Xml, n: u32, mut out: Vec<Block>) fails { Error } {
+    let t = x.below(n, 0, a("tbl"))
+    if t != 0 { d.table(x, t, mut out)?; return }
+    let o = x.below(n, 0, p("oleObj"))
+    if o != 0 {
+        let name = trimmed(x.attr(o, p("name")) ?? "")
+        let id = x.attr(o, p("progId")) ?? "object"
+        out.push(.Para([.Image { alt: if name.len() > 0 { own(name) } else { "Embedded object: $id" }, url: "" }]))
+        return
+    }
+    let c = x.below(n, 0, q(NS_CHART, "chart"))
+    if c != 0 && x.attr_q(c, R_ID) is .Some(id) {
+        let part = d.rels.part(d.part, id)
+        if part.len() > 0 && d.pkg.xml(part)? is .Some(y) { for b in move chart_blocks(y, mut d.spent) { out.push(b) } }
+        return
+    }
+    c = x.below(n, 0, q(NS_DGM, "relIds"))
+    if c != 0 && x.attr_q(c, q(NS_R, "dm")) is .Some(id) {
+        let part = d.rels.part(d.part, id)
+        if part.len() > 0 && d.pkg.xml(part)? is .Some(y) { for b in move diagram_blocks(y) { out.push(b) } }
+    }
+}
+
+fn Pptx.table(mut d: Pptx, x: Xml, n: u32, mut out: Vec<Block>) fails { Error } {
+    let pr = x.find(n, a("tblPr"))
+    let header: u64 = if pr != 0 && x.attr(pr, a("firstRow")) is .Some(v) && flag(v) { 1 } else { 0 }
+    let rows: Vec<u32> = []
+    let r = x.find(n, a("tr"))
+    while r != 0 { rows.push(r); r = x.find_after(r, n, a("tr")) }
+    let g = Grid { spent: d.spent }
+    for i in 0..rows.len() {
+        g.next_row()
+        let c = x.find(rows[i], a("tc"))
+        while c != 0 {
+            let across = x.attr(c, a("hMerge")) is .Some(v) && flag(v)
+            let down = x.attr(c, a("vMerge")) is .Some(v) && flag(v)
+            if across || down { g.covered() }
+            else {
+                let cols: u64 = match x.attr(c, a("gridSpan")) { .Some(v) => std.num.clamp(number(v) ?? 1, 1, 1000), .None => 1 }
+                let tall: u64 = match x.attr(c, a("rowSpan")) { .Some(v) => std.num.clamp(number(v) ?? 1, 1, rows.len() - i), .None => 1 }
+                let blocks: Vec<Block> = []
+                let tx = x.find(c, a("txBody"))
+                if tx != 0 { d.text_body(x, tx, Holder {}, mut blocks) }
+                g.place(blocks, cols, tall)?
+            }
+            c = x.find_after(c, rows[i], a("tc"))
+        }
+    }
+    d.spent = g.spent
+    let t = g.finish()
+    if t.rows.len() == 0 { return }
+    t.header = header_rows(t, header)
+    out.push(.Table(t))
+}

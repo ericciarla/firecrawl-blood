@@ -1,0 +1,43 @@
+namespace fcb
+
+/// What a page says when it is read whole, menus and all.
+priv fn read_md(html: str) -> str { to_markdown(html, "https://e.com/", true).markdown }
+
+test "an element that is left out ends where a browser ends it" {
+    assert read_md("<ul><li hidden>a<li>b</ul><p>rest") == "- b\n\nrest"
+    assert read_md("<ul><li class=\"ad\">a<li>b</ul><p>rest") == "- b\n\nrest"
+    assert read_md("<p style=\"display:none\">a<p>b</p><p>rest") == "b\n\nrest"
+    assert read_md("<table><tr><td class=\"side\">a<td>b</table><p>rest") == "b\n\nrest"
+    assert read_md("<p><a aria-hidden=\"true\"><a aria-hidden=\"true\">x</a></p><p>rest") == "rest"
+    assert read_md("<svg><title/></svg><p>rest") == "rest"
+    assert read_md("<dl><dt hidden>a<dt>b<dd hidden>c<dd>d</dl><p>rest") == "b\n\nd\n\nrest"
+    assert read_md("<div><p hidden>a<div>b</div></div><p>rest") == "b\n\nrest"
+    assert read_md("<div><span hidden>a</div><p>rest") == "rest"
+    assert read_md("<select><option>a<option>b</select><p>rest") == "rest"
+}
+
+test "a picture that is never closed ends at the first element that belongs in no picture" {
+    assert read_md("<svg><g><path d='M0'><symbol id=a><p>one</p><svg><circle></svg><p>two</p>") == "one\n\ntwo"
+    assert read_md("<div><svg><g></div><p>rest") == "rest"
+    assert read_md("<math><mi>x<div>one</div>") == "$$x$$\n\none"
+    // What a picture says about itself is not the page's text, nor its title.
+    let p = to_markdown("<title>T</title><svg><title>icon</title><desc>an icon</desc><text>drawn</text></svg><p>rest", "https://e.com/", true)
+    assert p.title == "T"
+    assert p.markdown == "rest"
+}
+
+test "a link inside a link ends the outer one, and nothing after it is lost" {
+    let md = read_md("<p>one <a href='/a'>two <a href='/b'>three</a> four</a> five</p><p>rest</p>")
+    assert md == "one [two](https://e.com/a) [three](https://e.com/b) four five\n\nrest"
+}
+
+test "a stray end tag ends nothing around it" {
+    assert read_md("<ul><li>a</div></p></span></li><li>b</li></ul><p>rest").contains("- b\n\nrest")
+    assert read_md("<div hidden>a</section></b></td>b</div><p>rest") == "rest"
+    assert read_md("<p>a</li></td></table>b</p>") == "ab"
+}
+
+test "bold and links go on where a block inside them ends" {
+    assert read_md("<div><b>one<p>two</b> three</p></div>") == "**one**\n\n**two** three"
+    assert read_md("<b hidden><p>one</b>two</p><p>rest") == "rest" || read_md("<b hidden><p>one</b>two</p><p>rest") == "two\n\nrest"
+}

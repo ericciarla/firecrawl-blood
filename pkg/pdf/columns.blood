@@ -1,0 +1,754 @@
+/// The order in which the parts of a page are read.
+namespace fcb.pdf
+
+priv const PIECE: u8 = 0
+/// A table whose cells the lines on the page give.
+priv const TABLE: u8 = 1
+/// A long line: not text, but it keeps apart what is above from what is below.
+priv const BAR: u8 = 2
+/// A picture beside or between the text.
+priv const PICTURE: u8 = 3
+
+/// The labels of a chart.
+priv const CHART: u8 = 4
+/// A coloured box beside other text, with text of its own that is read in one go.
+priv const FRAME: u8 = 5
+
+/// Something with a place on the page.
+@derive(Copy)
+priv struct Item {
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    base: f32
+    size: f32
+    chars: u32
+    kind: u8
+    /// It starts with a small letter or ends with a hyphen, as lines of running text do.
+    flowing: bool = false
+    /// It is a number, or a sign that stands for one.
+    figure: bool = false
+    /// It ends in dots that lead to what stands to the right of it.
+    leads: bool = false
+    /// All its letters have one width, as in programs.
+    mono: bool = false
+    /// Its index among the pieces or the tables.
+    at: u32
+}
+
+/// Items on one line, from left to right: `Sheet.order[first..end]`.
+@derive(Copy)
+priv struct Row { first: u32, end: u32, flow: u32 }
+
+/// One page, or the part of it whose text reads in one direction, in reading order.
+priv struct Sheet {
+    items: Vec<Item> = []
+    order: Vec<u32> = []
+    rows: Vec<Row> = []
+    flows: u32 = 0
+    tables: Vec<Grid> = []
+    /// The items of each chart, from top to bottom.
+    charts: Vec<Vec<u32>> = []
+    /// The items in each coloured box, from top to bottom.
+    frames: Vec<Vec<u32>> = []
+    /// The flows that are charts: their rows make no table.
+    drawn: Vec<u32> = []
+    /// How many regions around the one being read are columns.
+    within: u32 = 0
+}
+
+/// Where a region falls apart into columns: a strip that ends at `x`, over `ids[from..to]`.
+@derive(Copy)
+priv struct Gutter { x: f32, from: u64, to: u64, score: f32 }
+
+priv const MAX_SPLITS: u64 = 40
+
+@inline priv fn middle(a: Item) -> f32 { if a.kind == PIECE { a.base - 0.3 * a.size } else { a.y0 } }
+
+/// Puts `ids`, which are sorted from top to bottom, in reading order at the end of `s`.
+@overflow(wrap)
+priv fn arrange(mut s: Sheet, l: Layout, move ids: Vec<u32>, depth: u64, mut b: Budget) {
+    if ids.len() == 0 { return }
+    let g = Gutter { x: 0.0, from: 0, to: 0, score: 0.0 }
+    if depth < MAX_SPLITS && ids.len() > 3 { g = find_gutter(s.items, ids, false, mut b) }
+    let lists = false
+    if depth < MAX_SPLITS && ids.len() >= 30 && g.score < 0.3 * (middle(s.items[ids[ids.len() - 1].to_u64()]) - middle(s.items[ids[0].to_u64()])) {
+        let other = list_gutter(s.items, l, ids, if s.within > 0 { 1 } else { 2 }, mut b)
+        if other.score > 3.0 * g.score { g = other; lists = true }
+    }
+    if g.score <= 0.0 { read_down(mut s, l, move ids, depth, mut b); return }
+    if !lists { peel(s.items, ids, mut g) }
+    let above: Vec<u32> = []
+    let left: Vec<u32> = []
+    let right: Vec<u32> = []
+    let below: Vec<u32> = []
+    for i in 0..ids.len() {
+        if i < g.from { above.push(ids[i]) }
+        else if i >= g.to { below.push(ids[i]) }
+        else if s.items[ids[i].to_u64()].x0 < g.x - 0.5 { left.push(ids[i]) }
+        else { right.push(ids[i]) }
+    }
+    if left.len() == 0 || right.len() == 0 { read_down(mut s, l, move ids, depth, mut b); return }
+    arrange(mut s, l, move above, depth + 1, mut b)
+    // What looks like columns may be a table with much text in its cells.
+    let pieces: Vec<u32> = []
+    let plain = true
+    for x in left { let i = s.items[x.to_u64()]; if i.kind == PIECE { pieces.push(i.at) } else if i.kind == TABLE || i.kind == CHART || i.kind == FRAME { plain = false } }
+    for x in right { let i = s.items[x.to_u64()]; if i.kind == PIECE { pieces.push(i.at) } else if i.kind == TABLE || i.kind == CHART || i.kind == FRAME { plain = false } }
+    let found: Option<Grid> = if plain { banded_table(l, pieces, mut b) } else { .None }
+    if plain && found is .None { found = regular_table(l, pieces, mut b) }
+    if found is .Some(t) {
+        // Titles and notes next to the table are read before it or after it.
+        let used: Vec<u32> = []
+        for (_, p) in t.words { used.push(p) }
+        used.sort_by { x, y => x.cmp(y) }
+        let before: Vec<u32> = []
+        let after: Vec<u32> = []
+        for i in g.from..g.to {
+            let a = s.items[ids[i].to_u64()]
+            if a.kind == BAR || a.kind == PIECE && holds(used, a.at) { continue }
+            if a.y0 < t.y0 { before.push(ids[i]) } else { after.push(ids[i]) }
+        }
+        read_down(mut s, l, move before, depth, mut b)
+        let flow = s.flows
+        s.flows += 1
+        s.items.push(Item { x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1, base: t.y1, size: 1.0, chars: 0, kind: TABLE, at: s.tables.len().to_u32() })
+        s.tables.push(t.clone())
+        s.order.push(s.items.len().to_u32() - 1)
+        s.rows.push(Row { first: s.order.len().to_u32() - 1, end: s.order.len().to_u32(), flow })
+        read_down(mut s, l, move after, depth, mut b)
+        arrange(mut s, l, move below, depth + 1, mut b)
+        return
+    }
+    if l.mostly_rtl { let swap = move left; left = move right; right = move swap }
+    s.within += 1
+    arrange(mut s, l, move left, depth + 1, mut b)
+    arrange(mut s, l, move right, depth + 1, mut b)
+    s.within -= 1
+    arrange(mut s, l, move below, depth + 1, mut b)
+}
+
+/// Whether a sorted list has `x` in it.
+@overflow(wrap)
+priv fn holds(v: Vec<u32>, x: u32) -> bool {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi { let mid = (lo + hi) / 2; if v[mid] < x { lo = mid + 1 } else { hi = mid } }
+    lo < v.len() && v[lo] == x
+}
+
+/// What lies on one side of a strip.
+@derive(Copy)
+priv struct Side { n: u32 = 0, mono: u32 = 0, figures: u32 = 0, long: u32 = 0, flowing: u32 = 0, y0: f32 = 1.0e9, y1: f32 = -1.0e9 }
+
+@inline
+priv fn add_to(mut s: Side, a: Item) {
+    s.n += 1
+    if a.figure { s.figures += 1 }
+    if a.mono { s.mono += 1 }
+    if a.flowing && a.x1 - a.x0 >= 5.0 * a.size { s.flowing += 1 }
+    if a.kind == PICTURE || a.kind == CHART || a.kind == FRAME { s.long += 3 } else if !a.figure && (a.leads || a.x1 - a.x0 >= 10.0 * a.size) { s.long += 1 }
+    s.y0 = f32_min(s.y0, a.y0)
+    s.y1 = f32_max(s.y1, a.y1)
+}
+
+/// The best strip that parts columns of text, or one with a score of 0.
+@overflow(wrap)
+priv fn find_gutter(items: Vec<Item>, ids: Vec<u32>, lists: bool, mut b: Budget) -> Gutter {
+    let best = Gutter { x: 0.0, from: 0, to: 0, score: 0.0 }
+    let starts: Vec<f32> = []
+    let em: f32 = 0.0
+    let weight: f32 = 0.0
+    for i in ids {
+        let a = items[i.to_u64()]
+        if a.kind == BAR { continue }
+        starts.push(a.x0)
+        if a.kind == PIECE { em += a.size * a.chars.to_f32(); weight += a.chars.to_f32() }
+    }
+    if starts.len() < 4 || weight <= 0.0 { return best }
+    em = em / weight
+    starts.sort_by { x, y => order(x, y) }
+    let last: f32 = -1.0e9
+    for x in starts {
+        if x - last < 2.0 { continue }
+        last = x
+        if !spend(mut b, ids.len()) { return best }
+        let left = Side {}
+        let right = Side {}
+        let from: u64 = 0
+        for i in 0..ids.len() {
+            let a = items[ids[i].to_u64()]
+            if a.x0 < x - 0.5 && a.x1 > (if a.kind == BAR { x + 2.0 } else { x - 0.25 * em }) {
+                weigh(items, ids, x, from, i, left, right, em, lists, mut best)
+                left = Side {}
+                right = Side {}
+                from = i + 1
+            } else if a.kind == BAR { continue }
+            else if a.x0 < x - 0.5 { add_to(mut left, a) }
+            else { add_to(mut right, a) }
+        }
+        weigh(items, ids, x, from, ids.len(), left, right, em, lists, mut best)
+    }
+    best
+}
+
+/// The strip between long lists in columns whose lines stand level but make no table. At least `least` strips must part them.
+@overflow(wrap)
+priv fn list_gutter(items: Vec<Item>, l: Layout, ids: Vec<u32>, least: u64, mut b: Budget) -> Gutter {
+    let none = Gutter { x: 0.0, from: 0, to: 0, score: 0.0 }
+    let g = find_gutter(items, ids, true, mut b)
+    if g.score <= 0.0 { return none }
+    let pieces: Vec<u32> = []
+    let chars: u64 = 0
+    let x0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    for i in g.from..g.to {
+        let a = items[ids[i].to_u64()]
+        if a.kind == BAR { continue }
+        if a.kind != PIECE { return none }
+        pieces.push(a.at)
+        chars += a.chars.to_u64()
+        x0 = f32_min(x0, a.x0)
+        x1 = f32_max(x1, a.x1)
+    }
+    if chars > pieces.len() * 40 || !spend(mut b, pieces.len() * 16) { return none }
+    let strips = cut_strips_of(l, mut pieces)
+    if find_valleys(l, pieces, strips, x0, x1, false, mut b).len() < least || loose_table(l, pieces, [], false, mut b) is .Some(_) { return none }
+    g
+}
+
+priv fn cut_strips_of(l: Layout, mut ids: Vec<u32>) -> Vec<Strip> { sort_pieces(l, mut ids); cut_strips(l, mut ids) }
+
+/// Keeps a strip when it is better than the best so far.
+@overflow(wrap)
+priv fn weigh(items: Vec<Item>, ids: Vec<u32>, x: f32, from: u64, to: u64, l: Side, r: Side, em: f32, lists: bool, mut best: Gutter) {
+    if l.n < 2 || r.n < 2 { return }
+    let shared = f32_min(l.y1, r.y1) - f32_max(l.y0, r.y0)
+    if shared < 2.5 * em { return }
+    if l.n + r.n <= 9 {
+        // A title above one of two short blocks does not make a column of it.
+        let n: [u32; 2] = [0; 2]
+        let title: f32 = 0.0
+        let size: f32 = 1.0e9
+        for i in from..to {
+            let o = items[ids[i].to_u64()]
+            if o.kind != PIECE { continue }
+            if o.y1 < f32_max(l.y0, r.y0) - 0.5 * em { title = f32_max(title, o.size); continue }
+            if o.y0 > f32_min(l.y1, r.y1) + 0.5 * em { continue }
+            n[if o.x0 < x - 0.5 { 0 } else { 1 }] += 1
+            size = f32_min(size, o.size)
+        }
+        if (n[0] < 2 || n[1] < 2) && title > 1.2 * size { return }
+    }
+    // The braces of a program that stand further left than its other lines are no column.
+    if l.mono == l.n && r.mono * 10 >= r.n * 8 && l.long * 3 < l.n && share_level(items, ids, x, from, to) <= 0.5 { return }
+    if lists {
+        if l.n >= 10 && r.n >= 10 && l.figures * 10 < l.n && r.figures * 10 < r.n && shared > best.score + 1.0 { best.x = x; best.from = from; best.to = to; best.score = shared }
+        return
+    }
+    let left_text = l.long >= 3 && l.long * 5 >= l.n * 2 || l.flowing >= 5 && l.flowing * 2 >= l.n
+    let right_text = r.long >= 3 && r.long * 5 >= r.n * 2 || r.flowing >= 5 && r.flowing * 2 >= r.n
+    let score = shared
+    if 2.0 * score > best.score && parts_leaders(items, ids, x, from, to) { return }
+    if !left_text && !right_text {
+        // Blocks of short lines are columns when their lines do not stand level.
+        score *= 0.5
+        if l.n < 3 || r.n < 3 || score <= best.score || share_level(items, ids, x, from, to) > 0.5 { return }
+    }
+    else if left_text && right_text { score *= 2.0 }
+    else if score > best.score && are_labels(items, ids, x, from, to, right_text) { return }
+    if score > best.score + 1.0 { best.x = x; best.from = from; best.to = to; best.score = score }
+}
+
+/// Whether a strip lies between dots and the numbers that they lead to.
+@overflow(wrap)
+priv fn parts_leaders(items: Vec<Item>, ids: Vec<u32>, x: f32, from: u64, to: u64) -> bool {
+    let n: u64 = 0
+    let right: u64 = 0
+    for i in from..to {
+        let a = items[ids[i].to_u64()]
+        if a.kind == PIECE && a.x0 >= x - 0.5 && a.x0 < x + 4.0 * a.size { right += 1 }
+        if !a.leads || a.x0 >= x - 0.5 { continue }
+        let more = false
+        let met = false
+        for j in larger(from + 24, i) - 24..lesser(to, i + 25) {
+            let o = items[ids[j].to_u64()]
+            if j == i || o.kind != PIECE || o.x0 < a.x1 || off(o.base, a.base) > 0.25 * a.size { continue }
+            if o.x0 < x - 0.5 { more = true } else { met = true }
+        }
+        if met && !more { n += 1 }
+    }
+    n >= 2 && n * 3 >= right
+}
+
+/// Whether an item stands level with one on the other side of a strip, or with one that reaches over it.
+/// `ids` go from top to bottom.
+@overflow(wrap)
+priv fn stands_level(items: Vec<Item>, ids: Vec<u32>, x: f32, i: u64) -> bool {
+    let a = items[ids[i].to_u64()]
+    let left = a.x0 < x - 0.5
+    for up in 0..2 {
+        for step in 1u64..80 {
+            if up == 0 && i < step || up == 1 && i + step >= ids.len() { break }
+            let o = items[ids[if up == 0 { i - step } else { i + step }].to_u64()]
+            if step > 6 && off(middle(o), middle(a)) > 1.2 * a.size { break }
+            if o.kind == PIECE && (o.x0 < x - 0.5) != left && off(o.base, a.base) < 0.25 * f32_min(o.size, a.size) { return true }
+        }
+    }
+    false
+}
+
+/// How many of the lines on the side that has fewer stand level with one on the other side.
+@overflow(wrap)
+priv fn share_level(items: Vec<Item>, ids: Vec<u32>, x: f32, from: u64, to: u64) -> f32 {
+    let n: [u32; 2] = [0; 2]
+    let level: [u32; 2] = [0; 2]
+    for i in from..to {
+        let a = items[ids[i].to_u64()]
+        if a.kind != PIECE { continue }
+        let side: u64 = if a.x0 < x - 0.5 { 0 } else { 1 }
+        n[side] += 1
+        if stands_level(items, ids, x, i) { level[side] += 1 }
+    }
+    let least: u64 = if n[0] < n[1] { 0 } else { 1 }
+    if n[least] == 0 { 1.0 } else { level[least].to_f32() / n[least].to_f32() }
+}
+
+/// Whether the short side of a band only names the paragraphs beside it, line by line.
+@overflow(wrap)
+priv fn are_labels(items: Vec<Item>, ids: Vec<u32>, x: f32, from: u64, to: u64, short_left: bool) -> bool {
+    let short: u64 = 0
+    let chars: u64 = 0
+    let level: u64 = 0
+    let other: u64 = 0
+    let large: u64 = 0
+    let little: u64 = 0
+    let figures: u64 = 0
+    let least: f32 = 1.0e9
+    let most: f32 = 0.0
+    for i in from..to {
+        let a = items[ids[i].to_u64()]
+        if a.kind != PIECE { continue }
+        if (a.x0 < x - 0.5) != short_left { other += 1; continue }
+        short += 1
+        chars += a.chars.to_u64()
+        let found = stands_level(items, ids, x, i)
+        let lesser_type = false
+        if a.figure { figures += 1 }
+        least = f32_min(least, a.size)
+        most = f32_max(most, a.size)
+        for j in larger(from + 6, i) - 6..lesser(to, i + 7) {
+            let o = items[ids[j].to_u64()]
+            if j != i && o.kind == PIECE && (o.x0 < x - 0.5) != short_left {
+                if a.size > 1.8 * o.size { large += 1; break }
+                if a.size < 0.88 * o.size { lesser_type = true }
+            }
+        }
+        if lesser_type { little += 1 }
+        if found { level += 1 }
+    }
+    // Type much larger than the text beside it is a title.
+    if large * 2 > short { return false }
+    // A few words in smaller type beside long text are notes in the margin.
+    if figures == 0 && little * 10 >= short * 8 && short * 3 <= other && most < 1.05 * least { return false }
+    if level * 10 >= short * 9 && figures * 10 >= short * 8 { return true }
+    // The label of the first line or the last may reach over the strip.
+    if level * 10 >= short * 7 && figures * 10 >= short * 9 { return true }
+    level * 10 >= short * 7 && (short * 10 <= other * 7 || chars <= short * 3)
+}
+
+/// Leaves a line or two at the top or the bottom of a band out of it when they stand well apart,
+/// as running headers and page numbers do.
+@overflow(wrap)
+priv fn peel(items: Vec<Item>, ids: Vec<u32>, mut g: Gutter) {
+    let count: u64 = 0
+    let i = g.from
+    let bottom: f32 = -1.0e9
+    while i < g.to && count <= 6 {
+        let a = items[ids[i].to_u64()]
+        if a.kind == BAR { i += 1; continue }
+        if count > 0 && a.y0 - bottom > 1.4 * a.size {
+            let r = false
+            for j in g.from..i { if items[ids[j].to_u64()].kind != BAR && items[ids[j].to_u64()].x0 >= g.x - 0.5 { r = true } }
+            if r && bottom - items[ids[g.from].to_u64()].y0 < 4.0 * f32_max(a.size, items[ids[i - 1].to_u64()].size) { g.from = i }
+            break
+        }
+        bottom = f32_max(bottom, a.y1)
+        count += 1
+        i += 1
+    }
+    count = 0
+    i = g.to
+    let top: f32 = 1.0e9
+    while i > g.from + 1 && count <= 6 {
+        i -= 1
+        let a = items[ids[i].to_u64()]
+        if a.kind == BAR { continue }
+        if count > 0 && top - a.y1 > 1.4 * a.size {
+            if count <= 4 {
+                let l = false
+                for j in i + 1..g.to { if items[ids[j].to_u64()].kind != BAR && items[ids[j].to_u64()].x0 < g.x - 0.5 { l = true } }
+                if l { g.to = i + 1 }
+            }
+            break
+        }
+        top = f32_min(top, a.y0)
+        count += 1
+    }
+}
+
+/// Whether a line begins or ends in the middle of a sentence.
+priv fn is_flowing(l: Layout, p: Piece) -> bool {
+    let w = l.words[p.first.to_u64()]
+    let e = l.words[p.end.to_u64() - 1]
+    if p.chars < 8 || w.end - w.first == 0 || e.end - e.first < 3 { return false }
+    is_small(l.letters[w.first.to_u64()]) || l.letters[e.end.to_u64() - 1] == '-' && is_small(l.letters[e.end.to_u64() - 2])
+}
+
+/// Reads a region line by line, and each line from left to right.
+@overflow(wrap)
+priv fn read_down(mut s: Sheet, l: Layout, move ids: Vec<u32>, depth: u64, mut b: Budget) {
+    let flow = s.flows
+    s.flows += 1
+    let i: u64 = 0
+    let line: Vec<u32> = []
+    if !spend(mut b, ids.len() * 4) { return }
+    // Where a note in the margin stands, 1 + how many of them there were before it.
+    let notes = place_notes(s.items, l, mut ids, mut b)
+    while i < ids.len() {
+        let a = s.items[ids[i].to_u64()]
+        if a.kind == BAR || a.kind == PICTURE { i += 1; continue }
+        if i < notes.len() && notes[i] {
+            let first = s.order.len().to_u32()
+            s.order.push(ids[i])
+            i += 1
+            while i < ids.len() && notes[i] && off(s.items[ids[i].to_u64()].base, a.base) < 0.3 * a.size { s.order.push(ids[i]); i += 1 }
+            s.rows.push(Row { first, end: s.order.len().to_u32(), flow })
+            continue
+        }
+        if a.kind == CHART { read_chart(mut s, a.at.to_u64()); i += 1; flow = s.flows; s.flows += 1; continue }
+        if a.kind == FRAME {
+            // Text to the left of a box is read before it, with the lines that go on below it.
+            let end = i
+            let last = a.y0
+            for j in i + 1..ids.len() {
+                let o = s.items[ids[j].to_u64()]
+                if o.kind == FRAME || o.kind == TABLE || o.kind == CHART { break }
+                if o.kind != PIECE { continue }
+                if o.base < a.y1 { if o.x1 < a.x0 + 1.0 { last = o.base; end = j }; continue }
+                if end == i || o.base - last > 1.9 * o.size { break }
+                last = o.base
+                end = j
+            }
+            if end > i && spend(mut b, end - i) {
+                let own = ids[i]
+                for j in i..end { ids[j] = ids[j + 1] }
+                ids[end] = own
+                s.items[own.to_u64()].y1 = a.y0
+                continue
+            }
+            let own = std.mem.take(mut s.frames[a.at.to_u64()])
+            arrange(mut s, l, move own, depth + 1, mut b)
+            i += 1
+            flow = s.flows
+            s.flows += 1
+            continue
+        }
+        line.clear()
+        line.push(ids[i])
+        let base = a.base
+        let size = a.size
+        i += 1
+        if a.kind == PIECE {
+            while i < ids.len() {
+                let o = s.items[ids[i].to_u64()]
+                if i < notes.len() && notes[i] { break }
+                if o.kind == TABLE || o.kind == CHART || o.kind == FRAME || o.kind == PIECE && off(o.base, base) > 0.4 * f32_min(f32_max(size, o.size), 1.6 * f32_min(size, o.size)) { break }
+                if o.kind == PIECE { line.push(ids[i]) }
+                i += 1
+            }
+        }
+        if line.len() > 1 { sort_across(s.items, mut line) }
+        let first = s.order.len().to_u32()
+        for x in line { s.order.push(x) }
+        s.rows.push(Row { first, end: s.order.len().to_u32(), flow })
+    }
+}
+
+/// Moves words that stand in the margin beside running text to the start of the paragraph they stand
+/// at, and answers which of `ids` these are.
+@overflow(wrap)
+priv fn place_notes(items: Vec<Item>, l: Layout, mut ids: Vec<u32>, mut b: Budget) -> Vec<bool> {
+    // The edge at which most long lines start, and how far to the right they reach.
+    let starts: Vec<f32> = []
+    let right: f32 = -1.0e9
+    for i in ids { let a = items[i.to_u64()]; if a.kind == PIECE && a.chars >= 25 { starts.push(a.x0); right = f32_max(right, a.x1) } }
+    if starts.len() < 4 || !spend(mut b, ids.len() * 4) { return [] }
+    starts.sort_by { x, y => order(x, y) }
+    let edge: f32 = 0.0
+    let most: u64 = 0
+    let from: u64 = 0
+    for i in 0..starts.len() {
+        while starts[i] - starts[from] > 2.0 { from += 1 }
+        if i - from + 1 > most { most = i - from + 1; edge = starts[from] }
+    }
+    if most < 4 || most * 2 < starts.len() { return [] }
+    let is_one: Vec<bool> = Vec.filled(ids.len(), false)
+    let count: u64 = 0
+    let last: f32 = -1.0e9
+    for i in 0..ids.len() {
+        let a = items[ids[i].to_u64()]
+        if a.kind == TABLE || a.kind == FRAME || a.kind == CHART { return [] }
+        if a.kind != PIECE || a.x1 > edge - 0.6 * a.size || !is_note(items, l, ids, i, edge, a.base - last < 1.6 * a.size) { continue }
+        is_one[i] = true
+        if a.base - last > 1.6 * a.size { count += 1 }
+        last = a.base
+    }
+    if count == 0 || most < count * 3 { return [] }
+    let old = ids.clone()
+    // For each of `old`, the place in it that a note goes to.
+    let to: Vec<u64> = Vec.from_fn(old.len()) { i => i }
+    let place: u64 = 0
+    last = -1.0e9
+    for i in 0..old.len() {
+        if !is_one[i] { continue }
+        let a = items[old[i].to_u64()]
+        if a.base - last > 1.6 * a.size { place = paragraph_at(items, old, is_one, i, edge, right) }
+        last = a.base
+        to[i] = place
+    }
+    // A note goes before the line that stood at its place.
+    let order_of: Vec<u64> = Vec.from_fn(old.len()) { i => i }
+    order_of.sort_by { x, y => if to[x] != to[y] { to[x].cmp(to[y]) } else if is_one[x] != is_one[y] { if is_one[x] { .Less } else { .Greater } } else { x.cmp(y) } }
+    let out: Vec<bool> = []
+    for i in 0..old.len() { ids[i] = old[order_of[i]]; out.push(is_one[order_of[i]]) }
+    out
+}
+
+/// Whether words to the left of a column of text are a note in smaller type or a bold title beside a paragraph.
+@overflow(wrap)
+priv fn is_note(items: Vec<Item>, l: Layout, ids: Vec<u32>, i: u64, edge: f32, after_note: bool) -> bool {
+    let a = items[ids[i].to_u64()]
+    if a.figure || a.chars < 4 || a.chars > 60 { return false }
+    let p = l.pieces[a.at.to_u64()]
+    let bold = true
+    let letters: u32 = 0
+    for w in p.first.to_u64()..p.end.to_u64() {
+        let x = l.words[w]
+        if x.style & BOLD == 0 { bold = false }
+        for j in x.first.to_u64()..x.end.to_u64() { let c = l.letters[j]; if is_capital(c) || is_small(c) || is_foreign(c) { letters += 1 } }
+    }
+    if letters * 2 < a.chars { return false }
+    let first = l.letters[l.words[p.first.to_u64()].first.to_u64()]
+    let last = l.letters[l.words[p.end.to_u64() - 1].end.to_u64() - 1]
+    let title = bold && letters * 10 >= a.chars * 8 && last != ')'
+    // `[NIST CMVP]` is the key of a reference.
+    if first == '[' || first == '(' { return false }
+    // Beside a formula or a name in small type, few letters are part of what stands there.
+    if !bold && letters < 8 && !after_note { return false }
+    let beside = false
+    for j in larger(i, 8) - 8..lesser(ids.len(), i + 9) {
+        let o = items[ids[j].to_u64()]
+        if j == i || o.kind != PIECE || off(o.x0, edge) > 5.0 * o.size || o.x0 < edge - 2.0 || off(o.base, a.base) > 0.9 * o.size { continue }
+        if off(o.base, a.base) < 0.3 * a.size && off(o.size, a.size) < 0.03 * a.size && (!bold || l.words[l.pieces[o.at.to_u64()].first.to_u64()].style & BOLD != 0) { return false }
+        if o.chars >= 20 && o.size < 1.4 * a.size && (a.size < 0.97 * o.size || title && a.size < 1.6 * o.size) { beside = true }
+    }
+    beside
+}
+
+/// The first line of the paragraph that the note `i` stands beside.
+@overflow(wrap)
+priv fn paragraph_at(items: Vec<Item>, ids: Vec<u32>, notes: Vec<bool>, i: u64, edge: f32, right: f32) -> u64 {
+    let a = items[ids[i].to_u64()]
+    // The line level with it, or the one above it.
+    let at = ids.len()
+    for j in larger(i, 8) - 8..lesser(ids.len(), i + 8) {
+        let o = items[ids[j].to_u64()]
+        if notes[j] || o.kind != PIECE || o.x0 < edge - 2.0 { continue }
+        if o.base <= a.base + 0.5 * a.size { at = j } else if at == ids.len() { return j } else { break }
+    }
+    if at == ids.len() { return i }
+    let steps: u64 = 0
+    while at > 0 && steps < 60 {
+        steps += 1
+        let o = items[ids[at].to_u64()]
+        if o.x0 > edge + 0.8 * o.size && o.x0 < edge + 5.0 * o.size { break }
+        // The line above it.
+        let j = at
+        let found = false
+        while j > 0 { j -= 1; let p = items[ids[j].to_u64()]; if p.kind == PIECE && !notes[j] && p.x0 >= edge - 2.0 { found = true; break } }
+        if !found { break }
+        let p = items[ids[j].to_u64()]
+        if o.base - p.base > 1.45 * o.size || off(p.size, o.size) > 0.1 * o.size || p.x1 < right - 4.0 * p.size && o.base - p.base > 0.3 * o.size { break }
+        at = j
+    }
+    at
+}
+
+/// Reads the labels of a chart line by line, in a flow of their own.
+@overflow(wrap)
+priv fn read_chart(mut s: Sheet, at: u64) {
+    let ids = s.charts[at].clone()
+    let flow = s.flows
+    s.flows += 1
+    s.drawn.push(flow)
+    let i: u64 = 0
+    while i < ids.len() {
+        let a = s.items[ids[i].to_u64()]
+        let line: Vec<u32> = []
+        while i < ids.len() && s.items[ids[i].to_u64()].base - a.base <= 0.4 * a.size { line.push(ids[i]); i += 1 }
+        if line.len() == 0 { i += 1; continue }
+        sort_across(s.items, mut line)
+        let first = s.order.len().to_u32()
+        for x in line { s.order.push(x) }
+        s.rows.push(Row { first, end: s.order.len().to_u32(), flow })
+    }
+}
+
+priv fn sort_across(items: Vec<Item>, mut line: Vec<u32>) { line.sort_by { x, y => order(items[x.to_u64()].x0, items[y.to_u64()].x0) } }
+
+priv fn is_mono(l: Layout, p: Piece) -> bool {
+    for k in p.first..p.end { if l.words[k.to_u64()].style & MONO == 0 { return false } }
+    p.end > p.first
+}
+
+/// Puts one direction of a page in reading order. `before` holds the wide lines of the page before, and then those of this one.
+@overflow(wrap)
+priv fn read_order(mut l: Layout, page: Page, fonts: Vec<Font>, turn: u8, mut before: Vec<Seg>, mut b: Budget) -> Sheet {
+    let s = Sheet {}
+    let drawn = gather_lines(page, turn, mut b)
+    let charts = find_charts(l, drawn, mut b)
+    let lines = without_charts(drawn, charts)
+    lines.before = std.mem.take(mut before)
+    for x in bars_of(drawn) { if x.hi - x.lo > 0.5 * page.width.to_f32() && before.len() < 1000 { before.push(x) } }
+    for _ in charts { s.charts.push([]) }
+    s.tables = find_sums(mut l, lines, fonts, mut b)
+    // Those that stand alone first: the frame of a card around them would take their words.
+    for t in find_cut(mut l, lines, fonts, true, mut b) { s.tables.push(t.clone()) }
+    for t in find_grids(mut l, lines, fonts, mut b) { s.tables.push(t.clone()) }
+    for t in find_cut(mut l, lines, fonts, false, mut b) { s.tables.push(t.clone()) }
+    for t in find_ruled(mut l, lines, fonts, mut b) { s.tables.push(t.clone()) }
+    for i in 0..s.tables.len() {
+        let t = s.tables[i]
+        s.items.push(Item { x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1, base: t.y1, size: 1.0, chars: 0, kind: TABLE, at: i.to_u32() })
+    }
+    // Behind a scan every letter may have one width.
+    let hidden: u64 = 0
+    for r in page.runs { if r.style & UNSEEN != 0 { hidden += (r.end - r.first).to_u64() } }
+    let seen = hidden * 2 < page.chars.len()
+    for i in 0..l.pieces.len() {
+        let p = l.pieces[i]
+        s.items.push(Item { x0: p.x0, y0: p.y0, x1: p.x1, y1: p.y1, base: p.base, size: p.size, chars: p.chars, kind: PIECE, flowing: is_flowing(l, p), figure: is_figure(l, p) || p.chars == 1 && !is_bullet(l.letters[l.words[p.first.to_u64()].first.to_u64()]), leads: is_leader(l, l.words[p.end.to_u64() - 1]), mono: seen && is_mono(l, p), at: i.to_u32() })
+    }
+    // The labels of a chart are one item.
+    let labels: Vec<u32> = []
+    for i in 0..s.items.len() {
+        let a = s.items[i]
+        let chart = charts.len()
+        if a.kind == PIECE { for c in 0..charts.len() { if covers(charts[c], (a.x0 + a.x1) / 2.0, a.base - 0.35 * a.size) { chart = c; break } } }
+        if chart < charts.len() { s.charts[chart].push(i.to_u32()); labels.push(i.to_u32()) }
+    }
+    for c in 0..charts.len() {
+        if s.charts[c].len() == 0 { continue }
+        let own = std.mem.take(mut s.charts[c])
+        own.sort_by { x, y => order(s.items[x.to_u64()].base, s.items[y.to_u64()].base) }
+        s.charts[c] = move own
+        let r = charts[c]
+        s.items.push(Item { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1, base: r.y1, size: 1.0, chars: 0, kind: CHART, at: c.to_u32() })
+    }
+    labels.sort_by { x, y => x.cmp(y) }
+    let wide = (if turn % 2 == 0 { page.width } else { page.height }).to_f32()
+    let bars: u64 = 0
+    for r in page.rules {
+        let t = turned_rule(r, turn, page.width.to_f32(), page.height.to_f32())
+        if t.y1 - t.y0 > 1.0 || t.x1 - t.x0 < 0.3 * wide || bars >= 2_000 { continue }
+        bars += 1
+        s.items.push(Item { x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1, base: t.y0, size: 1.0, chars: 0, kind: BAR, at: 0 })
+    }
+    for q in page.pictures {
+        let t = turned_rule(Rule { x0: q.x0.to_f32(), y0: q.y0.to_f32(), x1: q.x1.to_f32(), y1: q.y1.to_f32(), thick: 0.0 }, turn, page.width.to_f32(), page.height.to_f32())
+        let w = t.x1 - t.x0
+        let h = t.y1 - t.y0
+        if w < 24.0 || h < 24.0 || w * h > 0.5 * (page.width * page.height).to_f32() || bars >= 2_000 { continue }
+        bars += 1
+        // Text over it makes it a background.
+        let covered = for p in l.pieces { let x = (p.x0 + p.x1) / 2.0; if x > t.x0 && x < t.x1 && p.base > t.y0 && p.base < t.y1 { break true } } else { false }
+        if !covered && spend(mut b, l.pieces.len()) { s.items.push(Item { x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1, base: t.y1, size: 1.0, chars: 0, kind: PICTURE, at: 0 }) }
+    }
+    let taken: Vec<bool> = Vec.filled(s.items.len(), false)
+    for i in labels { taken[i.to_u64()] = true }
+    let boxes: Vec<Rule> = []
+    for p in page.panels {
+        let t = turned_rule(Rule { x0: p.x0, y0: p.y0, x1: p.x1, y1: p.y1, thick: 0.0 }, turn, page.width.to_f32(), page.height.to_f32())
+        if t.x1 - t.x0 >= 60.0 && t.y1 - t.y0 >= 40.0 && t.x1 - t.x0 <= 0.8 * wide { boxes.push(t) }
+    }
+    for r in page.rounds {
+        let t = turned_rule(r, turn, page.width.to_f32(), page.height.to_f32())
+        if t.x1 - t.x0 >= 60.0 && t.y1 - t.y0 >= 40.0 && t.x1 - t.x0 <= 0.8 * wide { boxes.push(t) }
+    }
+    box_items(mut s, boxes, mut taken, mut b)
+    let ids: Vec<u32> = []
+    for i in 0..s.items.len() { if i >= taken.len() || !taken[i] { ids.push(i.to_u32()) } }
+    if !spend(mut b, ids.len() * 10) { return s }
+    sort_down(s.items, mut ids)
+    arrange(mut s, l, move ids, 0, mut b)
+    find_open(mut l, mut s, lines, mut b)
+    join_heads(l, mut s, mut b)
+    s
+}
+
+/// Makes one item of each coloured box that has text in it and other text beside it.
+@overflow(wrap)
+priv fn box_items(mut s: Sheet, boxes: Vec<Rule>, mut taken: Vec<bool>, mut b: Budget) {
+    if boxes.len() > 300 { return }
+    // The largest first, so that a box within a box stays part of it.
+    let all = boxes.clone()
+    all.sort_by { x, y => order((y.x1 - y.x0) * (y.y1 - y.y0), (x.x1 - x.x0) * (x.y1 - x.y0)) }
+    let n = s.items.len()
+    for r in all {
+        if !spend(mut b, n * 2) { continue }
+        let own: Vec<u32> = []
+        let beside: Vec<f32> = []
+        let clean = for i in 0..n {
+            let a = s.items[i]
+            if a.kind == BAR { if a.y0 > r.y0 && a.y0 < r.y1 && a.x0 >= r.x0 - 1.0 && a.x1 <= r.x1 + 1.0 { own.push(i.to_u32()) }; continue }
+            if a.x1 < r.x0 + 1.0 || a.x0 > r.x1 - 1.0 {
+                if !taken[i] && a.kind == PIECE && a.base > r.y0 && a.base < r.y1 { beside.push(a.base) }
+                continue
+            }
+            let mid = if a.kind == PIECE { a.base - 0.35 * a.size } else { (a.y0 + a.y1) / 2.0 }
+            if mid < r.y0 || mid > r.y1 { continue }
+            if taken[i] || a.x0 < r.x0 - 2.0 || a.x1 > r.x1 + 2.0 { break false }
+            own.push(i.to_u32())
+        } else { true }
+        if !clean || beside.len() < 2 { continue }
+        // A coloured column of a table has its lines level with those beside it.
+        let lines: u64 = 0
+        let level: u64 = 0
+        for i in own {
+            let a = s.items[i.to_u64()]
+            if a.kind != PIECE { continue }
+            lines += 1
+            for y in beside { if off(y, a.base) < 0.2 * a.size { level += 1; break } }
+        }
+        if lines < 3 || level * 2 > lines || !spend(mut b, lines * beside.len()) { continue }
+        for i in own { taken[i.to_u64()] = true }
+        sort_down(s.items, mut own)
+        s.items.push(Item { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1, base: r.y1, size: 1.0, chars: 0, kind: FRAME, at: s.frames.len().to_u32() })
+        s.frames.push(move own)
+    }
+}
+
+priv fn sort_down(items: Vec<Item>, mut ids: Vec<u32>) { ids.sort_by { x, y => order(middle(items[x.to_u64()]), middle(items[y.to_u64()])) } }
+
+/// A line of the page in the frame of text that is turned.
+priv fn turned_rule(r: Rule, turn: u8, w: f32, h: f32) -> Rule {
+    let t = match turn {
+        0 => r,
+        1 => Rule { x0: h - r.y1, x1: h - r.y0, y0: r.x0, y1: r.x1, thick: r.thick },
+        2 => Rule { x0: w - r.x1, x1: w - r.x0, y0: h - r.y1, y1: h - r.y0, thick: r.thick },
+        _ => Rule { x0: r.y0, x1: r.y1, y0: w - r.x1, y1: w - r.x0, thick: r.thick },
+    }
+    Rule { x0: f32_min(t.x0, t.x1), x1: f32_max(t.x0, t.x1), y0: f32_min(t.y0, t.y1), y1: f32_max(t.y0, t.y1), thick: t.thick }
+}

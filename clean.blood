@@ -1,0 +1,173 @@
+/// The `html` format: the page's own HTML without what is not content, the addresses of links and
+/// images made whole. What to leave out is decided by the same rules as for Markdown.
+namespace fcb
+
+/// An element whose end tag has not been written.
+@derive(Copy) priv struct Unclosed {
+    node: u32
+    end: u32
+}
+
+priv struct Cleaner {
+    out: std.bytes.Bytes
+    site: Site
+    place: Place
+    room: u64
+    open: Vec<Unclosed> = []
+    /// How many pre and a elements are open.
+    pres: u64 = 0
+    links: u64 = 0
+    heading: u64 = 0
+}
+
+/// Pushes the name of an element: from its start tag, or from its key when a browser put it there.
+priv fn push_tag(mut out: std.bytes.Bytes, h: [u8], x: Node) {
+    if x.attrs > x.at + 1 {
+        for b in h[(x.at.to_u64() + 1)..x.attrs.to_u64()] { out.push_byte(lower_byte(b)) }
+        return
+    }
+    let k = x.tag
+    while k > 0 { out.push_byte((k & 255).to_u8()); k = k >> 8 }
+}
+
+/// Pushes ` name="..."` with the value as the page wrote it.
+priv fn push_attr(mut out: std.bytes.Bytes, name: [u8], v: [u8]) {
+    out.push_byte(' ')
+    out.push_bytes(name)
+    out.push_str("=\"")
+    let run: u64 = 0
+    while true {
+        let i = std.bytes.find_byte(v, run, v.len, '"')
+        out.push_bytes(v[run..i])
+        if i >= v.len { break }
+        out.push_str("&quot;")
+        run = i + 1
+    }
+    out.push_byte('"')
+}
+
+/// Pushes an address that is not from the page's own text: its ampersands need escaping.
+priv fn push_address(mut out: std.bytes.Bytes, name: str, u: [u8]) {
+    let v = std.bytes.Bytes.with_capacity(u.len + 16)
+    for b in u { if b == '&' { v.push_str("&amp;") } else { v.push_byte(b) } }
+    push_attr(mut out, name, v.view_of())
+}
+
+/// A link or an image, with its address made whole. One that leads nowhere on the web stays as it is.
+priv fn push_addressed(mut c: Cleaner, h: [u8], x: Node, name: str) {
+    let want = k(name)
+    let u = std.bytes.Bytes.new()
+    let found = if x.tag == K_IMG { let (src, _) = image_source(h, x); push_abs(mut u, c.site, src.view_of(), false) } else { push_abs_attr(mut u, c.site, h, node_attr(h, x, want), true) }
+    let done = false
+    let i = x.attrs.to_u64()
+    while next_attr(h, mut i, x.after.to_u64() - 1) is .Some((n, v)) {
+        if found && key(h, n.s, n.e) == want {
+            if !done { push_address(mut c.out, name, u.view_of()) }
+            done = true
+        } else { push_attr(mut c.out, h[n.s..n.e], h[v.s..v.e]) }
+    }
+    if found && !done { push_address(mut c.out, name, u.view_of()) }
+}
+
+/// Whether an svg is a drawing with words in it and not an icon.
+priv fn is_diagram(mut c: Cleaner, h: [u8], t: Tree, i: u64, at: Attrs) -> bool {
+    if c.links > 0 || (at.aria_hidden.on && eq(h[at.aria_hidden.s..at.aria_hidden.e], "true")) { return false }
+    let j = i + 1
+    while j < t.nodes[i].end.to_u64() && c.place.peek > 0 {
+        if t.nodes[j].tag == K_TEXT { return true }
+        c.place.peek -= 1
+        j += 1
+    }
+    false
+}
+
+priv const K_TEXT: u64 = k("text");
+priv const K_STYLE: u64 = k("style");
+
+/// Whether an element is left out though nobody asked for that.
+priv fn is_left_out(mut c: Cleaner, h: [u8], t: Tree, i: u64, x: Node) -> bool {
+    if !c.place.main_only || c.pres > 0 || x.what & W_FOREIGN != 0 { return false }
+    if x.tag == K_SELECT || x.tag == K_INPUT || x.tag == K_TEXTAREA { return true }
+    let at = if x.after.to_u64() > x.attrs.to_u64() + 1 { parse_attrs(h, x.attrs.to_u64(), x.after.to_u64() - 1) } else { Attrs {} }
+    if x.tag == K_SVG && !is_diagram(mut c, h, t, i, at) { return true }
+    if is_hidden(h, t, i, at) || is_chrome(c.place, h, t, i, at) || is_furniture(c.place, h, t, i, at) { return true }
+    x.tag == K_BUTTON && !button_reads(mut c.place, h, t, i, c.heading)
+}
+
+/// Writes the end tags of what ends before node `i`.
+priv fn close_tags(mut c: Cleaner, h: [u8], t: Tree, i: u64) {
+    while c.open.len() > 0 {
+        let o = c.open[c.open.len() - 1]
+        if o.end.to_u64() > i { return }
+        c.open.truncate(c.open.len() - 1)
+        let x = t.nodes[o.node.to_u64()]
+        c.out.push_str("</")
+        push_tag(mut c.out, h, x)
+        c.out.push_byte('>')
+        if x.tag == K_PRE { c.pres -= 1 }
+        if x.tag == K_A { c.links -= 1 }
+        if x.tag == K_MAIN || x.tag == K_ARTICLE { c.place.in_main -= 1 }
+        if c.heading == o.node.to_u64() { c.heading = 0 }
+    }
+}
+
+priv fn open_tag(mut c: Cleaner, h: [u8], x: Node, i: u64) {
+    c.out.push_byte('<')
+    push_tag(mut c.out, h, x)
+    let (from, to) = (x.attrs.to_u64(), x.after.to_u64())
+    if to > from + 1 {
+        if x.tag == K_A { push_addressed(mut c, h, x, "href") }
+        else if x.tag == K_IMG { push_addressed(mut c, h, x, "src") }
+        else { c.out.push_bytes(std.bytes.trim_ascii_end(h[from..(to - 1)])) }
+    }
+    c.out.push_byte('>')
+    if x.what & W_VOID != 0 || (to > from + 1 && h[to - 2] == '/' && x.end.to_u64() == i + 1 && (x.what & W_FOREIGN != 0 || x.tag == K_SVG || x.tag == K_MATH)) { return }
+    if x.tag == K_PRE { c.pres += 1 }
+    if x.tag == K_A { c.links += 1 }
+    if x.tag == K_MAIN || x.tag == K_ARTICLE { c.place.in_main += 1 }
+    if x.what & W_HEADING != 0 && c.heading == 0 { c.heading = i }
+    // Bold and links may end before a block that started inside them.
+    let o = Unclosed { node: i.to_u32(), end: x.end }
+    let j = c.open.len()
+    c.open.push(o)
+    while j > 0 && c.open[j - 1].end < o.end {
+        c.open[j] = c.open[j - 1]
+        j -= 1
+        c.open[j] = o
+    }
+}
+
+/// Writes a page as HTML, and says whether it was too large to be written whole.
+priv fn write_html(html: str, t: Tree, site: Site, place: Place, picks: Picks) -> (str, bool) {
+    let h: [u8] = html
+    let c = Cleaner { out: std.bytes.Bytes.with_capacity(std.num.min(h.len / 4 + 1024, 1 << 20)), site: site.clone(), place, room: room_for(h) }
+    let n = t.nodes.len()
+    let i: u64 = 1
+    let inside: u64 = 0
+    let cut = false
+    while i < n {
+        close_tags(mut c, h, t, i)
+        if c.out.len() > c.room { cut = true; break }
+        let x = t.nodes[i]
+        let next = x.end.to_u64()
+        if is_out(picks, i) { i = next; continue }
+        let chosen = is_chosen(picks, i)
+        if picks.include.len() > 0 && i >= inside {
+            if !chosen { i += 1; continue }
+            inside = next
+            if c.out.len() > 0 { c.out.push_byte('\n') }
+        }
+        if x.tag == 0 { c.out.push_bytes(h[x.at.to_u64()..x.after.to_u64()]); i += 1; continue }
+        if x.tag == K_NOSCRIPT && x.what == 0 { i += 1; continue }
+        if x.tag == K_SCRIPT || x.tag == K_STYLE || (x.what & W_IN_HEAD != 0 && x.tag != K_HTML && x.tag != K_BODY) { i = next; continue }
+        if !chosen && is_left_out(mut c, h, t, i, x) { i = next; continue }
+        open_tag(mut c, h, x, i)
+        i += 1
+    }
+    close_tags(mut c, h, t, n)
+    (text_of(move c.out), cut)
+}
+
+/// Bytes that what is written of a page may have: far more than any real page needs, but a page
+/// can ask for a long address to be written many times.
+priv fn room_for(h: [u8]) -> u64 { h.len * 8 + 1_048_576 }

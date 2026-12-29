@@ -1,0 +1,485 @@
+/// Excel workbooks in XML: XLSX and XLSM. Worksheets can be huge, so they are read as a stream of
+/// tags instead of a tree.
+namespace fcb.office
+
+priv fn s(name: str) -> u64 { q(NS_S, name) }
+
+priv const REL_STRINGS: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings")
+priv const REL_VML: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing")
+
+/// A cursor over the tags of an XML text. Names are without their prefix.
+struct Tags {
+    text: view str
+    d: [u8]
+    i: u64 = 0
+    /// Where the current tag starts.
+    from: u64 = 0
+    /// The current tag's name, and its attributes after it.
+    a: u64 = 0
+    b: u64 = 0
+    end: u64 = 0
+    closing: bool = false
+    /// Closed in itself, as `<v/>`.
+    empty: bool = false
+}
+
+priv fn tags_of(t: str) -> Tags from { t } { Tags { text: t, d: t } }
+
+/// Moves to the next tag. False at the end.
+fn Tags.next(mut t: Tags) -> bool {
+    let n = t.d.len()
+    loop {
+        if t.i >= n { return false }
+        let i = std.bytes.find_byte(t.d, t.i, n, '<')
+        if i + 1 >= n { t.i = n; return false }
+        let c = t.d[i + 1]
+        if c == '!' || c == '?' {
+            let rest = t.d[i..]
+            if rest.starts_with(b"<!--") { t.i = std.num.min(find_seq(t.d, i + 4, b"-->") + 3, n) }
+            else if rest.starts_with(b"<![CDATA[") { t.i = std.num.min(find_seq(t.d, i, b"]]>") + 3, n) }
+            else if c == '?' { t.i = std.num.min(find_seq(t.d, i, b"?>") + 2, n) }
+            else { t.i = past_declaration(t.d, i + 2) }
+            continue
+        }
+        t.from = i
+        t.closing = c == '/'
+        t.a = if t.closing { i + 2 } else { i + 1 }
+        t.b = t.a
+        while t.b < n && !ends_name(t.d[t.b]) { if t.d[t.b] == ':' { t.a = t.b + 1 }; t.b += 1 }
+        // The end of the tag, past any quoted `>`.
+        let e = t.b
+        loop {
+            e = std.bytes.find_byte3(t.d, e, n, '>', '"', '\'')
+            if e >= n || t.d[e] == '>' { break }
+            e = std.bytes.find_byte(t.d, e + 1, n, t.d[e]) + 1
+            if e >= n { e = n; break }
+        }
+        t.end = std.num.min(e, n)
+        t.empty = t.end > t.b && t.d[t.end - 1] == '/'
+        t.i = std.num.min(t.end + 1, n)
+        return true
+    }
+}
+
+@inline fn Tags.is(t: Tags, name: [u8]) -> bool { t.b - t.a == name.len() && std.bytes.eq(t.d[t.a..t.b], name) }
+
+/// The next attribute from `at` on: its name and its value as places in the text, and where to go
+/// on. The name is empty after the last.
+fn Tags.attr(t: Tags, at: u64) -> (u64, u64, u64, u64, u64) {
+    let i = at
+    while i < t.end && (is_ws(t.d[i]) || t.d[i] == '/') { i += 1 }
+    let a = i
+    while i < t.end && !ends_name(t.d[i]) { i += 1 }
+    let b = i
+    while i < t.end && is_ws(t.d[i]) { i += 1 }
+    if i >= t.end || t.d[i] != '=' { return (a, if b > a { b } else { a }, i, i, std.num.max(i, a + 1)) }
+    i += 1
+    while i < t.end && is_ws(t.d[i]) { i += 1 }
+    if i >= t.end { return (a, b, i, i, i) }
+    let quote = t.d[i]
+    if quote != '"' && quote != '\'' { return (a, b, i, i, i + 1) }
+    let e = std.bytes.find_byte(t.d, i + 1, t.end, quote)
+    (a, b, i + 1, e, e + 1)
+}
+
+/// An attribute's value as it is written, by its full name, or an empty text.
+fn Tags.get(t: Tags, name: [u8]) -> [u8] from { t } {
+    let at = t.b
+    while at < t.end {
+        let v = t.attr(at)
+        if v.1 - v.0 == name.len() && std.bytes.eq(t.d[v.0..v.1], name) { return t.d[v.2..v.3] }
+        at = v.4
+    }
+    t.d[0..0]
+}
+
+/// Appends an element's text up to its end tag, with references replaced.
+fn Tags.push_content(mut t: Tags, mut out: std.bytes.Bytes) {
+    if t.empty || t.closing { return }
+    let a = t.a
+    let b = t.b
+    loop {
+        let i = t.i
+        let n = t.d.len()
+        let e = std.bytes.find_byte(t.d, i, n, '<')
+        decode_into(t.d, i, e, false, mut out)
+        t.i = e
+        if e >= n { return }
+        if t.d[e..].starts_with(b"<![CDATA[") {
+            let z = find_seq(t.d, e, b"]]>")
+            out.push_bytes(t.d[std.num.min(e + 9, z)..z])
+            t.i = std.num.min(z + 3, n)
+            continue
+        }
+        if !t.next() { return }
+        if t.closing && std.bytes.eq(t.d[t.a..t.b], t.d[a..b]) { return }
+    }
+}
+
+priv fn number_of(d: [u8]) -> Option<u64> {
+    if d.len() == 0 || d.len() > 18 { return .None }
+    let n: u64 = 0
+    for c in d {
+        if !is_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn truthy(d: [u8]) -> bool { (d.len() == 1 && d[0] == '1') || std.bytes.eq(d, b"true") }
+
+/// A reference such as `C3` as a row and a column from 0.
+priv fn cell_ref(d: [u8]) -> Option<(u32, u32)> {
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < d.len() && std.text.is_ascii_alpha(d[i]) {
+        col = col * 26 + (std.text.ascii_upper(d[i]) - 'A').to_u64() + 1
+        if col > MAX_COLS.to_u64() { return .None }
+        i += 1
+    }
+    if i == 0 { return .None }
+    let row = number_of(d[i..])?
+    if row == 0 || row > MAX_ROWS.to_u64() { return .None }
+    .Some(((row - 1).to_u32(), (col - 1).to_u32()))
+}
+
+/// A reference such as `F1:O3` or a single cell.
+priv fn area_ref(d: [u8]) -> Option<Area> {
+    let e = std.bytes.find_byte(d, 0, d.len(), ':')
+    let a = cell_ref(d[0..e])?
+    let b = if e < d.len() { cell_ref(d[(e + 1)..])? } else { a }
+    .Some(Area { r1: std.num.min(a.0, b.0), c1: std.num.min(a.1, b.1), r2: std.num.max(a.0, b.0), c2: std.num.max(a.1, b.1) })
+}
+
+/// Reads a rich text up to the end of the element the cursor is on, without its phonetic guides.
+priv fn rich_text(mut t: Tags, mut raw: std.bytes.Bytes) {
+    if t.empty { return }
+    let depth: u64 = 1
+    let guide: u64 = 0
+    while depth > 0 && t.next() {
+        if t.closing {
+            depth -= 1
+            if guide > depth { guide = 0 }
+            continue
+        }
+        if guide == 0 && t.is(b"t") { t.push_content(mut raw); continue }
+        if t.empty { continue }
+        depth += 1
+        if guide == 0 && t.is(b"rPh") { guide = depth }
+    }
+}
+
+priv fn read_strings(text: str) -> Shared {
+    let s = Shared {}
+    let t = tags_of(text)
+    let raw = std.bytes.Bytes.new()
+    while t.next() {
+        if t.closing || !t.is(b"si") { continue }
+        raw.clear()
+        rich_text(mut t, mut raw)
+        let from = s.text.len()
+        push_clean(mut s.text, utf8(raw))
+        s.close(from)
+    }
+    s
+}
+
+/// Bytes that are known to be UTF-8, made of pieces of valid text.
+priv fn utf8(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b) }
+
+/// The number formats of a workbook's cell styles.
+priv fn read_cell_styles(x: Xml, mut b: Book) {
+    let codes: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    let n = x.below(0, 0, s("numFmt"))
+    while n != 0 {
+        if x.attr(n, q(0, "numFmtId")) is .Some(id) && number(id) is .Some(i) && x.attr(n, q(0, "formatCode")) is .Some(code) {
+            let _ = codes.insert(i, own(code))
+        }
+        n = x.below(0, n + 1, s("numFmt"))
+    }
+    let root = x.below(0, 0, s("cellXfs"))
+    if root == 0 { return }
+    let known: std.BTreeMap<u64, u32> = std.BTreeMap.new()
+    let c = x.find(root, s("xf"))
+    while c != 0 {
+        let id = match x.attr(c, q(0, "numFmtId")) { .Some(v) => number(v) ?? 0, .None => 0 }
+        b.add_style(id, codes, mut known)
+        c = x.find_after(c, root, s("xf"))
+    }
+}
+
+/// Adds a cell style with the number format `id`: the file's own code for it, else the built-in.
+fn Book.add_style(mut b: Book, id: u64, codes: std.BTreeMap<u64, str>, mut known: std.BTreeMap<u64, u32>) {
+    let at: u32 = 0
+    if known.get_cloned(id) is .Some(k) { at = k }
+    else {
+        let f = read_format(codes.get_cloned(id) ?? builtin_format(id))
+        if f.v.len() > 0 { b.formats.push(f); at = (b.formats.len() - 1).to_u32() }
+        let _ = known.insert(id, at)
+    }
+    b.styles.push(at)
+}
+
+struct SheetRef { name: str, part: str }
+
+/// The sheets of a workbook that show, in its order.
+priv fn xlsx(move pkg: Pkg, main: str, move raw: Vec<u8>) -> (std.bytes.Bytes, Pkg, Vec<str>) fails { Error } {
+    let x = Xml.parse(move raw)?
+    let root = x.find(0, s("workbook"))
+    if root == 0 { fail malformed("$main is no workbook") }
+    let rels = pkg.rels(main)?
+    let b = Book { formats: [NumFmt {}], room: pkg.limits.max_markdown }
+    let pr = x.find(root, s("workbookPr"))
+    b.date1904 = pr != 0 && x.attr(pr, q(0, "date1904")) is .Some(v) && flag(v)
+    if pkg.optional(rels.typed(main, REL_STRINGS, "sharedStrings.xml"))? is .Some(t) { b.shared = read_strings(xml_text(t)) }
+    if pkg.xml(rels.typed(main, REL_STYLES, "styles.xml"))? is .Some(y) { read_cell_styles(y, mut b) }
+    let sheets: Vec<SheetRef> = []
+    let list = x.find(root, s("sheets"))
+    if list != 0 {
+        let c = x.find(list, s("sheet"))
+        let n: u64 = 0
+        while c != 0 {
+            n += 1
+            let state = x.attr(c, q(0, "state")) ?? ""
+            if state != "hidden" && state != "veryHidden" {
+                let part: str = match x.attr_q(c, R_ID) { .Some(id) => rels.part(main, id), .None => "" }
+                // Without a relationship, the name most programs give it.
+                if part.len() == 0 && resolve(main, "worksheets/sheet$n.xml") is .Some(t) { part = t.path }
+                sheets.push(SheetRef { name: own(x.attr(c, q(0, "name")) ?? ""), part })
+            }
+            c = x.find_after(c, list, s("sheet"))
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    let failed: u64 = 0
+    for i in 0..sheets.len() {
+        if pkg.limits.expired() { fail .Late }
+        let name = own(sheets[i].name)
+        names.push(own(name))
+        if !pkg.once(sheets[i].part) { pkg.warn(own(SAME_SHEET)); continue }
+        if !read_one(mut pkg, sheets[i].part, if sheets.len() > 1 { name } else { "" }, mut b, mut out)? {
+            failed += 1
+            pkg.warn("the sheet $name could not be read")
+        }
+    }
+    if failed > 0 && failed == sheets.len() { fail malformed("no sheet could be read") }
+    if b.warning.len() > 0 { pkg.warn(own(b.warning)) }
+    if out.len() > 0 { out.push_byte('\n') }
+    (out, pkg, names)
+}
+
+priv const SAME_SHEET: str = "several sheets are the same part, which is shown once"
+
+/// Appends one worksheet. False when it can't be read.
+priv fn read_one(mut pkg: Pkg, part: str, name: str, mut b: Book, mut out: std.bytes.Bytes) -> bool fails { Error } {
+    let .Some(raw) = pkg.optional(part)? else { return false }
+    let text = xml_text(raw)
+    let sheet = Sheet {}
+    if !read_sheet(text, b, mut sheet) { return false }
+    sheet_extras(mut pkg, part, mut sheet)?
+    sheet.write(mut b, name, mut out)
+    true
+}
+
+/// What a worksheet's relationships add: the addresses of its links and its check boxes.
+priv fn sheet_extras(mut pkg: Pkg, part: str, mut sheet: Sheet) fails { Error } {
+    let rels = pkg.rels(part)?
+    let kept: Vec<Link> = []
+    for l in std.mem.replace(mut sheet.links, []) {
+        // Until here a link holds the relationship's id, and its place in the target after a space.
+        let cut = l.url.find(" ") ?? l.url.len()
+        let id = l.url[..cut]
+        let url: str = ""
+        if id.len() == 0 { url = own(l.url[std.num.min(cut + 1, l.url.len())..]) }
+        else if rels.at(id) is .Some(i) && rels.v[i].external {
+            url = own(rels.v[i].target)
+            if cut + 1 < l.url.len() && !url.contains("#") { url.push("#"); url.push(l.url[(cut + 1)..]) }
+        }
+        if is_web_uri(url) { kept.push(Link { area: l.area, url: own(trimmed(url)) }) }
+    }
+    sheet.links = kept
+    for r in rels.v {
+        if r.kind != REL_VML || r.external { continue }
+        let .Some(t) = resolve(part, r.target) else { continue }
+        let .Some(raw) = pkg.optional(t.path)? else { continue }
+        // Most of these drawings only hold comments.
+        if find_seq(raw, 0, b"Checkbox") == raw.len() { continue }
+        let x = Xml.parse(move raw) catch { e => { if is_fatal(e) { fail e }; continue } }
+        vml_boxes(x, mut sheet.boxes)
+    }
+}
+
+priv fn vml_boxes(x: Xml, mut out: Vec<Box>) {
+    let key = q(NS_VML, "shape")
+    let c = x.below(0, 0, key)
+    while c != 0 {
+        let shape = c
+        c = x.below(0, c + 1, key)
+        let data = x.find(shape, q(NS_X, "ClientData"))
+        if data == 0 || !(x.attr(data, q(0, "ObjectType")) is .Some(kind) && kind == "Checkbox") { continue }
+        if x.attr(shape, q(0, "style")) is .Some(st) && std.text.replace(own(st), " ", "").contains("visibility:hidden") { continue }
+        let at = x.find(data, q(NS_X, "Anchor"))
+        if at == 0 { continue }
+        let v = split_at(x.text_of(at), ',')
+        if v.len() < 3 { continue }
+        let .Some(col) = number(trimmed(v[0])) else { continue }
+        let .Some(row) = number(trimmed(v[2])) else { continue }
+        if row >= MAX_ROWS.to_u64() || col >= MAX_COLS.to_u64() { continue }
+        let on = x.find(data, q(NS_X, "Checked"))
+        let state: str = if on != 0 { own(trimmed(x.text_of(on))) } else { "0" }
+        if state != "0" && state != "1" { continue }
+        let box = x.find(shape, q(NS_VML, "textbox"))
+        let label: str = if box != 0 { own(trimmed(collapsed(cleaned(x.text_of(box))))) } else { "" }
+        out.push(Box { row: row.to_u32(), col: col.to_u32(), on: state == "1", label })
+    }
+}
+
+/// Reads a worksheet's cells, merged areas, links and what is hidden. False when it is none.
+priv fn read_sheet(text: str, b: Book, mut o: Sheet) -> bool {
+    let t = tags_of(text)
+    let raw = std.bytes.Bytes.new()
+    let found = false
+    let row: u32 = 0
+    let next_row: u32 = 0
+    let next_col: u32 = 0
+    let in_row = false
+    while t.next() {
+        if t.closing { if t.is(b"row") { in_row = false }; continue }
+        if t.is(b"c") {
+            if !in_row { continue }
+            let r = row
+            let c = next_col
+            let style: u64 = 0
+            let kind: u8 = 'n'
+            let at = t.b
+            let bad = false
+            while at < t.end {
+                let v = t.attr(at)
+                at = v.4
+                if v.1 != v.0 + 1 { continue }
+                let k = t.d[v.0]
+                if k == 'r' { match cell_ref(t.d[v.2..v.3]) { .Some(p) => { r = p.0; c = p.1 }, .None => bad = true } }
+                else if k == 's' { style = number_of(t.d[v.2..v.3]) ?? 0 }
+                else if k == 't' { kind = cell_kind(t.d[v.2..v.3]) }
+            }
+            if bad || r >= MAX_ROWS || c >= MAX_COLS { read_value(mut t, mut raw); continue }
+            next_col = c + 1
+            if t.empty { continue }
+            read_cell(mut t, b, r, c, style, kind, mut raw, mut o)
+        }
+        else if t.is(b"row") {
+            row = next_row
+            if number_of(t.get(b"r")) is .Some(n) && n > 0 { row = std.num.min(n - 1, 0xffff_fffe).to_u32() }
+            in_row = row < MAX_ROWS && !t.empty
+            if row >= MAX_ROWS { continue }
+            next_row = row + 1
+            next_col = 0
+            if truthy(t.get(b"hidden")) { o.hidden_rows.push((row, row)) }
+        }
+        else if t.is(b"col") {
+            if !truthy(t.get(b"hidden")) { continue }
+            let .Some(a) = number_of(t.get(b"min")) else { continue }
+            let .Some(z) = number_of(t.get(b"max")) else { continue }
+            if a > 0 && a <= z && a <= MAX_COLS.to_u64() { o.hidden_cols.push(((a - 1).to_u32(), (std.num.min(z, MAX_COLS.to_u64()) - 1).to_u32())) }
+        }
+        else if t.is(b"mergeCell") {
+            if area_ref(t.get(b"ref")) is .Some(m) && (m.r1 != m.r2 || m.c1 != m.c2) { o.merges.push(m) }
+        }
+        else if t.is(b"hyperlink") {
+            if area_ref(t.get(b"ref")) is .Some(m) && o.links.len() < 100_000 {
+                raw.clear()
+                let at = t.b
+                while at < t.end {
+                    let v = t.attr(at)
+                    at = v.4
+                    if v.1 >= v.0 + 3 && std.bytes.eq(t.d[(v.1 - 3)..v.1], b":id") { decode_into(t.d, v.2, v.3, true, mut raw) }
+                }
+                raw.push_byte(' ')
+                let place = t.get(b"location")
+                decode_into(place, 0, place.len(), true, mut raw)
+                o.links.push(Link { area: m, url: utf8(raw) })
+            }
+        }
+        else if t.is(b"worksheet") { found = true }
+        else if t.is(b"dialogsheet") || t.is(b"chartsheet") { return true }
+    }
+    found
+}
+
+/// One letter for a cell's type: `s` shared, `t` text, `i` inline, `b` boolean, `e` as it is, `n` number.
+priv fn cell_kind(d: [u8]) -> u8 {
+    if std.bytes.eq(d, b"s") { 's' }
+    else if std.bytes.eq(d, b"str") { 't' }
+    else if std.bytes.eq(d, b"inlineStr") { 'i' }
+    else if std.bytes.eq(d, b"b") { 'b' }
+    else if std.bytes.eq(d, b"e") || std.bytes.eq(d, b"d") { 'e' }
+    else { 'n' }
+}
+
+/// Skips a cell that has no place.
+priv fn read_value(mut t: Tags, mut raw: std.bytes.Bytes) {
+    if t.empty { return }
+    raw.clear()
+    t.push_content(mut raw)
+}
+
+priv fn read_cell(mut t: Tags, b: Book, r: u32, c: u32, style: u64, kind: u8, mut raw: std.bytes.Bytes, mut o: Sheet) {
+    let done = false
+    let value: str = ""
+    while t.next() {
+        if t.closing { if t.is(b"c") { break }; continue }
+        if t.is(b"c") || t.is(b"row") { t.i = t.from; break }
+        if t.is(b"v") && !done {
+            done = true
+            if t.empty { continue }
+            let from = t.i
+            let e = std.bytes.find_byte(t.d, from, t.d.len(), '<')
+            if kind == 'i' {
+                // Only counts when no `is` follows.
+                raw.clear()
+                t.push_content(mut raw)
+                value = cleaned(utf8(raw))
+                done = false
+                continue
+            }
+            if e + 1 < t.d.len() && t.d[e + 1] == '!' { }
+            else if kind == 'n' && parse_dec(t.d[from..e]) is .Some(v) { o.add_number(b, r, c, v, style); t.i = e; continue }
+            else if kind == 's' && number_of(t.d[from..e]) is .Some(i) { o.add_shared(b, r, c, i, style); t.i = e; continue }
+            raw.clear()
+            t.push_content(mut raw)
+            let text = cleaned(utf8(raw))
+            let word = trimmed(text)
+            if kind == 's' { if number(word) is .Some(i) { o.add_shared(b, r, c, i, style) }; continue }
+            if kind == 't' { o.add_text(b, r, c, text, style); continue }
+            // A number that is none stays as it is written.
+            if !o.fits(b, text.len()) { continue }
+            let at = o.text.len()
+            if kind == 'n' { o.text.push(word) }
+            else if kind == 'b' { o.text.push(if word == "1" || word == "true" { "TRUE" } else if word == "0" || word == "false" { "FALSE" } else { "" }) }
+            else { o.text.push(text) }
+            o.close(r, c, at)
+        }
+        else if t.is(b"is") && kind == 'i' && !done {
+            done = true
+            raw.clear()
+            rich_text(mut t, mut raw)
+            o.add_text(b, r, c, cleaned(utf8(raw)), style)
+        }
+        else if t.is(b"f") {
+            if t.empty { continue }
+            // `HYPERLINK("address", "text")` links its cell.
+            let a = t.i
+            let e = std.bytes.find_byte(t.d, a, t.d.len(), '<')
+            if t.d[a..e].starts_with(b"HYPERLINK(\"") && o.links.len() < 100_000 {
+                let z = std.bytes.find_byte(t.d, a + 11, e, '"')
+                if z < e && std.bytes.find_byte(t.d, a + 11, z, '&') == z {
+                    let url = " ${t.text[(a + 11)..z]}"
+                    o.links.push(Link { area: Area { r1: r, c1: c, r2: r, c2: c }, url })
+                }
+            }
+            t.i = e
+        }
+    }
+    if value.len() > 0 && !done { o.add_text(b, r, c, value, style) }
+}

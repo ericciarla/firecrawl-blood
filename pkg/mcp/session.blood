@@ -1,0 +1,295 @@
+/// The protocol: JSON-RPC messages, one per line, on stdin and stdout.
+namespace fcb.mcp
+
+/// The revisions of the protocol this server speaks. The last is what it answers with when a client
+/// asks for another.
+priv const REVISIONS: [str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
+
+/// Longer lines are skipped: no call to these tools comes near.
+priv const LINE_MOST: u64 = 16 << 20
+/// Tool calls that run at once; the rest wait.
+priv const CALLS_MOST: u64 = 32
+/// Calls that may wait.
+priv const WAITING_MOST: u64 = 1000
+/// How long calls may still run when the client has closed its side.
+priv const LAST_CALLS_NS: u64 = 60 * 1_000_000_000
+
+priv struct Work {
+    call: u64
+    /// The request's id, as JSON.
+    id: str
+    /// What the client wants progress reported under, as JSON; empty if it does not.
+    token: str
+    tool: str
+    args: std.json.Value
+}
+
+priv struct Open {
+    call: u64
+    id: str
+    stopped: bool = false
+}
+
+/// The calls of a session that are running or waiting.
+priv shareable service Calls {
+    /// Notes a call, and gives it a number.
+    fn open(id: str) -> u64;
+    /// The client no longer wants the answer to `id`.
+    fn stop(id: str);
+    fn stop_all();
+    fn stopped(call: u64) -> bool;
+    fn close(call: u64);
+    fn count() -> u64;
+    /// How many calls the client still wants an answer to.
+    fn wanted() -> u64;
+}
+
+priv struct CallTable {
+    last: u64 = 0
+    open: Vec<Open> = []
+}
+
+priv layer OpenCalls(): Calls {
+    let table: std.sync.Shared<std.sync.Mutex<CallTable>> = std.sync.Shared.new_mutex<CallTable>(CallTable {})
+
+    fn open(id: str) -> u64 {
+        std.sync.Shared.with_mutex(table) { mut t =>
+            t.last += 1
+            t.open.push(Open { call: t.last, id: id.clone() })
+            t.last
+        }
+    }
+    fn stop(id: str) { std.sync.Shared.with_mutex(table) { mut t => for i in 0..t.open.len() { if t.open[i].id == id { t.open[i].stopped = true } } } }
+    fn stop_all() { std.sync.Shared.with_mutex(table) { mut t => for i in 0..t.open.len() { t.open[i].stopped = true } } }
+    fn stopped(call: u64) -> bool { std.sync.Shared.with_mutex(table) { t => { for o in t.open { if o.call == call { return o.stopped } }; true } } }
+    fn close(call: u64) { std.sync.Shared.with_mutex(table) { mut t => for i in 0..t.open.len() { if t.open[i].call == call { let _ = t.open.remove(i) ?? Open { call, id: "" }; return } } } }
+    fn count() -> u64 { std.sync.Shared.with_mutex(table) { t => t.open.len() } }
+    fn wanted() -> u64 { std.sync.Shared.with_mutex(table) { t => { let n: u64 = 0; for o in t.open { if !o.stopped { n += 1 } }; n } } }
+}
+
+/// Reports to the client under `token`.
+priv layer ToClient(call: u64, token: str, out: std.sync.Channel<str>): Caller needs { Calls } {
+    fn progress(done: u64, total: u64, message: str) {
+        if token.len() == 0 || Calls.stopped(call) { return }
+        let of = if total > 0 { ",\"total\":$total" } else { "" }
+        say(out, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":$token,\"progress\":$done$of,\"message\":${std.json.encode(message)}}}")
+    }
+    fn gone() -> bool { Calls.stopped(call) }
+}
+
+/// Queues one message for the client.
+priv fn say(out: std.sync.Channel<str>, move message: str) { let _ = out.send(move message) is .Ok(_) }
+
+priv fn say_result(out: std.sync.Channel<str>, id: str, json: str) { say(out, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$json}") }
+
+priv fn say_error(out: std.sync.Channel<str>, id: str, code: i64, message: str) {
+    say(out, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}")
+}
+
+/// What the server knows for its whole life.
+priv struct Server {
+    options: ServeOptions
+    cloud: Cloud
+    /// The folder for temporary files.
+    temp: str
+}
+
+/// Answers one message, or hands a tool call to the workers. Gives back the tool, if it was one.
+priv fn receive(s: Server, out: std.sync.Channel<str>, work: std.sync.Channel<Work>, m: std.json.Value) -> str needs { Calls } {
+    if !m.is_object() { say_error(out, "null", -32600, "Invalid Request: a message is a JSON object"); return "" }
+    let id = if m.get_view("id") is .Some(i) && (i.is_number() || i.is_str()) { i.encode() } else { "" }
+    let params = if m.get_view("params") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
+    let Option.Some(named) = m.get_view("method") else {
+        // An answer to something this server never asked.
+        if m.get_view("result") is .None && m.get_view("error") is .None { say_error(out, if id.len() > 0 { id } else { "null" }, -32600, "Invalid Request: there is no method") }
+        return ""
+    }
+    let method = named.as_str() ?? ""
+    if id.len() == 0 {
+        if m.get_view("id") is .Some(_) { say_error(out, "null", -32600, "Invalid Request: an id is a string or a number"); return "" }
+        if method == "notifications/cancelled" && params.get_view("requestId") is .Some(r) { Calls.stop(r.encode()) }
+        return ""
+    }
+    if method == "initialize" { say_result(out, id, hello(s, text_at(params, "protocolVersion"))) }
+    else if method == "ping" { say_result(out, id, "{}") }
+    else if method == "tools/list" { say_result(out, id, tool_list(s.cloud)) }
+    else if method == "tools/call" { return call_tool(out, work, id, params) }
+    else { say_error(out, id, -32601, "Method not found") }
+    ""
+}
+
+priv fn hello(s: Server, asked: str) -> str {
+    let revision = REVISIONS[REVISIONS.len() - 1].clone()
+    for r in REVISIONS { if r == asked { revision = asked.clone() } }
+    "{\"protocolVersion\":\"$revision\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"firecrawl\",\"title\":\"Firecrawl\",\"version\":${std.json.encode(s.options.version)}},\"instructions\":${std.json.encode(about(s.cloud))}}"
+}
+
+priv fn call_tool(out: std.sync.Channel<str>, work: std.sync.Channel<Work>, id: str, params: std.json.Value) -> str needs { Calls } {
+    let tool = text_at(params, "name")
+    if tool.len() == 0 { say_error(out, id, -32602, "Invalid tools/call request: params.name must be the name of a tool"); return "" }
+    let args = if params.get_view("arguments") is .Some(a) { a.to_owned() } else { (Obj {}).value() }
+    if !args.is_object() { say_error(out, id, -32602, "Invalid tools/call request: params.arguments must be an object, and is ${type_name(args)}"); return "" }
+    if Calls.count() >= WAITING_MOST { say_result(out, id, result_json(refused("too_many_calls", "More than $WAITING_MOST calls are waiting. Send this one again when others have been answered."))); return "" }
+    let token = if params.get_view("_meta") is .Some(meta) && meta.get_view("progressToken") is .Some(t) && (t.is_str() || t.is_number()) { t.encode() } else { "" }
+    let w = Work { call: Calls.open(id), id: id.clone(), token, tool: tool.clone(), args: move args }
+    let _ = work.send(move w) is .Ok(_)
+    tool
+}
+
+/// Runs calls until there are no more.
+priv fn serve_calls(s: Server, out: std.sync.Channel<str>, work: std.sync.Channel<Work>) needs { Host, Calls, Results, Book, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    loop {
+        let w = work.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if !Calls.stopped(w.call) {
+            let done = provide { ToClient(w.call, w.token, out) } { run(s, w.tool, w.args) }
+            if !Calls.stopped(w.call) {
+                match move done {
+                    .Result { json } => say_result(out, w.id, json),
+                    .Fault { code, message } => say_error(out, w.id, code, message),
+                }
+            }
+        }
+        // Last, because the session ends when no call is left.
+        Calls.close(w.call)
+    }
+}
+
+/// Runs one tool.
+priv fn run(s: Server, name: str, args: std.json.Value) -> Outcome needs { Host, Caller, Results, Book, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if host_hidden(args) { return .Result { json: result_json(refused("invalid_input", HIDDEN_HOST_SAYS)) } }
+    let room = s.options.max_bytes
+    let old = name.starts_with(JOB_TOOLS)
+    let found = tool_index(if old { "$BATCH_TOOLS${name[JOB_TOOLS.len()..]}" } else { name })
+    let here = if found is .Some(i) { TOOLS[i].place == Place.Here } else { false }
+    // A provider's data is the Cloud's, also when it is asked for in the way of older versions.
+    if !here || (name == "firecrawl_scrape" && args.get_view("alexandria") is .Some(_)) {
+        if s.cloud != Cloud.Off { return cloud_call(room, name, args) }
+        if found is .None { return .Fault { code: -32601, message: "MCP error -32601: Unknown tool: $name" } }
+        return .Result { json: result_json(refused("CLOUD_ONLY", "$name runs on Firecrawl Cloud, ${s.options.no_cloud}.")) }
+    }
+    let schema = parsed(if found is .Some(i) { TOOLS[i].input } else { "{}" }) ?? std.json.Value.Null
+    let checked = match checked_args(schema, args.clone()) {
+        .Ok(v) => Obj.of(move v),
+        .Err(wrong) => return bad_args(name, wrong),
+    }
+    if name == "firecrawl_scrape" && checked.text("url").len() == 0 { return bad_args(name, "root: Provide a url") }
+    if name.starts_with(BATCH_TOOLS) || old { return batch(BatchCall { room, name: name.clone(), old, cloud: s.cloud, no_cloud: s.options.no_cloud.clone(), temp: s.temp.clone(), raw: args.clone() }, after_last(name, "_"), move checked) }
+    let a = if name == "firecrawl_scrape" { scrape(room, move checked) }
+        else if name == "firecrawl_map" { map(room, move checked) }
+        else if name == "firecrawl_crawl" { crawl(room, move checked) }
+        else if name == "firecrawl_check_crawl_status" { crawl_status(room, move checked) }
+        else { parse(room, move checked) }
+    .Result { json: result_json(a) }
+}
+
+priv fn bad_args(name: str, wrong: str) -> Outcome {
+    .Fault { code: -32602, message: "MCP error -32602: Tool '$name' parameter validation failed: $wrong. Please check the parameter types and values according to the tool's schema." }
+}
+
+/// Serves MCP until stdin closes. The return value is the exit code.
+pub fn serve(options: ServeOptions) -> u8 needs { Host, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let s = Server { options: options.clone(), cloud: Host.cloud(), temp: std.sys.temp_dir_for(std.path.host_flavor()) }
+    let out: std.sync.Channel<str> = std.sync.Channel.new(256)
+    let work: std.sync.Channel<Work> = std.sync.Channel.unbounded()
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new(BATCH_WORKERS)
+    let code = provide { OpenCalls(), Shelved(), HeldBatches(bell) } { session(s, out, work, bell) }
+    std.sync.Channel.release(move bell)
+    std.sync.Channel.release(move out)
+    std.sync.Channel.release(move work)
+    code
+}
+
+priv fn session(s: Server, out: std.sync.Channel<str>, work: std.sync.Channel<Work>, bell: std.sync.Channel<bool>) -> u8 needs { Host, Calls, Results, Book, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let code: u8 = 0
+    scope {
+        let writer = fork { write_all(out) }
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let callers: u64 = 0
+        let batches = false
+        let lines = Lines {}
+        loop {
+            let line = lines.next() catch {
+                std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("mcp: cannot read from stdin: ${kind.message()}"); code = 1; break }
+            }
+            let bytes = match move line { .Line(b) => b, .TooLong => { say_error(out, "null", -32600, "Invalid Request: a message has at most ${LINE_MOST >> 20} MB"); continue }, .End => break }
+            for m in messages(out, bytes) {
+                let tool = receive(s, out, work, m)
+                let pollers: u64 = if !batches && (tool.ends_with("_create") || tool.ends_with("_run")) { batches = true; BATCH_WORKERS } else { 0 }
+                let wanted = std.num.max(std.num.min(Calls.count() + 1, CALLS_MOST), callers)
+                for i in 0..pollers + wanted - callers { workers.push(fork { if i < pollers { serve_batches(bell) } else { serve_calls(s, out, work) } }) }
+                callers = wanted
+            }
+        }
+        let since = std.sys.Clock.now()
+        while Calls.wanted() > 0 && std.sys.Clock.now() - since < LAST_CALLS_NS { std.sys.Clock.sleep(std.time.millis(5)) }
+        Calls.stop_all()
+        std.sync.Channel.close(work)
+        std.sync.Channel.close(bell)
+        std.sync.Channel.close(out)
+        std.tasks.Task.join_ok(move writer)
+        Host.end(code)
+        std.tasks.scope_token().cancel()
+        for w in move workers { let _ = std.tasks.Task.join(move w) }
+    }
+    code
+}
+
+/// The messages in a line: one, or each of an array.
+priv fn messages(out: std.sync.Channel<str>, line: std.bytes.Bytes) -> Vec<std.json.Value> {
+    let s = std.text.from_utf8_lossy(line.view_of())
+    if std.text.trim(s).len() == 0 { return [] }
+    let Option.Some(v) = parsed(s) else { say_error(out, "null", -32700, "Parse error: this line is not JSON"); return [] }
+    if !v.is_array() { return [move v] }
+    if v.len() == 0 { say_error(out, "null", -32600, "Invalid Request: the array is empty") }
+    items_of(move v)
+}
+
+/// Writes every message out, until there are no more or nobody reads them.
+priv fn write_all(out: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    let open = true
+    loop {
+        let line = out.recv() catch { std.sync.ChannelClosed { .. } => return }
+        line.push("\n")
+        if open { std.sys.Stdio.write_out_no_sigpipe(line) catch { std.sys.IoError { .. } => open = false } }
+    }
+}
+
+priv enum Read { Line(std.bytes.Bytes), TooLong, End }
+
+/// Cuts stdin into lines.
+pub struct Lines {
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where the next line starts in `held`, and up to where no line end was seen.
+    start: u64 = 0
+    seen: u64 = 0
+    skipping: bool = false
+    ended: bool = false
+}
+
+pub fn Lines.next(mut l: Lines) -> Read needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let n = l.held.len()
+        let end = std.bytes.find_byte(l.held.view_of(), l.seen, n, '\n')
+        if end < n || (l.ended && (n > l.start || l.skipping)) {
+            let long = l.skipping || end - l.start > LINE_MOST
+            let line = std.bytes.Bytes.new()
+            if !long { line.push_bytes(l.held.view_range(l.start, end)) }
+            l.start = std.num.min(end + 1, n)
+            l.seen = l.start
+            l.skipping = false
+            if long { return .TooLong }
+            return .Line(move line)
+        }
+        if l.ended { return .End }
+        l.seen = n
+        if n - l.start > LINE_MOST { l.skipping = true; l.start = n }
+        if l.start > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(l.held.view_range(l.start, n))
+            l.held = rest
+            l.seen -= l.start
+            l.start = 0
+        }
+        if std.sys.Stdio.read_in_max(mut l.held, 65536)? == 0 { l.ended = true }
+    }
+}

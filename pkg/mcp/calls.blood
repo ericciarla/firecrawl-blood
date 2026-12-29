@@ -1,0 +1,227 @@
+/// The tools that run on this machine, but for the batches.
+namespace fcb.mcp
+
+priv fn post(path: str, move body: Obj) -> fcb.api.Reply needs { Host } {
+    Host.call(fcb.api.Request { method: "POST", path: path.clone(), body: body.value().encode() })
+}
+
+priv fn get(path: str, query: str) -> fcb.api.Reply needs { Host } {
+    Host.call(fcb.api.Request { path: path.clone(), query: query.clone() })
+}
+
+/// The long result that a call reads on in: kept from before, or asked for now.
+priv fn whole(key: str, offset: u64, ask: || -> Result<std.json.Value, Answer>) -> Result<std.json.Value, Answer> needs { Results, std.sys.Clock } {
+    if offset > 0 { if move parsed(Results.find(key, std.sys.Clock.now())) is .Some(v) { return .Ok(move v) } }
+    ask()
+}
+
+priv fn keep_if_cut(room: u64, key: str, v: std.json.Value) needs { Results, std.sys.Clock } {
+    if room > 0 && pretty(v).len() > room { Results.keep(key, v.encode(), std.sys.Clock.now()) }
+}
+
+/// Scrapes one page. `room` is how many bytes the answer may have, here and below.
+priv fn scrape(room: u64, move args: Obj) -> Answer needs { Host, Results, std.sys.Clock } {
+    let offset = take_count(mut args, "offset")
+    let again = Again { tool: "firecrawl_scrape", args: Obj { keys: args.keys.clone(), values: args.values.clone() } }
+    lift_timeout(mut args)
+    let file = false
+    let pdf_only = false
+    if args.get("formats") is .Some(v) {
+        for x in items_of(v.to_owned()) {
+            if x.as_str() == .Some("file") { file = true }
+            if x.as_str() == .Some("pdf") { file = true; pdf_only = true }
+        }
+        if file && v.len() > 1 { return refused("invalid_request", "formats \"file\" returns the original file and cannot be combined with other formats. Call firecrawl_scrape again for parsed content.") }
+    }
+    if file {
+        let parsers = if args.take("parsers") is .Some(p) { p.len() } else { 0 }
+        let pdf = if args.take("pdfOptions") is .Some(p) { filled(Obj.of(move p)).keys.len() } else { 0 }
+        if parsers > 0 || pdf > 0 { return refused("invalid_request", "formats \"file\" returns the file unparsed and cannot be combined with parsers or pdfOptions.") }
+        args.put("formats", list([text("rawBase64")]))
+    }
+    let body = api_options(args)
+    let fault = formats_fault(body)
+    if fault.len() > 0 { return refused("invalid_request", fault) }
+    let url = body.text("url")
+    let key = "scrape ${body.value().encode()}"
+    let doc = match whole(key, offset, || page_of("firecrawl_scrape", Host.call(fcb.api.Request { method: "POST", path: "/v2/scrape", body: key[7..].clone() }))) {
+        .Ok(v) => v,
+        .Err(a) => return a,
+    }
+    if file { return file_answer(url, move doc, if pdf_only { "not_a_pdf" } else { "not_a_file" }) }
+    keep_if_cut(room, key, doc)
+    shown(fit_page(move doc, offset, room, again), output_of("firecrawl_scrape"), false)
+}
+
+/// The page in a reply to /v2/scrape. A warning beside it goes into it.
+priv fn page_of(tool: str, r: fcb.api.Reply) -> Result<std.json.Value, Answer> {
+    let v = match answered(tool, r) { .Ok(v) => v, .Err(a) => return .Err(a) }
+    let all = Obj.of(move v)
+    let beside = all.text("warning")
+    let Option.Some(data) = all.take("data") else { return .Ok(all.value()) }
+    if beside.len() == 0 || text_at(data, "warning").len() > 0 || !data.is_object() { return .Ok(move data) }
+    let doc = Obj.of(move data)
+    doc.put_text("warning", beside)
+    .Ok(doc.value())
+}
+
+/// The types of documents by the end of their names, for servers that send no useful type.
+priv const DOCUMENTS: [(str, str); 12] = [
+    ("doc", "application/msword"),
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ("xls", "application/vnd.ms-excel"),
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ("ppt", "application/vnd.ms-powerpoint"),
+    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    ("odt", "application/vnd.oasis.opendocument.text"),
+    ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    ("odp", "application/vnd.oasis.opendocument.presentation"),
+    ("rtf", "application/rtf"),
+    ("epub", "application/epub+zip"),
+    ("csv", "text/csv"),
+]
+
+/// The end of a name after its last dot, in lower case.
+priv fn extension(name: str) -> str {
+    let last = after_last(before(name, "?"), "/")
+    if last.contains(".") { std.text.lower(after_last(last, ".")) } else { "" }
+}
+
+/// The original file as an embedded resource, and what else is known of the page as the text.
+priv fn file_answer(url: str, move doc: std.json.Value, code: str) -> Answer {
+    let o = Obj.of(move doc)
+    let blob = if o.take("rawBase64") is .Some(b) { b.as_str() ?? "" } else { "" }
+    let meta = if o.get("metadata") is .Some(m) { m.to_owned() } else { std.json.Value.Null }
+    let sent = text_at(meta, "contentType")
+    let kind = std.text.lower(std.text.trim(before(sent, ";")))
+    if blob.len() == 0 {
+        return refused(code, "The original file could not be returned. Download it directly from $url. To read its content, use formats [\"markdown\"].")
+    }
+    let page = text_at(meta, "url")
+    let ext = extension(if page.len() > 0 { page } else { url.clone() })
+    let vague = kind.len() == 0 || kind == "application/octet-stream" || kind == "binary/octet-stream"
+    // %PDF- in base64.
+    let mime = if blob.starts_with("JVBERi0") { "application/pdf" } else if kind == "text/rtf" { kind.clone() } else { "" }
+    for d in DOCUMENTS { if mime.len() == 0 && (d.1 == kind || (vague && d.0 == ext)) { mime = d.1.clone() } }
+    if mime.len() == 0 {
+        return refused(code, "formats \"file\" needs a URL that serves a PDF or a document file, and this one returned ${if sent.len() > 0 { sent.clone() } else { "another kind of content" }}. Use formats [\"markdown\"] for its content.")
+    }
+    let a = shown(o.value(), output_of("firecrawl_scrape"), false)
+    a.more = ",{\"type\":\"resource\",\"resource\":{\"uri\":${std.json.encode(url)},\"mimeType\":\"$mime\",\"blob\":${std.json.encode(blob)}}}"
+    a
+}
+
+priv fn output_of(tool: str) -> str { if tool_index(tool) is .Some(i) { TOOLS[i].output.clone() } else { "" } }
+
+priv fn map(room: u64, move args: Obj) -> Answer needs { Host, Results, std.sys.Clock } {
+    let offset = take_count(mut args, "offset")
+    let again = Again { tool: "firecrawl_map", args: Obj { keys: args.keys.clone(), values: args.values.clone() } }
+    let body = filled(args).value().encode()
+    let key = "map $body"
+    let v = match whole(key, offset, || answered("firecrawl_map", Host.call(fcb.api.Request { method: "POST", path: "/v2/map", body: body.clone() }))) {
+        .Ok(v) => v,
+        .Err(a) => return a,
+    }
+    keep_if_cut(room, key, v)
+    let o = Obj.of(move v)
+    let _ = o.take("success")
+    let links: Vec<std.json.Value> = []
+    let total: u64 = 0
+    if o.take("links") is .Some(all) {
+        for x in move items_of(move all) {
+            total += 1
+            if total <= offset { continue }
+            if x.as_str_view() is .Some(url) { let link = Obj {}; link.put_text("url", url); links.push(link.value()) } else { links.push(move x) }
+        }
+    }
+    shown(fit_list(move o, "links", move links, offset, total, "links", room, again), output_of("firecrawl_map"), false)
+}
+
+/// Starts a crawl, waits for its end and answers with what it found.
+priv fn crawl(room: u64, move args: Obj) -> Answer needs { Host, Caller, std.sys.Clock } {
+    if move args.take("scrapeOptions") is .Some(o) {
+        let options = api_options(Obj.of(move o))
+        let fault = formats_fault(options)
+        if fault.len() > 0 { return refused("invalid_request", fault) }
+        args.put("scrapeOptions", options.value())
+    }
+    let headers = args.take("webhookHeaders")
+    if args.text("webhook").len() > 0 && headers is .Some(h) && h.len() > 0 {
+        let hook = Obj {}
+        hook.put_text("url", args.text("webhook"))
+        hook.put("headers", h.clone())
+        args.put("webhook", hook.value())
+    }
+    let started = match answered("firecrawl_crawl", post("/v2/crawl", filled(args))) { .Ok(v) => v, .Err(a) => return a }
+    let id = text_at(started, "id")
+    if id.len() == 0 { return shown(started, output_of("firecrawl_crawl"), false) }
+    let wait: i64 = 50
+    let last: u64 = 0
+    loop {
+        let r = get("/v2/crawl/$id", "limit=1")
+        let v = match answered("firecrawl_crawl", r) { .Ok(v) => v, .Err(a) => return a }
+        if text_at(v, "status") != "scraping" { break }
+        if Caller.gone() {
+            let _ = Host.call(fcb.api.Request { method: "DELETE", path: "/v2/crawl/$id" })
+            return told("The crawl was cancelled.")
+        }
+        let done = count_at(v, "completed")
+        let total = count_at(v, "total")
+        if done > last { last = done; Caller.progress(done, total, "$done of $total pages") }
+        std.sys.Clock.sleep(std.time.millis(wait))
+        wait = std.num.min(wait + wait / 4, 1000)
+    }
+    crawl_answer(room, "firecrawl_crawl", id, 0, text_at(started, "warning"))
+}
+
+priv fn crawl_status(room: u64, move args: Obj) -> Answer needs { Host } {
+    crawl_answer(room, "firecrawl_check_crawl_status", args.text("id"), take_count(mut args, "offset"), "")
+}
+
+/// How many pages of a crawl are asked for at once.
+priv const STEP: u64 = 20
+
+/// A crawl's state and as many of its pages from number `offset` on as fit in an answer.
+priv fn crawl_answer(room: u64, tool: str, id: str, offset: u64, warning: str) -> Answer needs { Host } {
+    let path = "/v2/crawl/"
+    std.url.encode_component(mut path, id)
+    let docs: Vec<std.json.Value> = []
+    let state = Obj {}
+    let size: u64 = 0
+    loop {
+        let at = offset + docs.len()
+        let v = match answered(tool, get(path, "skip=$at&limit=$STEP")) { .Ok(v) => v, .Err(a) => return a }
+        state = Obj.of(move v)
+        let got = if state.take("data") is .Some(d) { items_of(move d) } else { [] }
+        let n = got.len()
+        for d in move got { size += shown_len(d); docs.push(move d) }
+        if n < STEP || (room > 0 && size > room) { break }
+    }
+    let total = std.num.max((if state.get("completed") is .Some(n) { count_of(n) } else { 0 }), offset + docs.len())
+    let o = Obj {}
+    if warning.len() > 0 { o.put_text("warning", warning) }
+    o.put_text("id", id)
+    for k in ["status", "completed", "total", "creditsUsed", "expiresAt", "warning"] { if state.take(k) is .Some(v) { if !v.is_null() { o.put(k, move v) } } }
+    o.put("next", .Null)
+    let again = Again { tool: "firecrawl_check_crawl_status", args: Obj { keys: ["id"], values: [text(id)] } }
+    shown(fit_list(move o, "data", move docs, offset, total, "pages", room, again), output_of(tool), false)
+}
+
+/// Reads a document on this machine.
+priv fn parse(room: u64, move args: Obj) -> Answer needs { Host, Results, std.sys.Clock } {
+    let offset = take_count(mut args, "offset")
+    let again = Again { tool: "firecrawl_parse", args: Obj { keys: args.keys.clone(), values: args.values.clone() } }
+    let path = args.text("filePath")
+    let kind = args.text("contentType")
+    for k in ["filePath", "uploadRef", "contentType", "declaredSizeBytes"] { let _ = args.take(k) }
+    let body = api_options(args)
+    let fault = formats_fault(body)
+    if fault.len() > 0 { return refused("invalid_request", fault) }
+    let options = body.value().encode()
+    let key = "parse $kind $path $options"
+    let v = match whole(key, offset, || answered("firecrawl_parse", Host.parse(path, kind, options))) { .Ok(v) => v, .Err(a) => return a }
+    keep_if_cut(room, key, v)
+    let o = Obj.of(move v)
+    if o.take("data") is .Some(d) { o.put("data", fit_page(move d, offset, if room == 0 { 0 } else { room - room / 20 }, again)) }
+    shown(o.value(), output_of("firecrawl_parse"), false)
+}

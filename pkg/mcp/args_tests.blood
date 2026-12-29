@@ -1,0 +1,50 @@
+namespace fcb.mcp
+
+/// What a call to `tool` is refused for, or its arguments as they are after the check.
+priv fn checked(tool: str, args: str) -> str fails { std.json.Bad } {
+    let i = tool_index(tool) ?? 0
+    match checked_args(std.json.Value.parse(TOOLS[i].input)?, std.json.Value.parse(args)?) {
+        .Ok(v) => v.encode(),
+        .Err(e) => e,
+    }
+}
+
+// The refusals are firecrawl-mcp 3.47.0's own, word for word.
+test "arguments are refused in firecrawl-mcp's words" {
+    let formats = "\"markdown\"|\"html\"|\"rawHtml\"|\"screenshot\"|\"links\"|\"images\"|\"emails\"|\"phoneNumbers\"|\"summary\"|\"changeTracking\"|\"branding\"|\"json\"|\"parse\"|\"query\"|\"audio\"|\"network\"|\"file\"|\"pdf\""
+    assert checked("firecrawl_scrape", r#"{"url":5}"#)? == "url: Invalid input: expected string, received number"
+    assert checked("firecrawl_scrape", r#"{"url":"ftp://x"}"#)? == "url: Invalid URL"
+    assert checked("firecrawl_scrape", r#"{"url":"x y"}"#)? == "url: Invalid URL"
+    assert checked("firecrawl_scrape", r#"{"url":"https://a.com","formats":["nope"],"waitFor":"x"}"#)? == "formats.0: Invalid option: expected one of $formats, waitFor: Invalid input: expected number, received string"
+    assert checked("firecrawl_scrape", r#"{"url":"https://a.com","formats":"markdown"}"#)? == "formats: Invalid input: expected array, received string"
+    assert checked("firecrawl_scrape", r#"{"url":"https://a.com","formats":[{"type":"json","bad":1}]}"#)? == "formats.0: Invalid option: expected one of $formats"
+    assert checked("firecrawl_scrape", r#"{"url":"https://a.com","pdfOptions":{"maxPages":0}}"#)? == "pdfOptions.maxPages: Too small: expected number to be >=1"
+    assert checked("firecrawl_scrape", r#"{"url":"https://a.com","pdfOptions":{"maxPages":1.5}}"#)? == "pdfOptions.maxPages: Invalid input: expected int, received number"
+    assert checked("firecrawl_scrape", r#"{"url":"https://a.com","networkOptions":{"urls":[]}}"#)? == "networkOptions.urls: Too small: expected array to have >=1 items"
+    assert checked("firecrawl_scrape", r#"{"url":"https://a.com","networkOptions":{}}"#)? == "networkOptions.urls: Invalid input: expected array, received undefined"
+    assert checked("firecrawl_scrape", r#"{"url":"https://a.com","mobile":"yes"}"#)? == "mobile: Invalid input: expected boolean, received string"
+    assert checked("firecrawl_map", "{}")? == "url: Invalid input: expected string, received undefined"
+    assert checked("firecrawl_map", r#"{"url":"https://a.com","sitemap":"x"}"#)? == "sitemap: Invalid option: expected one of \"include\"|\"skip\"|\"only\""
+    assert checked("firecrawl_batch_create", r#"{"ops":[]}"#)? == "ops: Too small: expected array to have >=1 items"
+    assert checked("firecrawl_batch_create", r#"{"ops":[{"op":"scrape","url":"nope"}]}"#)? == "ops.0.url: Invalid URL"
+    assert checked("firecrawl_batch_create", r#"{"ops":[{"op":"zip"}]}"#)? == "ops.0.op: Invalid option: expected one of \"search\"|\"scrape\"|\"pipe\"|\"alexandria\""
+    assert checked("firecrawl_batch_create", r#"{"label":""}"#)? == "label: Too small: expected string to have >=1 characters"
+    assert checked("firecrawl_batch_create", r#"{"concurrency":501}"#)? == "concurrency: Too big: expected number to be <=500"
+    assert checked("firecrawl_batch_run", r#"{"jobId":"my-job","ops":[{"op":"scrape","url":"https://a.com"}]}"#)? == "jobId: jobId must be an opaque job_... handle returned by firecrawl_batch_create, or \"new\" to create a new job and run ops in one call (never an invented name or slug)."
+}
+
+test "shapes agents often send are put right" {
+    assert checked("firecrawl_map", r#"{"url":" example.com/a ","limit":"10","search":null,"includeSubdomains":"True","junk":1}"#)? == r#"{"url":"https://example.com/a","includeSubdomains":true,"limit":10}"#
+    assert checked("firecrawl_map", r#"{"url":"HTTPS:/example.com"}"#)? == r#"{"url":"HTTPS://example.com"}"#
+    assert checked("firecrawl_map", r#"{"url":"//example.com","limit":"-1.50"}"#)? == r#"{"url":"https://example.com","limit":-1.5}"#
+    assert checked("firecrawl_scrape", r#"{"url":"a.com","formats":"[\"html\"]"}"#)? == r#"{"url":"https://a.com","formats":["html"]}"#
+    assert checked("firecrawl_scrape", r#"{"url":"a.com","formats":[{"type":"markdown"},{"type":"json","prompt":"p"}]}"#)? == r#"{"url":"https://a.com","formats":["markdown","json"],"jsonOptions":{"prompt":"p"}}"#
+    assert checked("firecrawl_crawl", r#"{"url":"a.com","scrapeOptions":{"formats":[{"type":"links","includeText":true}],"mobile":null}}"#)? == r#"{"url":"https://a.com","scrapeOptions":{"formats":["links"],"linksOptions":{"includeText":true}}}"#
+    assert checked("firecrawl_scrape", r#"{"url":"a.com","queryOptions":"{\"prompt\":\"q\"}"}"#)? == r#"{"url":"https://a.com","queryOptions":{"prompt":"q","mode":"freeform"}}"#
+    assert checked("firecrawl_batch_export", r#"{"jobId":"job_1"}"#)? == r#"{"jobId":"job_1","format":"markdown"}"#
+}
+
+test "a host the client hid is noticed wherever it is" {
+    assert host_hidden(std.json.Value.parse(r#"{"a":[{"url":"https://<scrubbed-url-domain>/x"}]}"#)?)
+    assert !host_hidden(std.json.Value.parse(r#"{"a":["https://example.com"],"b":null}"#)?)
+}

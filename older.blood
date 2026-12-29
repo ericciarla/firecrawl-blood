@@ -1,0 +1,483 @@
+/// Sites that can't do TLS 1.3: a GET over TLS 1.2, on a connection that is kept for the next one.
+namespace fcb
+
+/// Whether sites that refuse TLS 1.3 are asked over TLS 1.2 without --tls12. Off until somebody
+/// outside has reviewed `fcb.tls12`.
+pub const TLS12_BY_DEFAULT: bool = false
+
+/// Gets a page over TLS 1.2, from a site that has refused TLS 1.3.
+pub shareable service Older {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError };
+}
+
+/// Trusts the certificates the machine does. Private networks stay closed unless `open`.
+pub layer Tls12Sites(open: bool): Older needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let kept: std.sync.Shared<std.sync.Mutex<Option<tls.TrustStore>>> = std.sync.Shared.new_mutex<Option<tls.TrustStore>>(.None)
+    let resting: Resting = Resting.none()
+    defer Resting.release(move resting)
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } { exchange(req, open, kept, resting)? }
+}
+
+/// The same, and then the outer `Older` when a certificate comes from an authority these don't know.
+pub layer OlderOrOuter(open: bool): Older needs { Older, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let kept: std.sync.Shared<std.sync.Mutex<Option<tls.TrustStore>>> = std.sync.Shared.new_mutex<Option<tls.TrustStore>>(.None)
+    let resting: Resting = Resting.none()
+    defer Resting.release(move resting)
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        exchange(req, open, kept, resting) catch {
+            http.ClientError.Request { kind: http.RequestError.Tls { kind: .UnknownCa, .. }, .. } => Older.send(req)?,
+            e => fail e,
+        }
+    }
+}
+
+/// The certificates to trust, read the first time they are needed.
+priv fn trusted(kept: view std.sync.Shared<std.sync.Mutex<Option<tls.TrustStore>>>, url: str) -> tls.TrustStore needs { std.sys.TlsRoots } fails { http.ClientError } {
+    let ready: Option<tls.TrustStore> = std.sync.Shared.with_mutex(kept) { mut k => k.clone() }
+    if ready is .Some(store) { return store }
+    let store = tls.TrustStore.system() catch { e => fail refused(url, .Tls { kind: .UnknownCa, detail: std.text.show(e) }) }
+    std.sync.Shared.with_mutex(kept) { mut k => k = .Some(store.clone()) }
+    store
+}
+
+/// Sites without TLS 1.3, each with the time until which that is taken as read.
+pub struct OldSites { sites: Vec<(str, u64)> = [] }
+
+priv const OLD_FOR_MS: u64 = 3_600_000
+priv const OLD_MAX: u64 = 500
+
+pub fn OldSites.has(o: OldSites, site: str) -> bool {
+    for (name, until) in o.sites { if name == site { return until > std.perf.now_ns() } }
+    false
+}
+
+pub fn OldSites.forget(mut o: OldSites, site: str) { o.sites = o.sites.filter({ s => s.0 != site }) }
+
+pub fn OldSites.add(mut o: OldSites, site: str) {
+    o.forget(site)
+    if o.sites.len() >= OLD_MAX { o.sites = [] }
+    o.sites.push((site.clone(), deadline_in(OLD_FOR_MS)))
+}
+
+/// Sends through the ambient `Web`, and over TLS 1.2 to a site that refuses TLS 1.3. Such a site is
+/// not asked for 1.3 again on every page. Unless it is `on`, nothing goes over TLS 1.2.
+pub layer OrOlder(on: bool): Web needs { Web, Older } {
+    let old: std.sync.Shared<std.sync.Mutex<OldSites>> = std.sync.Shared.new_mutex<OldSites>(OldSites {})
+
+    fn send(req: http.ClientRequest, strict: bool) -> http.ClientResponse fails { http.ClientError } {
+        if strict || !req.url.starts_with("https://") || !(req.method is .Get) || !(req.body is .Empty) { return Web.send(req, strict)? }
+        if !on {
+            return Web.send(req, false) catch { e => fail if wants_older(e) { refused(req.url, .Tls { kind: .Handshake, detail: NEEDS_12.clone() }) } else { e } }
+        }
+        let deadline = deadline_in(req.timeout.total_ms)
+        let site = origin_of(req.url)
+        let known = std.sync.Shared.with_mutex(old) { mut o => o.has(site) }
+        let turn: u64 = if known { 1 } else { 0 }
+        loop {
+            let newer = NEWER_AT[turn]
+            let e = try {
+                let r = if newer { Web.send(remaining(req, deadline), false)? } else { Older.send(remaining(req, deadline))? }
+                std.sync.Shared.with_mutex(old) { mut o => if newer { o.forget(site) } else { o.add(site) } }
+                return r
+            } catch { e => e }
+            let again = if newer { wants_older(e) } else { knows_13(e) || (known && turn < 3 && is_tls(e)) }
+            turn += 1
+            if !again || turn == NEWER_AT.len() || ms_until(deadline) == 0 { fail e }
+        }
+    }
+}
+
+/// When to ask for TLS 1.3. Of the servers behind one name, some may know it and some not, and they may
+/// take turns, so these repeat no pattern.
+priv const NEWER_AT: [bool; 10] = [true, false, false, true, false, true, true, false, false, true]
+
+/// What is wrong when a site refuses TLS 1.3 and TLS 1.2 is off.
+pub const NEEDS_12: str = "The site did not take a TLS 1.3 connection. --tls12 tries TLS 1.2 as well"
+
+/// The request with only the time that is left.
+priv fn remaining(req: http.ClientRequest, deadline: u64) -> http.ClientRequest {
+    let r = req.clone()
+    r.timeout = within(std.num.max(ms_until(deadline), 1))
+    r
+}
+
+priv fn is_tls(e: http.ClientError) -> bool { e is http.ClientError.Request { kind: http.RequestError.Tls { .. }, .. } }
+
+/// Whether a site ended the handshake where one that doesn't know TLS 1.3 does.
+priv fn wants_older(e: http.ClientError) -> bool {
+    match e {
+        http.ClientError.Request { kind: http.RequestError.Tls { kind: http.TlsErrorKind.Handshake | http.TlsErrorKind.Protocol | http.TlsErrorKind.Closed, detail }, .. } => detail.contains("ServerHello"),
+        _ => false,
+    }
+}
+
+priv const HAS_13: str = "the site turned out to speak TLS 1.3, so something on the way may interfere"
+
+priv fn knows_13(e: http.ClientError) -> bool {
+    match e {
+        http.ClientError.Request { kind: http.RequestError.Tls { detail, .. }, .. } => detail.contains(HAS_13),
+        _ => false,
+    }
+}
+
+/// A connection to `site`.
+pub linear struct Line {
+    site: str
+    fd: std.os.Fd
+    poll: std.sys.Poller
+    tls: fcb.tls12.Tls12
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What this request is for, and how long it may take.
+    url: str
+    deadline: u64
+    /// Until when it may rest. 0 when it can't take another request.
+    rests_until: u64 = 0
+}
+
+/// Connections between two requests, the longest at rest first.
+pub struct Resting { priv lines: std.sync.Shared<std.sync.Mutex<std.Vec<Line>>> }
+
+priv const REST_NS: u64 = 10_000_000_000
+priv const REST_MAX: u64 = 64
+
+pub fn Resting.none() -> Resting { Resting { lines: std.sync.Shared.new_mutex<std.Vec<Line>>(std.Vec.new_linear<Line>()) } }
+
+pub fn Resting.release(move r: Resting) needs { std.sys.Net, std.sys.Poll } {
+    let Resting { lines } = move r
+    std.sync.Shared.release_mutex_with(move lines, { move all => std.Vec.drain_with(move all) { move l => hang_up(move l) } })
+}
+
+/// A connection to `site`, if one rests.
+priv fn Resting.take(r: Resting, site: str) -> Option<Line> needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let found: Option<Line> = std.sync.Shared.with_mutex(r.lines) { mut all => take_from(mut all, site) }
+        let .Some(l) = found else { return .None }
+        if l.rests_until > std.perf.now_ns() { return .Some(l) }
+        hang_up(move l)
+    }
+}
+
+priv fn take_from(mut all: std.Vec<Line>, site: str) -> Option<Line> {
+    let i = all.len_linear()
+    while i > 0 {
+        i -= 1
+        if all[i].site == site { return .Some(std.Vec.remove(mut all, i) catch { std.NotFound {} => return .None }) }
+    }
+    .None
+}
+
+/// Lets a connection rest, or ends it when it can't take another request.
+priv fn Resting.keep(r: Resting, move l: Line) needs { std.sys.Net, std.sys.Poll } {
+    if l.rests_until == 0 { hang_up(move l); return }
+    let hold: Option<Line> = .Some(l)
+    std.sync.Shared.with_mutex(r.lines) { mut all => if std.mem.take(mut hold) is .Some(l) { std.Vec.push_linear(mut all, move l) } }
+    if move hold is .Some(l) { hang_up(move l) }
+    loop {
+        let one_less: Option<Line> = std.sync.Shared.with_mutex(r.lines) { mut all =>
+            if all.len_linear() > REST_MAX || (all.len_linear() > 0 && all[0].rests_until <= std.perf.now_ns()) { first_of(mut all) } else { .None }
+        }
+        let .Some(old) = one_less else { return }
+        hang_up(move old)
+    }
+}
+
+priv fn first_of(mut all: std.Vec<Line>) -> Option<Line> { .Some(std.Vec.remove(mut all, 0) catch { std.NotFound {} => return .None }) }
+
+/// Ends a connection, with a goodbye if the other side still takes one.
+priv fn hang_up(move l: Line) needs { std.sys.Net, std.sys.Poll } {
+    l.tls.close(mut l.tx)
+    let _ = try { std.sys.Net.send_from(l.fd, l.tx, 0)? }
+    let Line { fd, poll, tls, .. } = move l
+    tls.discard()
+    let _ = try { std.sys.Poll.close(mut poll)? }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends a GET and reads the whole answer, over a connection that rests or a new one.
+priv fn exchange(req: http.ClientRequest, open: bool, kept: view std.sync.Shared<std.sync.Mutex<Option<tls.TrustStore>>>, resting: Resting) -> http.ClientResponse needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { http.ClientError } {
+    let deadline = deadline_in(req.timeout.total_ms)
+    let u = http.parse_url(req.url) catch { http.BadUrl { .. } => fail refused(req.url, .InvalidUrl { detail: "not a URL" }) }
+    let lines = ""
+    for h in req.headers.entries() { lines.push("${h.name}: ${std.text.from_utf8_lossy(h.value)}\r\n") }
+    let ask = http.format_request_head(.Get, u, "*/*", lines, 0, true) catch { http.BadUrl { .. } => fail refused(req.url, .InvalidUrl { detail: "it can't be sent" }) }
+    let site = origin_of(req.url)
+    if resting.take(site) is .Some(l) {
+        l.url = req.url.clone()
+        l.deadline = deadline
+        let out = try { l.ask(ask, req.max_response_bytes)? }
+        resting.keep(move l)
+        // The site may have ended it while it rested, which says nothing about the page.
+        let ended = out is .Err(http.ClientError.Request { kind: http.RequestError.Transport { .. }, .. })
+        if !ended { return out? }
+    }
+    let l = greet(req.url, site, u, open, trusted(kept, req.url)?, deadline)?
+    let out = try { l.ask(ask, req.max_response_bytes)? }
+    resting.keep(move l)
+    out?
+}
+
+/// Opens a connection and gets through the handshake.
+priv fn greet(url: str, site: str, u: http.Url, open: bool, roots: tls.TrustStore, deadline: u64) -> Line needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.ClientError } {
+    let host = if u.host.starts_with("[") { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() }
+    let name = tls.ServerName.parse(host) catch { tls.BadServerName {} => fail refused(url, .InvalidUrl { detail: "$host can't be in a certificate" }) }
+    let seed: [u8; 64] = [0; 64]
+    let random = std.sys.Random.bytes(64) catch { io => fail refused(url, .Transport { detail: std.text.show(io) }) }
+    for i in 0..64 { seed[i] = random[i] }
+    let (fd, poll) = dial(url, host, u.port, open, deadline)?
+    let tx = std.bytes.Bytes.new()
+    let tls = fcb.tls12.Tls12.start(move name, ["http/1.1"], seed, std.sys.Clock.wall(), true, mut tx)
+    let l = Line { site: site.clone(), fd, poll, tls, tx, url: url.clone(), deadline }
+    let out = try { l.shake_hands(roots)? }
+    if out is .Err(e) {
+        hang_up(move l)
+        fail e
+    }
+    l
+}
+
+/// Where a host's addresses are tried in turn, and every one of them is judged.
+priv fn dial(url: str, host: str, port: u16, open: bool, deadline: u64) -> (std.os.Fd, std.sys.Poller) needs { http.HostLookup, std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    let found = http.HostLookup.resolve(host) catch {
+        http.FetchError.PrivateAddress { host, addr } => fail refused(url, .PrivateAddress { host, addr }),
+        e => fail refused(url, .Dns { host: host.clone(), detail: std.text.show(e) }),
+    }
+    let ips: Vec<std.sys.IpAddr> = []
+    let v6: Vec<std.sys.IpAddr> = []
+    for a in found {
+        if never_reachable(a) || (!open && http.is_private(a)) { fail refused(url, .PrivateAddress { host: host.clone(), addr: a.clone() }) }
+        let ip = std.sys.IpAddr.parse(a) catch { std.Malformed { .. } => continue }
+        if ip is .V4(_) { ips.push(ip) } else { v6.push(ip) }
+    }
+    for ip in v6 { ips.push(ip) }
+    let why = "no address"
+    for i in 0..ips.len() {
+        // The last one may take all the time there is, and those before it an even share.
+        let ms = ms_until(deadline) / (ips.len() - i)
+        if ms == 0 { fail refused(url, .Timeout { phase: .Connect }) }
+        let to = std.sys.SocketAddr.from_ip(ips[i], port)
+        let wait = std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1_000_000).to_i64() }
+        let fd = std.sys.Net.connect(to, .Some(wait)) catch {
+            std.sys.IoError { kind: .TimedOut, .. } if i + 1 == ips.len() => fail refused(url, .Timeout { phase: .Connect }),
+            io => { why = std.text.show(io); continue },
+        }
+        return watched(url, move fd)?
+    }
+    fail refused(url, .Connect { detail: why })
+}
+
+priv fn watched(url: str, move fd: std.os.Fd) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    let poll = std.sys.Poll.open() catch { io => { std.sys.Net.close_quiet(move fd); fail refused(url, .Transport { detail: std.text.show(io) }) } }
+    let ready = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    }
+    if ready is .Err(io) {
+        let _ = try { std.sys.Poll.close(mut poll)? }
+        std.sys.Net.close_quiet(move fd)
+        fail refused(url, .Transport { detail: std.text.show(io) })
+    }
+    (fd, poll)
+}
+
+/// Waits until something can happen on the connection. The deadline is the only limit.
+priv fn Line.wait(mut l: Line) needs { std.sys.Poll } fails { http.ClientError } {
+    let left = l.deadline.saturating_sub(std.perf.now_ns())
+    if left == 0 { fail refused(l.url, .Timeout { phase: .Total }) }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut l.poll, mut events, .Some(left)) catch { io => fail l.lost(io) }
+    if std.tasks.scope_cancelled() { fail refused(l.url, .Cancelled) }
+}
+
+priv fn Line.lost(l: Line, io: std.sys.IoError) -> http.ClientError { refused(l.url, .Transport { detail: std.text.show(io) }) }
+
+/// Sends all of `tx` and empties it.
+priv fn Line.write(mut l: Line) needs { std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    let at: u64 = 0
+    while at < l.tx.len() {
+        let n = std.sys.Net.send_from(l.fd, l.tx, at) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0,
+            io => fail l.lost(io),
+        }
+        at += n
+        if n == 0 {
+            std.sys.Poll.modify_fd(mut l.poll, l.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) catch { io => fail l.lost(io) }
+            l.wait()?
+            std.sys.Poll.modify_fd(mut l.poll, l.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { io => fail l.lost(io) }
+        }
+    }
+    l.tx.clear()
+}
+
+/// Adds what arrives to `rx`. False once the other side has closed.
+priv fn Line.read(mut l: Line) -> bool needs { std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    loop {
+        let n = std.sys.Net.recv_upto(l.fd, mut l.rx, 65_536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { l.wait()?; continue },
+            io => fail l.lost(io),
+        }
+        return n > 0
+    }
+}
+
+priv fn Line.shake_hands(mut l: Line, roots: tls.TrustStore) needs { std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    while !(l.tls.step(roots, mut l.rx, mut l.tx) catch { f => fail fault_12(l.url, f) }) {
+        l.write()?
+        if !l.read()? { fail fault_12(l.url, .Closed) }
+    }
+}
+
+/// Sends the request `ask` and reads the answer.
+priv fn Line.ask(mut l: Line, ask: str, max: u64) -> http.ClientResponse needs { std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    l.rests_until = 0
+    let a = Answer { url: l.url.clone(), max }
+    if !l.tls.seal(ask, mut l.tx) { fail a.cut_off() }
+    l.write()?
+    loop {
+        match l.tls.open(mut l.rx, mut a.wire, mut l.tx) catch { f => fail refused(l.url, .BodyRead { detail: "over TLS 1.2, ${said(f)}" }) } {
+            .NeedMore => {
+                l.write()?
+                // Without a goodbye nobody can tell a page's end from one that was cut off.
+                if !l.read()? { fail a.cut_off() }
+            },
+            .Handled => {},
+            .Data => if a.take()? {
+                if a.leaves_open() && l.rx.len() == 0 { l.rests_until = std.perf.now_ns() + REST_NS }
+                return a.response()
+            },
+            .Closed => {
+                if a.head is .Some(h) && h.framing is .UntilClose { return a.response() }
+                fail a.cut_off()
+            },
+        }
+    }
+}
+
+priv fn fault_12(url: str, f: fcb.tls12.Fault) -> http.ClientError {
+    let kind: http.TlsErrorKind = match f {
+        .Certificate { fault } => match fault {
+            tls.CertError.Expired => .Expired,
+            tls.CertError.UnknownIssuer => .UnknownCa,
+            tls.CertError.NameMismatch => .HostnameMismatch,
+            _ => .BadCert,
+        },
+        .Closed => .Closed,
+        .Alert { .. } | .OldVersion => .Handshake,
+        .Broken { .. } | .Downgraded => .Protocol,
+    }
+    refused(url, .Tls { kind, detail: "over TLS 1.2, ${said(f)}" })
+}
+
+priv fn said(f: fcb.tls12.Fault) -> str {
+    match f {
+        .Certificate { fault: tls.CertError.UnknownIssuer } => "its certificate is from an authority this machine doesn't know",
+        .Certificate { fault: tls.CertError.NameMismatch } => "its certificate is for another name",
+        .Certificate { fault: tls.CertError.Expired } => "its certificate has expired",
+        .Certificate { fault: tls.CertError.NotYetValid } => "its certificate is not valid yet",
+        .Certificate { fault } => "its certificate can't be trusted ($fault)",
+        // Alert 86 is what a server says that has TLS 1.3 and sees that it was given up on.
+        .Downgraded | .Alert { code: 86 } => HAS_13.clone(),
+        .Alert { code } => "the site refused with alert $code",
+        .Broken { .. } => "the site broke the protocol",
+        .OldVersion => "the site wanted an older version still",
+        .Closed => "the site closed the connection",
+    }
+}
+
+/// An HTTP/1.1 answer as it comes in.
+pub struct Answer {
+    url: str
+    max: u64
+    /// What has not been read yet: the head and, unless it comes in chunks, the body.
+    wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    scanned: u64 = 0
+    interim: u8 = 0
+    head: Option<http.ReplyHead> = .None
+    chunks: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv const INTERIM_MAX: u8 = 8
+
+priv fn Answer.refuse(a: Answer, move kind: http.ResponseError) -> http.ClientError {
+    http.ClientError.Response { method: .Get, url: a.url.clone(), status: if a.head is .Some(h) { h.status } else { 0 }, headers: http.ClientHeaders.new(), body: [], kind }
+}
+
+priv fn Answer.bad(a: Answer, detail: str) -> http.ClientError { a.refuse(.Malformed { detail: detail.clone() }) }
+
+/// A connection that ends before a word was said failed itself, and trying again may help.
+priv fn Answer.cut_off(a: Answer) -> http.ClientError {
+    if a.head is .None && a.wire.len() == 0 { return refused(a.url, .Transport { detail: "the site closed the connection without an answer" }) }
+    refused(a.url, .BodyRead { detail: "the site closed the connection before the end" })
+}
+
+priv fn Answer.too_large(a: Answer, seen: u64) -> http.ClientError { a.refuse(.BodyTooLarge { seen, max: a.max }) }
+
+/// Reads on. True once the whole answer is there.
+pub fn Answer.take(mut a: Answer) -> bool fails { http.ClientError } {
+    while a.head is .None {
+        let end = http.scan_head(a.wire.view_of(), mut a.scanned) catch {
+            std.NotFound {} => {
+                if a.wire.len() > http.MAX_REPLY_HEAD { fail a.bad("its headers don't end") }
+                return false
+            },
+        }
+        let h = http.parse_reply_head(a.wire.view_of()[0..end], false) catch { http.BadReply { at } => fail a.bad("its headers can't be read, from byte $at on") }
+        a.wire.consume(h.body_start)
+        a.scanned = 0
+        if h.status == 101 { fail a.bad("it switched protocols") }
+        if h.status >= 200 { a.head = .Some(h) } else {
+            a.interim += 1
+            if a.interim > INTERIM_MAX { fail a.bad("too many interim answers") }
+        }
+    }
+    let .Some(h) = a.head else { return false }
+    match h.framing {
+        .Empty => true,
+        .Sized { len } => {
+            if len > a.max { fail a.too_large(len) }
+            a.wire.len() >= len
+        },
+        .UntilClose => {
+            if a.wire.len() > a.max { fail a.too_large(a.wire.len()) }
+            false
+        },
+        .Chunked => {
+            let used = a.chunks.feed_bounded(a.wire.view_of(), mut a.body, a.max) catch {
+                http.BadReply { .. } => fail a.bad("its chunks can't be read"),
+                http.BodyTooLarge { len, .. } => fail a.too_large(len),
+            }
+            a.wire.consume(used)
+            a.chunks.is_done()
+        },
+    }
+}
+
+/// Whether the connection can take another request after this answer, once it is whole.
+priv fn Answer.leaves_open(a: Answer) -> bool {
+    let .Some(h) = a.head else { return false }
+    if h.minor == 0 { return false }
+    for l in std.text.split(std.text.lower(h.headers), "\r\n") { if l.starts_with("connection:") && l.contains("close") { return false } }
+    match h.framing {
+        .Empty | .Chunked => a.wire.len() == 0,
+        .Sized { len } => a.wire.len() == len,
+        .UntilClose => false,
+    }
+}
+
+/// What came in, once `take` has said it is whole or the site has said goodbye.
+pub fn Answer.response(mut a: Answer) -> http.ClientResponse {
+    let .Some(h) = a.head else { return http.ClientResponse { status: 0 } }
+    let r = http.ClientResponse { status: h.status, method: .Get, url: a.url.clone() }
+    for l in std.text.split(h.headers, "\r\n") {
+        let p = std.text.split_once(l, ":") catch { std.NotFound {} => continue }
+        r.headers.append(p.before, std.text.trim(p.after)) ?? ()
+    }
+    match h.framing {
+        .Empty => {},
+        .Sized { len } => { a.wire.truncate(len); r.body = std.mem.take(mut a.wire).into_vec() },
+        .UntilClose => r.body = std.mem.take(mut a.wire).into_vec(),
+        .Chunked => r.body = std.mem.take(mut a.body).into_vec(),
+    }
+    r
+}

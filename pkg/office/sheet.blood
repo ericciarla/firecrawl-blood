@@ -1,0 +1,477 @@
+/// Worksheets as compact cells of text, and the Markdown table each becomes. XLSX, XLSB and XLS
+/// fill them alike, so one workbook saved as any of them reads the same.
+namespace fcb.office
+
+priv const MAX_ROWS: u32 = 1_048_576
+priv const MAX_COLS: u32 = 16_384
+priv const MAX_CELLS: u64 = 4_000_000
+priv const TOO_LONG: str = "The document is too long, so its end is missing."
+
+/// The text of a cell is `len` bytes from `at` on, in the sheet's own text or in the shared one.
+@derive(Copy)
+struct Spot {
+    row: u32
+    col: u32
+    at: u32
+    len: u32
+    from: From
+}
+
+@derive(Copy, Eq)
+enum From { Own, Shared, Rich }
+
+/// Texts that cells refer to by number.
+struct Shared {
+    text: str = ""
+    /// Where each starts, and its length.
+    at: Vec<(u32, u32)> = []
+}
+
+/// Ends the text appended to `s.text` since `from`. White space around it goes: many cells can
+/// share a text, and each would look at it again.
+fn Shared.close(mut s: Shared, from: u64) {
+    let a = skip_ws(s.text, from, s.text.len())
+    s.at.push((a.to_u32(), (rskip_ws(s.text, a, s.text.len()) - a).to_u32()))
+}
+
+@derive(Copy)
+struct Area { r1: u32, c1: u32, r2: u32, c2: u32 }
+
+struct Box { row: u32, col: u32, on: bool, label: str }
+
+struct Link { area: Area, url: str }
+
+/// What all sheets of a workbook share.
+struct Book {
+    shared: Shared = Shared {}
+    formats: Vec<NumFmt> = []
+    /// The format of each cell style, as a place in `formats`.
+    styles: Vec<u32> = []
+    date1904: bool = false
+    /// Table positions laid out so far.
+    slots: u64 = 0
+    /// How long the Markdown may get.
+    room: u64 = 33_554_432
+    warning: str = ""
+}
+
+struct Sheet {
+    cells: Vec<Spot> = []
+    /// Whether there were more cells than fit.
+    full: bool = false
+    /// How many more cells may come from repeating others.
+    copies: u64 = 0
+    /// Merged cells don't stretch the sheet below its last row with something in it.
+    clip: bool = false
+    /// The rows that the file says are headers, the end exclusive.
+    label_from: u64 = 0
+    label_to: u64 = 0
+    text: str = ""
+    /// Cells with more than plain text in them.
+    rich: Vec<Vec<Inline>> = []
+    hidden_rows: Vec<(u32, u32)> = []
+    hidden_cols: Vec<(u32, u32)> = []
+    merges: Vec<Area> = []
+    boxes: Vec<Box> = []
+    links: Vec<Link> = []
+}
+
+priv const PLAIN: NumFmt = NumFmt {}
+
+fn Book.format(b: Book, style: u64) -> view NumFmt from { b } {
+    let i: u64 = if style < b.styles.len() { b.styles[style].to_u64() } else { 0 }
+    b.formats[i]
+}
+
+/// Whether another cell with up to `n` bytes of text fits.
+fn Sheet.fits(mut s: Sheet, b: Book, n: u64) -> bool {
+    if s.cells.len() < MAX_CELLS && s.text.len() + n <= b.room { return true }
+    s.full = true
+    false
+}
+
+/// Whether another cell that only repeats one fits.
+fn Sheet.copies_fit(mut s: Sheet, b: Book) -> bool {
+    if s.copies > 0 && s.fits(b, 0) { s.copies -= 1; return true }
+    s.full = true
+    false
+}
+
+/// Adds the text appended to `s.text` since `from` as a cell. A cell without text is none.
+fn Sheet.close(mut s: Sheet, row: u32, col: u32, from: u64) {
+    if s.text.len() == from { return }
+    s.cells.push(Spot { row, col, at: from.to_u32(), len: (s.text.len() - from).to_u32(), from: .Own })
+}
+
+fn Sheet.add_number(mut s: Sheet, b: Book, row: u32, col: u32, v: Dec, style: u64) {
+    if !s.fits(b, 0) { return }
+    let from = s.text.len()
+    b.format(style).push(mut s.text, v, b.date1904)
+    s.close(row, col, from)
+}
+
+/// Adds a binary number. One that is none shows as the program shows it.
+fn Sheet.add_float(mut s: Sheet, b: Book, row: u32, col: u32, x: f64, style: u64) {
+    if dec_of(x) is .Some(v) { s.add_number(b, row, col, v, style) } else { s.add_word(b, row, col, "#NUM!") }
+}
+
+fn Sheet.add_text(mut s: Sheet, b: Book, row: u32, col: u32, text: str, style: u64) {
+    if !s.fits(b, text.len()) { return }
+    let from = s.text.len()
+    if !b.format(style).push_text(mut s.text, text) { s.text.push(text) }
+    s.close(row, col, from)
+}
+
+fn Sheet.add_shared(mut s: Sheet, b: Book, row: u32, col: u32, i: u64, style: u64) {
+    if i >= b.shared.at.len() { return }
+    let p = b.shared.at[i]
+    if p.1 == 0 { return }
+    if !b.format(style).plain_text() {
+        s.add_text(b, row, col, b.shared.text[p.0.to_u64()..(p.0 + p.1).to_u64()], style)
+        return
+    }
+    if s.fits(b, 0) { s.cells.push(Spot { row, col, at: p.0, len: p.1, from: .Shared }) }
+}
+
+fn Sheet.text_of(s: Sheet, b: Book, c: Spot) -> view str {
+    let a = c.at.to_u64()
+    let e = a + c.len.to_u64()
+    if c.from == From.Shared { b.shared.text[a..e] } else { s.text[a..e] }
+}
+
+/// Coordinates that are hidden, as sorted ranges with how many come before each.
+struct Gaps { v: Vec<(u32, u32, u32)> = [] }
+
+priv fn gaps_of(mut ranges: Vec<(u32, u32)>) -> Gaps {
+    let g = Gaps {}
+    ranges.sort()
+    let before: u32 = 0
+    for r in ranges {
+        let n = g.v.len()
+        if n > 0 && r.0 <= g.v[n - 1].1 + 1 {
+            if r.1 > g.v[n - 1].1 { before += r.1 - g.v[n - 1].1; g.v[n - 1].1 = r.1 }
+            continue
+        }
+        g.v.push((r.0, r.1, before))
+        before += r.1 - r.0 + 1
+    }
+    g
+}
+
+/// The last range that starts at or before `x`, plus one.
+fn Gaps.find(g: Gaps, x: u32) -> u64 { g.v.view_of().partition_point { r => r.0 <= x } }
+
+fn Gaps.hidden(g: Gaps, x: u32) -> bool {
+    if g.v.len() == 0 { return false }
+    let i = g.find(x)
+    i > 0 && x <= g.v[i - 1].1
+}
+
+/// The first coordinate from `a` to `b` that shows.
+fn Gaps.first(g: Gaps, a: u32, b: u32) -> Option<u32> {
+    let i = g.find(a)
+    let x = if i > 0 && a <= g.v[i - 1].1 { g.v[i - 1].1 + 1 } else { a }
+    if x <= b { .Some(x) } else { .None }
+}
+
+/// How many coordinates below `x` show.
+fn Gaps.before(g: Gaps, x: u32) -> u32 {
+    let i = g.find(x)
+    if i == 0 { return x }
+    let r = g.v[i - 1]
+    x - r.2 - std.num.min(x - r.0, r.1 - r.0 + 1)
+}
+
+priv fn spot_key(c: Spot) -> u64 { (c.row.to_u64() << 32) | c.col.to_u64() }
+
+/// Sorts the cells by place. Of two in one place the later counts.
+fn Sheet.arrange(mut s: Sheet) {
+    let sorted = true
+    for i in 1..s.cells.len() { if spot_key(s.cells[i - 1]) >= spot_key(s.cells[i]) { sorted = false; break } }
+    if sorted { return }
+    s.cells.sort_by { a, b => spot_key(a).cmp(spot_key(b)) }
+    let n: u64 = 0
+    for i in 0..s.cells.len() {
+        if i + 1 < s.cells.len() && spot_key(s.cells[i]) == spot_key(s.cells[i + 1]) { continue }
+        s.cells[n] = s.cells[i]
+        n += 1
+    }
+    s.cells.truncate(n)
+}
+
+/// Where the cell at a place is, or `.None`.
+fn Sheet.at(s: Sheet, row: u32, col: u32) -> Option<u64> {
+    let k = (row.to_u64() << 32) | col.to_u64()
+    let i = s.cells.view_of().partition_point { c => spot_key(c) < k }
+    if i < s.cells.len() && spot_key(s.cells[i]) == k { .Some(i) } else { .None }
+}
+
+/// Puts check boxes and links into the cells they belong to.
+fn Sheet.enrich(mut s: Sheet, b: Book) {
+    let boxes = std.mem.replace(mut s.boxes, [])
+    let links = std.mem.replace(mut s.links, [])
+    let left: u64 = 100_000
+    let room = b.room
+    for l in links {
+        for r in l.area.r1..(l.area.r2 + 1) {
+            for c in l.area.c1..(l.area.c2 + 1) {
+                if left == 0 { break }
+                left -= 1
+                let .Some(i) = s.at(r, c) else { continue }
+                if s.cells[i].from == From.Rich || s.cells[i].len.to_u64() > room { continue }
+                room -= s.cells[i].len.to_u64()
+                let label = own(s.text_of(b, s.cells[i]))
+                s.rich.push([.Link { content: [plain(label)], to: .External, url: own(l.url) }])
+                s.cells[i].from = .Rich
+                s.cells[i].at = (s.rich.len() - 1).to_u32()
+            }
+            if left == 0 { break }
+        }
+    }
+    let added: Vec<Spot> = []
+    for x in boxes {
+        if x.row >= MAX_ROWS || x.col >= MAX_COLS { continue }
+        let line: Vec<Inline> = []
+        let old = s.at(x.row, x.col)
+        let slot: Option<u64> = .None
+        if old is .Some(i) {
+            if s.cells[i].from == From.Rich { slot = .Some(s.cells[i].at.to_u64()) } else { line.push(plain(own(s.text_of(b, s.cells[i])))) }
+        } else {
+            for a in added { if a.row == x.row && a.col == x.col { slot = .Some(a.at.to_u64()) } }
+        }
+        if slot is .Some(k) { line = std.mem.replace(mut s.rich[k], []) }
+        if line.len() > 0 { line.push(plain(" ")) }
+        line.push(.Check { on: x.on })
+        if x.label.len() > 0 { let t = " ${x.label}"; line.push(plain(t)) }
+        if slot is .Some(k) { s.rich[k] = line; continue }
+        s.rich.push(line)
+        let at = (s.rich.len() - 1).to_u32()
+        if old is .Some(i) { s.cells[i].from = .Rich; s.cells[i].at = at }
+        else if added.len() < 10_000 { added.push(Spot { row: x.row, col: x.col, at, len: 1, from: .Rich }) }
+    }
+    if added.len() > 0 { for a in added { s.cells.push(a) }; s.arrange() }
+}
+
+/// Appends the sheet as a table, after its name when that is not empty. An empty sheet leaves nothing.
+fn Sheet.write(move s: Sheet, mut b: Book, name: str, mut out: std.bytes.Bytes) {
+    s.arrange()
+    s.enrich(b)
+    let rows = gaps_of(mut s.hidden_rows)
+    let cols = gaps_of(mut s.hidden_cols)
+    // The content of a merged cell whose own place is hidden shows at the first that is not.
+    let merges: Vec<Area> = []
+    let moved: Vec<Spot> = []
+    for m in s.merges {
+        let .Some(r) = rows.first(m.r1, m.r2) else { continue }
+        let .Some(c) = cols.first(m.c1, m.c2) else { continue }
+        merges.push(m)
+        if (r != m.r1 || c != m.c1) && s.at(m.r1, m.c1) is .Some(i) {
+            if s.cells[i].len == 0 { continue }
+            let spot = Spot { row: r, col: c, ..s.cells[i] }
+            if s.at(r, c) is .Some(k) { s.cells[k] = spot } else { moved.push(spot) }
+            s.cells[i].len = 0
+        }
+    }
+    if moved.len() > 0 { for m in moved { s.cells.push(m) }; s.arrange() }
+    let r1 = std.u32.MAX
+    let c1 = std.u32.MAX
+    let r2: u32 = 0
+    let c2: u32 = 0
+    let n: u64 = 0
+    for i in 0..s.cells.len() {
+        let c = s.cells[i]
+        if c.len == 0 || rows.hidden(c.row) || cols.hidden(c.col) { continue }
+        r1 = std.num.min(r1, c.row)
+        r2 = std.num.max(r2, c.row)
+        c1 = std.num.min(c1, c.col)
+        c2 = std.num.max(c2, c.col)
+        s.cells[n] = c
+        n += 1
+    }
+    s.cells.truncate(n)
+    if n == 0 { return }
+    // Only merged cells that touch what the sheet shows count, so far ones can't stretch it.
+    let a = Area { r1, c1, r2, c2 }
+    let near: Vec<Area> = []
+    for m in merges {
+        if m.r1 > a.r2 || m.r2 < a.r1 || m.c1 > a.c2 || m.c2 < a.c1 { continue }
+        near.push(if s.clip { Area { r2: std.num.min(m.r2, a.r2), ..m } } else { m })
+        r1 = std.num.min(r1, m.r1)
+        c1 = std.num.min(c1, m.c1)
+        if !s.clip { r2 = std.num.max(r2, m.r2) }
+        c2 = std.num.max(c2, m.c2)
+    }
+    let declared = r1.to_u64() >= s.label_from && r1.to_u64() < s.label_to
+    let top = rows.before(r1)
+    let left = cols.before(c1)
+    let height = (rows.before(r2 + 1) - top).to_u64()
+    let width = (cols.before(c2 + 1) - left).to_u64()
+    if b.slots.saturating_add(height * width) > MAX_GRID_SLOTS {
+        s.compact(mut b)
+        b.warning = "Empty rows and columns of a very large sheet were left out."
+        near = []
+    } else {
+        b.slots += height * width
+        for i in 0..n {
+            s.cells[i].row = rows.before(s.cells[i].row) - top
+            s.cells[i].col = cols.before(s.cells[i].col) - left
+        }
+        for i in 0..near.len() {
+            let m = near[i]
+            near[i] = Area { r1: rows.before(m.r1) - top, r2: rows.before(m.r2 + 1) - top, c1: cols.before(m.c1) - left, c2: cols.before(m.c2 + 1) - left }
+        }
+    }
+    if s.full { b.warning = "A sheet has more cells than fit, so its end is missing." }
+    s.table(mut b, near, declared, name, mut out)
+}
+
+/// Moves the cells together so that no row and no column is empty, and drops what is too much.
+fn Sheet.compact(mut s: Sheet, mut b: Book) {
+    let used: Vec<u32> = Vec.filled(MAX_COLS.to_u64(), 0)
+    for c in s.cells { used[c.col.to_u64()] = 1 }
+    let width: u32 = 0
+    for i in 0..used.len() { if used[i] != 0 { used[i] = width; width += 1 } }
+    let row: u32 = 0
+    let last = std.u32.MAX
+    let keep: u64 = s.cells.len()
+    for i in 0..s.cells.len() {
+        if s.cells[i].row != last {
+            if i > 0 { row += 1 }
+            last = s.cells[i].row
+            b.slots += width.to_u64()
+            if b.slots > MAX_GRID_SLOTS { keep = i; b.slots -= width.to_u64(); break }
+        }
+        s.cells[i].row = row
+        s.cells[i].col = used[s.cells[i].col.to_u64()]
+    }
+    s.cells.truncate(keep)
+}
+
+/// Appends the table of cells that are in their final places. In `merges` the ends are exclusive.
+fn Sheet.table(mut s: Sheet, mut b: Book, merges: Vec<Area>, declared: bool, name: str, mut out: std.bytes.Bytes) {
+    let width: u64 = 0
+    let height: u64 = 0
+    let header = true
+    // What a merged cell covers shows nothing of its own.
+    let spans: Vec<Area> = []
+    let area: u64 = 0
+    for m in merges {
+        if m.r2 <= m.r1 || m.c2 <= m.c1 { continue }
+        let size = (m.r2 - m.r1).to_u64() * (m.c2 - m.c1).to_u64()
+        area += size
+        if size == 1 || area > MAX_EXPANSION { continue }
+        spans.push(m)
+        width = std.num.max(width, m.c2.to_u64())
+        height = std.num.max(height, m.r2.to_u64())
+        if m.r1 == 0 { header = false }
+    }
+    if spans.len() > 0 { s.uncover(mut spans) }
+    let n: u64 = 0
+    for i in 0..s.cells.len() {
+        let c = s.cells[i]
+        if c.from != From.Rich && blank(s.text_of(b, c)) { continue }
+        width = std.num.max(width, c.col.to_u64() + 1)
+        height = std.num.max(height, c.row.to_u64() + 1)
+        s.cells[n] = c
+        n += 1
+    }
+    s.cells.truncate(n)
+    if width == 0 { return }
+    if out.len() > 0 { out.push_str("\n\n") }
+    let r = Out { notes: std.BTreeMap.new(), anchors: std.BTreeMap.new() }
+    if name.len() > 0 {
+        out.push_str("## ")
+        r.inlines([plain(own(trimmed(name)))], IN_HEADING, false, mut out)
+        out.push_str("\n\n")
+    }
+    if declared { header = true } else if header && height > 1 { header = s.labelled(b, width, height) } else { header = false }
+    if !header { push_empty_row(mut out, width); push_rule(mut out, width) }
+    let empty = std.bytes.Bytes.new()
+    push_empty_row(mut empty, width)
+    let at: u64 = 0
+    for row in 0..height {
+        let start = out.len()
+        if row > 0 || !header { out.push_byte('\n') }
+        if at >= n || s.cells[at].row.to_u64() != row { out.push_bytes(empty) }
+        else {
+            out.push_byte('|')
+            let col: u64 = 0
+            while at < n && s.cells[at].row.to_u64() == row {
+                let c = s.cells[at]
+                while col < c.col.to_u64() { out.push_str("  |"); col += 1 }
+                out.push_byte(' ')
+                let from = out.len()
+                if c.from == From.Rich { r.inlines(s.rich[c.at.to_u64()], IN_CELL, false, mut out) }
+                else { escape(mut out, s.text_of(b, c), IN_CELL, LINE_START, 0) }
+                fold_lines(mut out, from)
+                out.push_str(" |")
+                col += 1
+                at += 1
+                if out.len() > b.room { break }
+            }
+            while col < width { out.push_str("  |"); col += 1 }
+        }
+        if out.len() > b.room {
+            out.truncate(start)
+            b.warning = TOO_LONG
+            return
+        }
+        if row == 0 && header { push_rule(mut out, width) }
+    }
+}
+
+/// Drops the cells that lie under a merged one.
+fn Sheet.uncover(mut s: Sheet, mut spans: Vec<Area>) {
+    spans.sort_by { a, b => a.r1.cmp(b.r1) }
+    let marks: Vec<u32> = []
+    let active: Vec<Area> = []
+    let next: u64 = 0
+    let row = std.u32.MAX
+    let n: u64 = 0
+    for i in 0..s.cells.len() {
+        let c = s.cells[i]
+        if c.row != row {
+            row = c.row
+            while next < spans.len() && spans[next].r1 <= row { active.push(spans[next]); next += 1 }
+            let k: u64 = 0
+            for j in 0..active.len() {
+                if active[j].r2 <= row { continue }
+                active[k] = active[j]
+                k += 1
+            }
+            active.truncate(k)
+            for m in active {
+                while marks.len() < m.c2.to_u64() { marks.push(0) }
+                for x in m.c1.to_u64()..m.c2.to_u64() { if !(m.r1 == row && x == m.c1.to_u64()) { marks[x] = row + 1 } }
+            }
+        }
+        if c.col.to_u64() < marks.len() && marks[c.col.to_u64()] == row + 1 { continue }
+        s.cells[n] = c
+        n += 1
+    }
+    s.cells.truncate(n)
+}
+
+/// Whether the first row names the columns below it.
+fn Sheet.labelled(s: Sheet, b: Book, width: u64, height: u64) -> bool {
+    let g = Columns {}
+    let at: u64 = 0
+    while at < s.cells.len() && s.cells[at].row == 0 {
+        let c = s.cells[at]
+        while g.head.len() < c.col.to_u64() { g.label("") }
+        g.label(s.plain(b, c))
+        at += 1
+    }
+    while g.head.len() < width { g.label("") }
+    while at < s.cells.len() && s.cells[at].row.to_u64() < std.num.min(height, SAMPLE_ROWS + 1) {
+        let c = s.cells[at]
+        g.value(c.col.to_u64(), s.plain(b, c))
+        at += 1
+    }
+    g.named()
+}
+
+/// The start of a cell's text, without its formatting.
+fn Sheet.plain(s: Sheet, b: Book, c: Spot) -> str {
+    if c.from == From.Rich { plain_text(s.rich[c.at.to_u64()]) } else { own(clipped(s.text_of(b, c))) }
+}

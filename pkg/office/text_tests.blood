@@ -1,0 +1,124 @@
+namespace fcb.office
+
+test "odt: headings, lists, links, notes and a table" {
+    let note = "<text:note text:note-class=\"footnote\"><text:note-citation>1</text:note-citation><text:note-body><text:p>The note.</text:p></text:note-body></text:note>"
+    let cell = "<table:table-cell><text:p>"
+    let end = "</text:p></table:table-cell>"
+    let body = "<text:h text:outline-level=\"2\">Part</text:h><text:p>A <text:span text:style-name=\"T1\">bold</text:span> <text:a xlink:href=\"https://e.com/\">link</text:a>$note.</text:p><text:list><text:list-item><text:p>x</text:p><text:list><text:list-item><text:p>y</text:p></text:list-item></text:list></text:list-item></text:list><table:table><table:table-header-rows><table:table-row>${cell}h$end${cell}i$end</table:table-row></table:table-header-rows><table:table-row>${cell}1$end${cell}2$end</table:table-row></table:table>"
+    let d = odf_of("text", "<style:style style:name=\"T1\" style:family=\"text\"><style:text-properties fo:font-weight=\"bold\"/></style:style>", body)
+    assert md(d) == "## Part\n\nA **bold** [link](https://e.com/)[^1].\n\n- x\n\n  - y\n\n| h | i |\n| --- | --- |\n| 1 | 2 |\n\n[^1]: The note."
+}
+
+test "odp: slides and notes" {
+    let body = "<draw:page draw:name=\"One\"><draw:frame presentation:class=\"title\"><draw:text-box><text:p>Hello</text:p></draw:text-box></draw:frame><draw:frame><draw:text-box><text:p>There.</text:p></draw:text-box></draw:frame><presentation:notes><draw:frame presentation:class=\"notes\"><draw:text-box><text:p>Say it.</text:p></draw:text-box></draw:frame></presentation:notes></draw:page>"
+    let d = odf_of("presentation", "", body)
+    assert md(d) == "## Hello\n\nThere.\n\n> Say it."
+    if read_as(d) is .Done(doc) { assert doc.pages == 1 }
+}
+
+test "rtf: code pages, Unicode, emphasis and a table" {
+    let head = "{\\rtf1\\ansi\\ansicpg1252{\\fonttbl{\\f0 Times;}{\\f1\\fcharset204 Arial;}}{\\info{\\title The Title}{\\author Ann}}"
+    assert md(bytes_of("$head Hello {\\b bold} \\'e9 \\u8364?{\\f1 \\'cf\\'f0}\\par Next\\par}")) == "Hello **bold** é €Пр\n\nNext"
+    let table = "\\trowd\\cellx1000\\cellx2000\\intbl a\\cell b\\cell\\row\\trowd\\cellx1000\\cellx2000\\intbl 1\\cell 2\\cell\\row\\pard End\\par}"
+    assert md(bytes_of("$head$table")).contains("| 1 | 2 |")
+    if read_as(bytes_of("$head Hello}")) is .Done(doc) { assert doc.title == "The Title"; assert doc.metadata.len() == 1 }
+}
+
+test "rtf: a file cut in the middle keeps its text" {
+    assert md(bytes_of("{\\rtf1 {\\b Hello {\\i the")).contains("Hello")
+}
+
+priv fn epub_of(page: str) -> Vec<u8> { styled_epub(".h { display: none } em.x { font-weight: bold }", page) }
+
+priv fn styled_epub(css: str, page: str) -> Vec<u8> {
+    zipped([
+        ("mimetype", "application/epub+zip")
+        ("META-INF/container.xml", "<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/c.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>")
+        ("OEBPS/c.opf", "<package xmlns=\"http://www.idpf.org/2007/opf\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Book</dc:title><dc:creator>Ann</dc:creator></metadata><manifest><item id=\"a\" href=\"a.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"b\" href=\"b.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"b\"/><itemref idref=\"a\"/></spine></package>")
+        ("OEBPS/a.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><style>$css</style></head><body>$page</body></html>")
+        ("OEBPS/b.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>First</h1></body></html>")
+    ])
+}
+
+test "epub: the spine's order, styles and entities" {
+    let d = epub_of("<h2>Next</h2><p>caf&eacute; <em class=\"x\">so</em><span class=\"h\">gone</span></p><ul><li>a</li><li>b</li></ul><pre>x\n  y</pre>")
+    assert md(d) == "# Book\n\n# First\n\n## Next\n\ncafé ***so***\n\n- a\n- b\n\n```\nx\n  y\n```"
+    if read_as(d) is .Done(doc) { assert doc.title == "Book" }
+}
+
+/// A document of Word 97: its text in one byte a character, with the runs given as a style and
+/// changes for each paragraph.
+priv fn doc_of(text: str, paras: Vec<(u64, u64, Vec<u8>)>) -> Vec<u8> { doc_pieces(text, paras, [(text.len(), 1024)]) }
+
+/// The same with its text in these pieces, each given as its end and where it is in the file.
+priv fn doc_pieces(text: str, paras: Vec<(u64, u64, Vec<u8>)>, pieces: Vec<(u64, u64)>) -> Vec<u8> {
+    let start: u64 = 1024
+    let page: Vec<u8> = []
+    // The page with the paragraphs: where they are, then one slot of 13 bytes for each.
+    for p in paras { put_le(mut page, start + p.0, 4) }
+    put_le(mut page, start + text.len(), 4)
+    let from: u64 = 508
+    let data: Vec<(u64, Vec<u8>)> = []
+    for p in paras {
+        let body: Vec<u8> = []
+        put_le(mut body, p.1, 2)
+        body.push_bytes(p.2)
+        if body.len() % 2 == 0 { body.push(0) }
+        from -= body.len() + 1
+        from -= from % 2
+        put_le(mut page, from / 2, 1); put_le(mut page, 0, 12)
+        data.push((from, body))
+    }
+    while page.len() < 512 { page.push(0) }
+    for d in data {
+        page[d.0] = ((d.1.len() + 1) / 2).to_u8()
+        for k in 0..d.1.len() { page[d.0 + 1 + k] = d.1[k] }
+    }
+    page[511] = paras.len().to_u8()
+    let table: Vec<u8> = []
+    // The pieces of the text, then the one page of paragraphs.
+    put_le(mut table, 2, 1); put_le(mut table, 4 + pieces.len() * 12, 4); put_le(mut table, 0, 4)
+    for p in pieces { put_le(mut table, p.0, 4) }
+    for p in pieces { put_le(mut table, 0, 2); put_le(mut table, 0x4000_0000 | (p.1 * 2), 4); put_le(mut table, 0, 2) }
+    let bte = table.len()
+    put_le(mut table, start, 4); put_le(mut table, start + text.len(), 4); put_le(mut table, 1, 4)
+    let w: Vec<u8> = Vec.filled(512, 0)
+    let set = [(0u64, 0xa5ecu64), (10, 0x200), (0x4c, text.len()), (0x102, bte), (0x106, 12), (0x1a2, 0), (0x1a6, bte)]
+    for s in set { for k in 0..(if s.0 < 0x20 { 2u64 } else { 4u64 }) { w[s.0 + k] = (s.1 >> (8 * k).to_u32()).to_u8() } }
+    w.push_bytes(page)
+    w.push_bytes(text)
+    compound([("WordDocument", w), ("1Table", table)])
+}
+
+test "doc: paragraphs, an outline level and a link" {
+    let text = "Title\rSee \u{13} HYPERLINK \"https://e.com/\" \u{14}here\u{15}.\r"
+    let d = doc_of(text, [(0, 0, [0x40, 0x26, 0]), (6, 0, [])])
+    assert md(d) == "# Title\n\nSee [here](https://e.com/)."
+}
+
+test "doc: a piece of text that is nearer the file's start than the text's" {
+    assert md(doc_pieces("One\rTwo\r", [(0, 0, []), (4, 0, [])], [(4, 1024), (8, 1)])).starts_with("One\n\n")
+}
+
+test "doc: a table" {
+    let cell: Vec<u8> = [0x16, 0x24, 1]
+    let row: Vec<u8> = [0x16, 0x24, 1, 0x17, 0x24, 1]
+    let d = doc_of("a\u{7}b\u{7}\u{7}1\u{7}2\u{7}\u{7}End\r", [(0, 0, cell.clone()), (4, 0, row.clone()), (5, 0, cell.clone()), (9, 0, row.clone()), (10, 0, [])])
+    assert md(d) == "|  |  |\n| --- | --- |\n| a | b |\n| 1 | 2 |\n\nEnd" || md(d) == "| a | b |\n| --- | --- |\n| 1 | 2 |\n\nEnd"
+}
+
+test "epub: only what is hidden on every screen is left out" {
+    let wrong: Vec<str> = []
+    for (query, hides) in [("", true), ("all", true), ("screen", true), ("only screen", true), ("print, screen", true), ("print", false), ("not screen", false), ("amzn-kf8", false), ("amzn-mobi", false), ("(max-width: 480px)", false), ("screen and (min-width: 481px)", false)] {
+        let d = styled_epub("@media $query { .n { display: none } }", "<p>a</p><p class=\"n\">b</p>")
+        if md(d).contains("b") == hides { wrong.push(query.clone()) }
+    }
+    assert wrong == []
+}
+
+test "an embedded object's name stands apart from the words around it" {
+    let v: Vec<Inline> = [.Text { text: "variance", style: 0 }, .Image { alt: "Embedded object: Equation.3", url: "" }, .Text { text: "is, or", style: 0 }, .Image { alt: "Embedded object: X", url: "" }, .Text { text: ".", style: 0 }]
+    let out = std.bytes.Bytes.new()
+    Out { notes: std.BTreeMap.new(), anchors: std.BTreeMap.new() }.inlines(v, 0, false, mut out)
+    assert std.text.from_utf8_lossy(out.view_of()) == "variance Embedded object: Equation.3 is, or Embedded object: X."
+}

@@ -1,0 +1,71 @@
+namespace fcb.office
+
+priv const DOCX_STYLES: str = "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:style w:type=\"paragraph\" w:styleId=\"H1\"><w:name w:val=\"heading 1\"/><w:rPr><w:b/></w:rPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"H2\"><w:name w:val=\"heading 2\"/><w:basedOn w:val=\"H1\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"Q\"><w:name w:val=\"Quote\"/></w:style></w:styles>"
+
+test "docx: headings, emphasis and paragraphs" {
+    let body = "${wp("H1", wr("Title"))}${wp("H2", "<w:r><w:rPr><w:b/></w:rPr><w:t>Part</w:t></w:r>")}${wp("", "${wr("Some ")}<w:r><w:rPr><w:b/><w:i/></w:rPr><w:t>loud</w:t></w:r>${wr(" text.")}")}${wp("Q", wr("Said."))}"
+    let d = docx_of(body, [("word/styles.xml", DOCX_STYLES), ("word/_rels/document.xml.rels", rels_of([("rId1", "styles", "styles.xml")]))])
+    assert md(d) == "# Title\n\n## Part\n\nSome ***loud*** text.\n\n> Said."
+}
+
+priv fn docx_item(level: str, t: str) -> str { "<w:p><w:pPr><w:numPr><w:ilvl w:val=\"$level\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>${wr(t)}</w:p>" }
+
+test "docx: numbered and nested lists" {
+    let num = "<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"3\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/></w:lvl><w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"-\"/></w:lvl></w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>"
+    let d = docx_of("${docx_item("0", "one")}${docx_item("1", "in")}${docx_item("0", "two")}", [("word/numbering.xml", num), ("word/_rels/document.xml.rels", rels_of([("rId1", "numbering", "numbering.xml")]))])
+    assert md(d) == "3. one\n\n   - in\n\n4. two"
+}
+
+priv fn docx_cell(pr: str, t: str) -> str { "<w:tc><w:tcPr>$pr</w:tcPr>${wp("", wr(t))}</w:tc>" }
+
+test "docx: tables with merged cells" {
+    let merge = "<w:vMerge w:val=\"restart\"/>"
+    let body = "<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr>${docx_cell("", "A|B")}${docx_cell("<w:gridSpan w:val=\"2\"/>", "C")}</w:tr><w:tr>${docx_cell(merge, "1")}${docx_cell("", "2")}${docx_cell("", "3")}</w:tr><w:tr>${docx_cell("<w:vMerge/>", "")}${docx_cell("", "5")}${docx_cell("", "6")}</w:tr></w:tbl>"
+    assert md(docx_of(body, [])) == "| A\\|B | C |  |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n|  | 5 | 6 |"
+}
+
+test "docx: links by relationship, by field and to a bookmark" {
+    let field = "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText> HYPERLINK \"https://e.com/f\" </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>${wr("field")}<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+    let body = wp("", "<w:hyperlink r:id=\"rId5\">${wr("site")}</w:hyperlink>${wr(" and ")}$field")
+    let d = docx_of(body, [("word/_rels/document.xml.rels", rels_of([("rId5", "hyperlink", "https://e.com/a b")]))])
+    assert md(d) == "[site](https://e.com/a%20b) and [field](https://e.com/f)" || md(d) == "[site](<https://e.com/a b>) and [field](https://e.com/f)"
+}
+
+test "docx: footnotes, tracked changes and comments" {
+    let notes = "<w:footnotes $NS_ALL><w:footnote w:id=\"0\" w:type=\"separator\">${wp("", "")}</w:footnote><w:footnote w:id=\"2\">${wp("", wr("The note."))}</w:footnote></w:footnotes>"
+    let body = wp("", "${wr("Text")}<w:r><w:footnoteReference w:id=\"2\"/></w:r><w:ins>${wr(" new")}</w:ins><w:del><w:r><w:delText> old</w:delText></w:r></w:del>${wr(".")}")
+    let d = docx_of(body, [("word/footnotes.xml", notes), ("word/_rels/document.xml.rels", rels_of([("rId1", "footnotes", "footnotes.xml")]))])
+    assert md(d) == "Text[^1] new.\n\n[^1]: The note."
+}
+
+test "docx: math" {
+    let body = wp("", "${wr("So ")}<m:oMath><m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f></m:oMath>")
+    assert md(docx_of(body, [])) == "So $$\\frac{a}{b}$$"
+}
+
+test "docx: characters of symbol fonts" {
+    let font = "<w:rPr><w:rFonts w:ascii=\"Symbol\" w:hAnsi=\"Symbol\"/></w:rPr>"
+    let d = docx_of("<w:p><w:r><w:t>5 </w:t><w:sym w:font=\"Symbol\" w:char=\"F06D\"/><w:t>g </w:t><w:sym w:font=\"Wingdings\" w:char=\"F0E0\"/></w:r><w:r>$font<w:t> \u{f061}</w:t></w:r><w:r><w:sym w:font=\"Wingdings\" w:char=\"F0FE\"/><w:sym w:font=\"Other\" w:char=\"2611\"/><w:sym w:char=\"zz\"/></w:r></w:p>", [])
+    assert md(d) == "5 μg → α☑☑"
+}
+
+test "docx: text that looks like Markdown is escaped" {
+    assert md(docx_of(wp("", wr("# no *heading* here [x]")), [])) == "\\# no \\*heading* here \\[x]"
+    assert md(docx_of(wp("", wr("1. no list")), [])) == "1\\. no list"
+    assert md(docx_of(wp("", wr("&lt;script&gt;")), [])) == "\\<script>"
+}
+
+test "docx: metadata" {
+    let core = "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>The Title</dc:title><dc:creator>Ann</dc:creator></cp:coreProperties>"
+    let rels = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"r2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>"
+    let d = zipped([("_rels/.rels", rels), ("docProps/core.xml", core), ("word/document.xml", "<w:document $NS_ALL><w:body>${wp("", wr("x"))}</w:body></w:document>")])
+    let got = read_as(d)
+    assert got is .Done(_)
+    if got is .Done(doc) {
+        assert doc.title == "The Title"
+        assert doc.metadata.len() == 1 && doc.metadata[0].0 == "author" && doc.metadata[0].1 == "Ann"
+        assert doc.warning == ""
+    }
+}
+
+test "docx: an empty document says so" { assert warned(docx_of("", [])) == "The document has no text." }

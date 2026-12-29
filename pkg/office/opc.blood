@@ -1,0 +1,75 @@
+/// The package conventions OOXML formats share: relationships and typed parts.
+namespace fcb.office
+
+struct Rel {
+    target: str
+    /// [[uri]] of its type.
+    kind: u64
+    external: bool
+}
+
+/// A part's relationships, sorted by id.
+struct Rels { ids: Vec<str> = [], v: Vec<Rel> = [] }
+
+priv const R_ID: u64 = q(NS_R, "id")
+priv const R_EMBED: u64 = q(NS_R, "embed")
+priv const R_LINK: u64 = q(NS_R, "link")
+priv const REL_MAIN: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument")
+priv const REL_STYLES: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles")
+priv const REL_NUMBERING: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering")
+priv const REL_FOOTNOTES: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes")
+priv const REL_ENDNOTES: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes")
+priv const REL_HEADER: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/header")
+priv const REL_FOOTER: u64 = uri("http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer")
+
+/// The part that holds the relationships of `part`.
+priv fn rels_part(part: str) -> str {
+    let cut = try { part.rfind("/")? + 1 } catch { std.NotFound { .. } => 0 }
+    let dir = part[..cut]
+    let file = part[cut..]
+    "${dir}_rels/$file.rels"
+}
+
+fn Pkg.rels(mut p: Pkg, part: str) -> Rels fails { Error } {
+    let r = Rels {}
+    let all: Vec<(str, Rel)> = []
+    let .Some(x) = p.xml(rels_part(part))? else { return r }
+    let key = q(NS_RELS, "Relationship")
+    let i = x.below_any(0, 0, key)
+    while i != 0 {
+        if x.attr_any(i, q(0, "Id")) is .Some(id) && x.attr_any(i, q(0, "Target")) is .Some(target) {
+            let external = x.attr_any(i, q(0, "TargetMode")) is .Some(m) && same_word(m, "external")
+            let kind = match x.attr_any(i, q(0, "Type")) { .Some(t) => uri(t), .None => 0 }
+            all.push((own(id), Rel { target: own(target), kind, external }))
+        }
+        i = x.below_any(0, i + 1, key)
+    }
+    all.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    for e in move all { r.ids.push(e.0); r.v.push(e.1) }
+    r
+}
+
+/// Where the relationship `id` is in `v`.
+fn Rels.at(r: Rels, id: str) -> Option<u64> { find_id(r.ids, id) }
+
+/// The part an internal relationship leads to, or an empty name.
+fn Rels.part(r: Rels, base: str, id: str) -> str {
+    let .Some(i) = r.at(id) else { return "" }
+    if r.v[i].external { return "" }
+    match resolve(base, r.v[i].target) { .Some(t) => t.path, .None => "" }
+}
+
+/// The part of a type that `base` refers to, or an empty name. Of several, the lowest id counts.
+fn Rels.first(r: Rels, base: str, kind: u64) -> str {
+    for e in r.v {
+        if e.kind == kind && !e.external && resolve(base, e.target) is .Some(t) { return own(t.path) }
+    }
+    ""
+}
+
+/// The part of a type that `base` refers to, else the one it has by convention next to it.
+fn Rels.typed(r: Rels, base: str, kind: u64, usual: str) -> str {
+    let p = r.first(base, kind)
+    if p.len() > 0 { return p }
+    match resolve(base, usual) { .Some(t) => t.path, .None => own(usual) }
+}

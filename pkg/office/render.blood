@@ -1,0 +1,739 @@
+/// The document as GitHub-flavoured Markdown.
+namespace fcb.office
+
+struct Out {
+    /// The number each note is shown by.
+    notes: std.BTreeMap<str, u64>
+    /// Where a link to each name goes. The flag tells whether the name needs a tag of its own.
+    anchors: std.BTreeMap<str, (str, bool)>
+}
+
+/// One stretch of a line: text joined from neighbours of one style, or another inline.
+@derive(Copy)
+priv struct Run {
+    /// The index of the inline, for anything but text.
+    at: u64
+    text: bool
+    style: u8
+    a: u64
+    b: u64
+}
+
+fn Doc.markdown(d: Doc) -> std.bytes.Bytes {
+    let r = Out { notes: numbered(d), anchors: anchored(d) }
+    let out = std.bytes.Bytes.new()
+    r.blocks(d.blocks, mut out)
+    let order: Vec<(u64, u64)> = []
+    for i in 0..d.notes.len() { if r.notes.get_cloned(d.notes[i].id) is .Some(n) { order.push((n, i)) } }
+    order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let done: u64 = 0
+    for o in order {
+        // Of two notes with one name, the first that says anything counts.
+        if o.0 == done { continue }
+        let body = std.bytes.Bytes.new()
+        r.blocks(d.notes[o.1].blocks, mut body)
+        if body.len() == 0 { continue }
+        done = o.0
+        if out.len() > 0 { out.push_str("\n\n") }
+        out.push_str("[^")
+        out.push_u64(o.0)
+        out.push_str("]: ")
+        push_indented(mut out, body, 4)
+    }
+    if d.tail.len() > 0 {
+        let foot = std.bytes.Bytes.new()
+        r.blocks(d.tail, mut foot)
+        if out.len() > 0 && foot.len() > 0 { out.push_str("\n\n") }
+        out.push_bytes(foot)
+    }
+    if out.len() > 0 { out.push_byte('\n') }
+    out
+}
+
+/// Appends lines, all but the first and the empty ones moved right.
+priv fn push_indented(mut out: std.bytes.Bytes, body: [u8], by: u64) {
+    let i: u64 = 0
+    while i < body.len() {
+        let e = std.bytes.find_byte(body, i, body.len(), '\n')
+        if i > 0 && e > i { push_times(mut out, ' ', by) }
+        out.push_bytes(body[i..e])
+        if e < body.len() { out.push_byte('\n') }
+        i = e + 1
+    }
+}
+
+/// Numbers notes in the order the text refers to them, then the rest that say something.
+priv fn numbered(d: Doc) -> std.BTreeMap<str, u64> {
+    let out: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    if d.notes.len() == 0 { return out }
+    let known: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..d.notes.len() {
+        let says = false
+        for b in d.notes[i].blocks { if !block_blank(b) { says = true; break } }
+        if says && !known.contains(d.notes[i].id) { known.insert(d.notes[i].id.clone(), i) }
+    }
+    // A note may refer to notes, so a queue rather than recursion follows them.
+    refs_in(d.blocks, d, known, mut out, 0)
+    for n in d.notes {
+        if known.contains(n.id) && !out.contains(n.id) { out.insert(n.id.clone(), out.len() + 1) }
+    }
+    out
+}
+
+priv fn block_blank(b: Block) -> bool { match b { .Para(content) => inlines_empty(content), _ => false } }
+
+priv fn refs_in(blocks: Vec<Block>, d: Doc, known: std.BTreeMap<str, u64>, mut out: std.BTreeMap<str, u64>, depth: u64) {
+    for b in blocks {
+        match b {
+            .Para(content) => refs_of(content, d, known, mut out, depth),
+            .Heading { content, .. } => refs_of(content, d, known, mut out, depth),
+            .List(list) => { for i in list.items { refs_in(i.blocks, d, known, mut out, depth) } },
+            .Table(table) => {
+                for row in table.rows { for s in row { if s is .Cell(cell) { refs_in(cell.blocks, d, known, mut out, depth) } } }
+            },
+            .Quote(blocks) => refs_in(blocks, d, known, mut out, depth),
+            _ => (),
+        }
+    }
+}
+
+priv fn refs_of(v: Vec<Inline>, d: Doc, known: std.BTreeMap<str, u64>, mut out: std.BTreeMap<str, u64>, depth: u64) {
+    for i in v {
+        match i {
+            .Note(id) => {
+                if out.contains(id) { continue }
+                let .Some(n) = known.get_cloned(id) else { continue }
+                out.insert(id.clone(), out.len() + 1)
+                if depth < 16 { refs_in(d.notes[n].blocks, d, known, mut out, depth + 1) }
+            },
+            .Link { content, .. } => refs_of(content, d, known, mut out, depth),
+            _ => (),
+        }
+    }
+}
+
+/// Visits the inline content of every heading and paragraph, in order.
+priv fn each_line(blocks: Vec<Block>, f: (Vec<Inline>, bool, str) -> () from { f }) {
+    for b in blocks {
+        match b {
+            .Para(content) => f(content, false, ""),
+            .Heading { content, anchor, .. } => f(content, true, anchor),
+            .List(list) => { for i in list.items { each_line(i.blocks, f) } },
+            .Table(table) => { for row in table.rows { for s in row { if s is .Cell(cell) { each_line(cell.blocks, f) } } } },
+            .Quote(blocks) => each_line(blocks, f),
+            _ => (),
+        }
+    }
+}
+
+priv fn links_to(v: Vec<Inline>, mut out: std.BTreeSet<str>) {
+    for i in v {
+        if i is .Link { content, to, url } {
+            if to is .Anchor { let _ = out.insert(url.clone()) }
+            links_to(content, mut out)
+        }
+    }
+}
+
+priv fn names_in(v: Vec<Inline>, mut out: Vec<str>) {
+    for i in v {
+        match i {
+            .Anchor(id) => out.push(id.clone()),
+            .Link { content, .. } => names_in(content, mut out),
+            _ => (),
+        }
+    }
+}
+
+/// Hands out names, numbering the ones already taken.
+priv struct Names { used: std.BTreeMap<str, u64> }
+
+fn Names.claim(mut n: Names, move base: str) -> str {
+    let .Some(k) = n.used.get_cloned(base) else { n.used.insert(base.clone(), 1); return base }
+    loop {
+        let name = "$base-$k"
+        k += 1
+        if !n.used.contains(name) {
+            n.used.insert(base, k)
+            n.used.insert(name.clone(), 1)
+            return name
+        }
+    }
+}
+
+/// Every name some link in the document goes to, with the fragment it will have. A name in a
+/// heading takes the heading's own; any other gets a tag. Names nothing links to are left out.
+priv fn anchored(d: Doc) -> std.BTreeMap<str, (str, bool)> {
+    let out: std.BTreeMap<str, (str, bool)> = std.BTreeMap.new()
+    let wanted: std.BTreeSet<str> = std.BTreeSet.new()
+    each_line(d.blocks) { v, _, _ => links_to(v, mut wanted) }
+    for n in d.notes { each_line(n.blocks) { v, _, _ => links_to(v, mut wanted) } }
+    if wanted.is_empty() { return out }
+    let names = Names { used: std.BTreeMap.new() }
+    each_line(d.blocks) { v, heading, anchor =>
+        if heading {
+            let slug = names.claim(slug_of(plain_text(v)))
+            let ids: Vec<str> = []
+            if anchor.len() > 0 { ids.push(anchor.clone()) }
+            names_in(v, mut ids)
+            for id in ids { if wanted.contains(id) && !out.contains(id) { out.insert(id.clone(), (slug.clone(), false)) } }
+        }
+    }
+    let rest: Vec<str> = []
+    each_line(d.blocks) { v, _, _ => names_in(v, mut rest) }
+    for n in d.notes { each_line(n.blocks) { v, _, _ => names_in(v, mut rest) } }
+    for id in rest {
+        if wanted.contains(id) && !out.contains(id) { out.insert(id.clone(), (names.claim(id_of(id)), true)) }
+    }
+    out
+}
+
+/// The name GitHub gives a heading.
+priv fn slug_of(text: str) -> str {
+    let low = std.text.lower(trimmed(text))
+    let d: [u8] = low
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let s = scalar(d, i)
+        let e = i + (s >> 32)
+        let c = s.to_u32()
+        if c == ' ' { out.push_byte('-') }
+        else if c == '-' || is_alnum(c) || joins_words(c) { out.push_bytes(d[i..e]) }
+        i = e
+    }
+    if out.len() == 0 { "section" } else { out.into_str_lossy() }
+}
+
+/// Combining marks and connectors, which a slug keeps.
+priv fn joins_words(c: u32) -> bool {
+    c == 0x5f || (c >= 0x300 && c <= 0x36f) || (c >= 0x483 && c <= 0x489) || (c >= 0x900 && c <= 0x903)
+        || (c >= 0x93a && c <= 0x94f) || (c >= 0x951 && c <= 0x957) || (c >= 0x962 && c <= 0x963)
+        || (c >= 0x1ab0 && c <= 0x1aff) || (c >= 0x1dc0 && c <= 0x1dff) || (c >= 0x20d0 && c <= 0x20ff)
+        || (c >= 0xfe20 && c <= 0xfe2f) || c == 0x203f || c == 0x2040 || c == 0x2054
+        || c == 0xfe33 || c == 0xfe34 || (c >= 0xfe4d && c <= 0xfe4f) || c == 0xff3f
+}
+
+/// A name from the source as an HTML id.
+priv fn id_of(name: str) -> str {
+    let d: [u8] = name
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let c = std.text.ascii_lower(d[i])
+        i += scalar(d, i) >> 32
+        let ok = std.text.is_ascii_alnum(c) || c == '_'
+        if !ok && (out.len() == 0 || out[out.len() - 1] == '-') { continue }
+        out.push(if ok { c } else { '-' })
+    }
+    while out.len() > 0 && out[out.len() - 1] == '-' { out.truncate(out.len() - 1) }
+    if out.len() == 0 { "anchor" } else { out.into_str() ?? "anchor" }
+}
+
+/// Appends blocks with an empty line between them.
+fn Out.blocks(r: Out, blocks: Vec<Block>, mut out: std.bytes.Bytes) {
+    let from = out.len()
+    for b in blocks {
+        let at = out.len()
+        if at > from { out.push_str("\n\n") }
+        let start = out.len()
+        r.block(b, mut out)
+        if out.len() == start { out.truncate(at) }
+    }
+}
+
+priv fn Out.block(r: Out, b: Block, mut out: std.bytes.Bytes) {
+    match b {
+        .Heading { level, content, .. } => {
+            let at = out.len()
+            push_times(mut out, '#', std.num.clamp(level.to_u64(), 1, 6))
+            out.push_byte(' ')
+            let start = out.len()
+            r.inlines(content, IN_HEADING, false, mut out)
+            trim_tail(mut out, start)
+            if out.len() == start { out.truncate(at) }
+        },
+        .Para(content) => {
+            let start = out.len()
+            r.inlines(content, IN_BLOCK, false, mut out)
+            trim_lines(mut out, start)
+        },
+        .List(list) => r.list(list, mut out),
+        .Table(table) => {
+            if table.layout && table.rows.len() == 1 && table.rows[0].len() == 1 {
+                if table.rows[0][0] is .Cell(cell) { r.blocks(cell.blocks, mut out) }
+            } else { r.table(table, mut out) }
+        },
+        .Quote(blocks) => {
+            let body = std.bytes.Bytes.new()
+            r.blocks(blocks, mut body)
+            let i: u64 = 0
+            while i < body.len() {
+                let e = std.bytes.find_byte(body, i, body.len(), '\n')
+                out.push_str(if e > i { "> " } else { ">" })
+                out.push_bytes(body.view_range(i, e))
+                if e < body.len() { out.push_byte('\n') }
+                i = e + 1
+            }
+        },
+        .Code { lang, text } => {
+            let fence = std.num.max(ticks(text) + 1, 3)
+            let end = text.len()
+            while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+            push_times(mut out, '`', fence)
+            out.push_str(lang)
+            out.push_byte('\n')
+            out.push_str(text[..end])
+            out.push_byte('\n')
+            push_times(mut out, '`', fence)
+        },
+        .Rule => out.push_str("---"),
+        .Math(tex) => {
+            if blank(tex) { return }
+            out.push_str("$$$$\n")
+            push_tex(mut out, tex, IN_BLOCK, false)
+            out.push_str("\n$$$$")
+        },
+    }
+}
+
+/// Trims what was written from `from` on, at both ends.
+priv fn trim_tail(mut out: std.bytes.Bytes, from: u64) {
+    let a = skip_ws(out, from, out.len())
+    let b = rskip_ws(out, a, out.len())
+    out.truncate(b)
+    if a > from {
+        out.copy_within(from, a, b - a)
+        out.truncate(b - (a - from))
+    }
+}
+
+/// Whether a line ends in a hard break: an odd number of backslashes.
+priv fn hard_break(d: [u8], a: u64, b: u64) -> bool {
+    let i = b
+    while i > a && d[i - 1] == '\\' { i -= 1 }
+    (b - i) % 2 == 1
+}
+
+/// Trims every line of a paragraph, drops the empty ones around it and a break left at its end.
+priv fn trim_lines(mut out: std.bytes.Bytes, from: u64) {
+    let n = out.len()
+    if n == from { return }
+    let one = std.bytes.find_byte(out, from, n, '\n') == n
+    if one {
+        trim_tail(mut out, from)
+        let e = out.len()
+        while e > from && out.byte(e - 1) == '\\' { e -= 1 }
+        if rskip_ws(out, from, e) == from { out.truncate(from); return }
+        if hard_break(out, from, out.len()) { out.truncate(rskip_ws(out, from, out.len() - 1)) }
+        return
+    }
+    let body = out.view_range(from, n).to_vec()
+    out.truncate(from)
+    let i: u64 = 0
+    let blanks: u64 = 0
+    while i < body.len() {
+        let e = std.bytes.find_byte(body, i, body.len(), '\n')
+        let a = skip_ws(body, i, e)
+        let b = if hard_break(body, a, e) { e } else { rskip_ws(body, a, e) }
+        let s = b
+        while s > a && body[s - 1] == '\\' { s -= 1 }
+        let empty = rskip_ws(body, a, s) == a
+        if out.len() > from && i > 0 { blanks += 1 }
+        if !empty {
+            push_times(mut out, '\n', blanks)
+            blanks = 0
+            out.push_bytes(body.view_range(a, b))
+        }
+        i = e + 1
+    }
+    if out.len() > from && hard_break(out, from, out.len()) { out.truncate(rskip_ws(out, from, out.len() - 1)) }
+}
+
+priv fn Out.list(r: Out, l: List, mut out: std.bytes.Bytes) {
+    // Whether an empty line goes between the items is only known once all are written.
+    let items: Vec<std.bytes.Bytes> = []
+    let loose = false
+    for i in 0..l.items.len() {
+        let item: view Item = l.items[i]
+        let s = std.bytes.Bytes.new()
+        let n = l.start.saturating_add(i)
+        match item.label {
+            .Some(label) => {
+                out_label(mut s, label, IN_BLOCK)
+            },
+            .None => match l.marker {
+                .Bullet => s.push_str("- "),
+                .Decimal => { s.push_u64(n); s.push_str(". ") },
+                m => { s.push_str("- "); s.push_str(m.ordinal(n)); s.push_str(". ") },
+            },
+        }
+        let wide = scalars(s)
+        let body = std.bytes.Bytes.new()
+        r.blocks(item.blocks, mut body)
+        if item.blocks.len() > 1 || find_seq(body, 0, "\n\n") < body.len() { loose = true }
+        push_indented(mut s, body, wide)
+        items.push(s)
+    }
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(if loose { "\n\n" } else { "\n" }) }
+        out.push_bytes(items[i])
+    }
+}
+
+/// A list marker that only the source's own text can give.
+priv fn out_label(mut out: std.bytes.Bytes, label: str, ctx: u8) {
+    if ctx == IN_BLOCK { out.push_str("- ") }
+    escape(mut out, uncontrolled(label), ctx, THEN_MARKUP | (if ctx == IN_BLOCK { LINE_START } else { 0 }), 0)
+    out.push_byte(' ')
+}
+
+priv fn scalars(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in d { if (c & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+
+priv fn Out.table(r: Out, t: Table, mut out: std.bytes.Bytes) {
+    // Cells are written once, end to end, because how wide the table is depends on all of them.
+    let text = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    let shown: Vec<u64> = []
+    let height: u64 = 0
+    let width: u64 = 0
+    for i in 0..t.rows.len() {
+        let used: u64 = 0
+        for j in 0..t.rows[i].len() {
+            let from = text.len()
+            match t.rows[i][j] {
+                .Cell(cell) => { r.cell(cell, mut text); if text.len() > from { used = j + 1 } },
+                .Covered => used = j + 1,
+            }
+            ends.push(text.len())
+        }
+        shown.push(t.rows[i].len())
+        if used > 0 || i == 0 { height = i + 1 }
+        width = std.num.max(width, used)
+    }
+    if width == 0 { return }
+    let at: u64 = 0
+    let start: u64 = 0
+    if t.header == 0 { push_empty_row(mut out, width); push_rule(mut out, width) }
+    for i in 0..height {
+        if i > 0 || t.header == 0 { out.push_byte('\n') }
+        out.push_byte('|')
+        for j in 0..shown[i] {
+            let end = ends[at + j]
+            if j < width {
+                out.push_byte(' ')
+                out.push_bytes(text.view_range(start, end))
+                out.push_str(" |")
+            }
+            start = end
+        }
+        for _ in std.num.min(shown[i], width)..width { out.push_str("  |") }
+        at += shown[i]
+        if i == 0 && t.header > 0 { push_rule(mut out, width) }
+    }
+}
+
+priv fn push_empty_row(mut out: std.bytes.Bytes, width: u64) {
+    out.push_byte('|')
+    for _ in 0..width { out.push_str("  |") }
+}
+
+priv fn push_rule(mut out: std.bytes.Bytes, width: u64) {
+    out.push_str("\n|")
+    for _ in 0..width { out.push_str(" --- |") }
+}
+
+/// A cell on one line, its lines joined by `<br>`.
+fn Out.cell(r: Out, c: Cell, mut out: std.bytes.Bytes) {
+    if c.blocks.len() == 0 { return }
+    let from = out.len()
+    if c.blocks.len() == 1 && c.blocks[0] is .Para(content) { r.inlines(content, IN_CELL, false, mut out) }
+    else {
+        let parts: Vec<std.bytes.Bytes> = []
+        for b in c.blocks { r.cell_block(b, mut parts) }
+        for i in 0..parts.len() { if i > 0 { out.push_str("<br>") }; out.push_bytes(parts[i]) }
+    }
+    fold_lines(mut out, from)
+}
+
+/// Joins the lines from `from` on by `<br>`, without empty ones and white space around them.
+priv fn fold_lines(mut out: std.bytes.Bytes, from: u64) {
+    if std.bytes.find_byte(out, from, out.len(), '\n') == out.len() { trim_tail(mut out, from); return }
+    let body = out.view_range(from, out.len()).to_vec()
+    out.truncate(from)
+    let i: u64 = 0
+    while i < body.len() {
+        let e = std.bytes.find_byte(body, i, body.len(), '\n')
+        let a = skip_ws(body, i, e)
+        let b = rskip_ws(body, a, e)
+        if b > a {
+            if out.len() > from { out.push_str("<br>") }
+            out.push_bytes(body.view_range(a, b))
+        }
+        i = e + 1
+    }
+}
+
+priv fn keep_part(mut parts: Vec<std.bytes.Bytes>, move s: std.bytes.Bytes) {
+    if skip_ws(s, 0, s.len()) < s.len() { parts.push(s) }
+}
+
+/// Any block as parts of a cell's one line.
+priv fn Out.cell_block(r: Out, b: Block, mut parts: Vec<std.bytes.Bytes>) {
+    let s = std.bytes.Bytes.new()
+    match b {
+        .Heading { content, .. } => {
+            let plain = content.clone()
+            rebase(mut plain, BOLD)
+            r.inlines(plain, IN_CELL, false, mut s)
+            trim_tail(mut s, 0)
+            if s.len() == 0 { return }
+            let bold = std.bytes.Bytes.new()
+            bold.push_str("**")
+            bold.push_bytes(s)
+            bold.push_str("**")
+            parts.push(bold)
+            return
+        },
+        .Para(content) => r.inlines(content, IN_CELL, false, mut s),
+        .List(list) => {
+            for i in 0..list.items.len() {
+                let inner: Vec<std.bytes.Bytes> = []
+                // Lists in the item have lines of their own.
+                let lines: Vec<std.bytes.Bytes> = []
+                for x in list.items[i].blocks { if x is .List(_) || lines.len() > 0 { r.cell_block(x, mut lines) } else { r.cell_block(x, mut inner) } }
+                if inner.len() == 0 { for l in move lines { parts.push(l) }; continue }
+                let one = std.bytes.Bytes.new()
+                match list.items[i].label {
+                    .Some(label) => out_label(mut one, label, IN_CELL),
+                    .None => {
+                        if list.marker is .Bullet { one.push_str("•") } else { one.push_str(list.marker.ordinal(list.start.saturating_add(i))); one.push_byte('.') }
+                        one.push_byte(' ')
+                    },
+                }
+                for k in 0..inner.len() { if k > 0 { one.push_byte(' ') }; one.push_bytes(inner[k]) }
+                parts.push(one)
+                for l in move lines { parts.push(l) }
+            }
+        },
+        .Table(table) => {
+            for row in table.rows {
+                let line = std.bytes.Bytes.new()
+                let any = false
+                for j in 0..row.len() {
+                    if j > 0 { line.push_str(" / ") }
+                    let at = line.len()
+                    if row[j] is .Cell(cell) { r.cell(cell, mut line) }
+                    if line.len() > at { any = true }
+                }
+                if any { parts.push(line) }
+            }
+        },
+        .Quote(blocks) => { for x in blocks { r.cell_block(x, mut parts) } },
+        .Code { text, .. } => { let t = trimmed(text); if t.len() > 0 { push_code(mut s, t, IN_CELL) } },
+        .Math(tex) => { if !blank(tex) { s.push_byte('$'); push_tex(mut s, tex, IN_CELL, true); s.push_byte('$') } },
+        .Rule => (),
+    }
+    keep_part(mut parts, s)
+}
+
+/// Joins text of one style across the seams the source has: neighbours, and styled runs with
+/// only white space between them. White space alone carries no style.
+priv fn Out.joined(r: Out, v: Vec<Inline>, mut text: str) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    for i in 0..v.len() {
+        match v[i] {
+            .Text { text: t, style } => {
+                if t.len() == 0 { continue }
+                let st: u8 = if style != 0 && blank(t) { 0 } else { style }
+                let n = runs.len()
+                let from = text.len()
+                text.push(t)
+                if n > 0 && runs[n - 1].text && runs[n - 1].style == st { runs[n - 1].b = text.len(); continue }
+                if st != 0 && (st & CODE) == 0 && n >= 2 && runs[n - 1].text && runs[n - 1].style == 0 && runs[n - 2].text && runs[n - 2].style == st {
+                    if blank(text[runs[n - 1].a..runs[n - 1].b]) {
+                        runs.truncate(n - 1)
+                        runs[n - 2].b = text.len()
+                        continue
+                    }
+                }
+                runs.push(Run { at: i, text: true, style: st, a: from, b: text.len() })
+            },
+            .Anchor(id) => {
+                if r.anchors.get_view(id) is .Some(a) && a.1 { runs.push(Run { at: i, text: false, style: 0, a: 0, b: 0 }) }
+            },
+            .Math(tex) => { if !blank(tex) { runs.push(Run { at: i, text: false, style: 0, a: 0, b: 0 }) } },
+            _ => runs.push(Run { at: i, text: false, style: 0, a: 0, b: 0 }),
+        }
+    }
+    runs
+}
+
+/// What a run may close that an earlier one opened.
+priv fn Out.closing(r: Out, v: Vec<Inline>, run: Run, text: str) -> u8 {
+    if run.text {
+        let t = text[run.a..run.b]
+        if (run.style & CODE) != 0 { return D_TICK }
+        if run.style == 0 { return closers(t) }
+        // Emphasised text is escaped, which leaves only backticks and brackets to pair up.
+        let out: u8 = 0
+        if (run.style & (BOLD | ITALIC)) != 0 { out = out | D_STAR }
+        if (run.style & STRIKE) != 0 { out = out | D_TILDE }
+        return out | (closers(t) & (D_TICK | D_BRACKET | D_DOLLAR))
+    }
+    match v[run.at] {
+        .Link { content, to, url } => {
+            if to is .Anchor && !r.anchors.contains(url) {
+                let t: str = ""
+                let out: u8 = 0
+                for x in r.joined(content, mut t) { out = out | r.closing(content, x, t) }
+                return out
+            }
+            if has_tick(content) || (!(to is .Anchor) && url.contains("`")) { D_TICK } else { 0 }
+        },
+        .Image { alt, url } => if url.len() > 0 { if alt.contains("`") { D_TICK } else { 0 } } else { closers(alt) },
+        _ => 0,
+    }
+}
+
+priv fn has_tick(v: Vec<Inline>) -> bool {
+    for i in v {
+        let hit = match i {
+            .Text { text, style } => text.contains("`") || ((style & CODE) != 0 && !blank(text)),
+            .Link { content, to, url } => has_tick(content) || (!(to is .Anchor) && url.contains("`")),
+            .Image { alt, .. } => alt.contains("`"),
+            _ => false,
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// Appends a line's worth of inlines.
+fn Out.inlines(r: Out, v: Vec<Inline>, ctx: u8, label: bool, mut out: std.bytes.Bytes) {
+    if v.len() == 0 { return }
+    let base = out.len()
+    let text: str = ""
+    let runs = r.joined(v, mut text)
+    // Whether something later could close what this run opens, from the last run back.
+    let later: Vec<u8> = []
+    if runs.len() > 1 {
+        later = Vec.filled(runs.len() + 1, 0)
+        let k = runs.len()
+        while k > 0 { k -= 1; later[k] = later[k + 1] | r.closing(v, runs[k], text) }
+    }
+    for k in 0..runs.len() {
+        let run = runs[k]
+        let more = k + 1 < runs.len()
+        if run.text {
+            let how: u8 = if label { IN_LABEL } else { 0 }
+            if more {
+                let next = runs[k + 1]
+                if next.text { if next.style != 0 { how = how | THEN_MARKUP } }
+                else {
+                    match v[next.at] {
+                        .Anchor(_) => { how = how | THEN_SOLID },
+                        .Check(_) => { how = how | THEN_SOLID },
+                        .Break => { if ctx != IN_HEADING { how = how | THEN_SOLID } },
+                        _ => { how = how | THEN_MARKUP },
+                    }
+                }
+            }
+            let t = text[run.a..run.b]
+            if run.style == 0 {
+                if out.len() == base || out.byte(out.len() - 1) == '\n' { how = how | LINE_START }
+                escape(mut out, t, ctx, how, if more { later[k + 1] } else { 0 })
+            } else { push_styled(mut out, t, run.style, ctx, label) }
+            continue
+        }
+        match v[run.at] {
+            .Link { content, to, url } => r.link(content, to, url, ctx, mut out),
+            .Image { alt, url } => {
+                let t = trimmed(alt)
+                if url.len() > 0 {
+                    out.push_str("![")
+                    escape(mut out, t, ctx, IN_LABEL, 0)
+                    out.push_str("](")
+                    push_url(mut out, url)
+                    out.push_byte(')')
+                } else {
+                    // An object's name is no part of the sentence it stands in.
+                    let object = t.starts_with("Embedded object: ")
+                    if object && out.len() > base && std.text.is_ascii_alnum(out.byte(out.len() - 1)) { out.push_byte(' ') }
+                    escape(mut out, t, ctx, if label { IN_LABEL } else { 0 }, 0)
+                    if object && more && runs[k + 1].text && std.text.is_ascii_alnum(text.byte(runs[k + 1].a)) { out.push_byte(' ') }
+                }
+            },
+            .Anchor(id) => {
+                if r.anchors.get_view(id) is .Some(a) {
+                    out.push_str("<a id=\"")
+                    out.push_str(a.0)
+                    out.push_str("\"></a>")
+                }
+            },
+            .Note(id) => {
+                if r.notes.get_cloned(id) is .Some(n) { out.push_str("[^"); out.push_u64(n); out.push_byte(']') }
+            },
+            .Break => out.push_str(if ctx == IN_BLOCK { "\\\n" } else if ctx == IN_HEADING { " " } else { "\n" }),
+            .Math(tex) => { out.push_byte('$'); push_tex(mut out, tex, ctx, true); out.push_byte('$') },
+            .Check(on) => {
+                out.push_str(check_text(on))
+                if more {
+                    let next = runs[k + 1]
+                    let spaced = if next.text { skip_ws(text, next.a, next.b) > next.a } else { v[next.at] is .Break }
+                    if !spaced { out.push_byte(' ') }
+                }
+            },
+            .Text { .. } => (),
+        }
+    }
+}
+
+/// Appends emphasised text, with the white space at its ends outside the marks.
+priv fn push_styled(mut out: std.bytes.Bytes, t: str, style: u8, ctx: u8, label: bool) {
+    let a = skip_ws(t, 0, t.len())
+    let b = rskip_ws(t, a, t.len())
+    out.push_str(t[..a])
+    if b > a {
+        if (style & CODE) != 0 { push_code(mut out, t[a..b], ctx) }
+        else {
+            if (style & STRIKE) != 0 { out.push_str("~~") }
+            if (style & BOLD) != 0 { out.push_str("**") }
+            if (style & ITALIC) != 0 { out.push_byte('*') }
+            escape(mut out, t[a..b], ctx, STYLED | (if label { IN_LABEL } else { 0 }), 0)
+            if (style & ITALIC) != 0 { out.push_byte('*') }
+            if (style & BOLD) != 0 { out.push_str("**") }
+            if (style & STRIKE) != 0 { out.push_str("~~") }
+        }
+    }
+    out.push_str(t[b..])
+}
+
+priv fn Out.link(r: Out, content: Vec<Inline>, to: To, url: str, ctx: u8, mut out: std.bytes.Bytes) {
+    let at = out.len()
+    if to is .Anchor && !r.anchors.contains(url) {
+        // Its target is nowhere in the document, so it is plain text.
+        let s = std.bytes.Bytes.new()
+        r.inlines(content, ctx, false, mut s)
+        out.push_bytes(s)
+        return
+    }
+    out.push_byte('[')
+    let start = out.len()
+    r.inlines(content, ctx, true, mut out)
+    if skip_ws(out, start, out.len()) == out.len() {
+        out.truncate(start)
+        if to is .Anchor { out.truncate(at); return }
+        escape(mut out, uncontrolled(url), ctx, THEN_MARKUP | IN_LABEL, 0)
+    }
+    out.push_str("](")
+    if to is .Anchor {
+        out.push_byte('#')
+        if r.anchors.get_view(url) is .Some(a) { out.push_str(a.0) }
+    } else { push_url(mut out, url) }
+    out.push_byte(')')
+}

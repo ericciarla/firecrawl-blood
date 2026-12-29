@@ -1,0 +1,34 @@
+namespace fcb.doc
+
+test "a PDF is known by its bytes, whatever the server calls it" {
+    assert sniff(b"%PDF-1.7\n%", "text/html", "") == Kind.Pdf
+    assert sniff(b"\n\n%PDF-1.4", "application/octet-stream", "") == Kind.Pdf
+    assert sniff(b"\xef\xbb\xbf%PDF-1.4", "", "") == Kind.Pdf
+    assert sniff(b"", "application/pdf", "") == Kind.Pdf
+    assert sniff(b"plain text mentioning %PDF- later on", "text/plain", "txt") == Kind.Web
+}
+
+test "an Office file needs its type, or its container and its extension" {
+    assert sniff(b"PK\x03\x04rest", "application/octet-stream", "xlsx") == Kind.Office
+    assert sniff(b"PK\x03\x04rest", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "") == Kind.Office
+    assert sniff(b"PK\x03\x04rest", "application/zip", "zip") == Kind.Web
+    assert sniff(b"\xd0\xcf\x11\xe0", "", "doc") == Kind.Office
+    assert sniff(b"{\\rtf1", "text/plain", "") == Kind.Office
+    assert sniff(b"<!doctype html>", "text/html", "docx") == Kind.Web
+}
+
+test "extensions" {
+    assert extension("/a/Report.XLSX") == "xlsx"
+    assert extension("/a.b/report") == ""
+    assert extension("report.") == ""
+    assert extension("/x.verylong") == ""
+    assert extension("") == ""
+}
+
+test "the signs of picture fonts" {
+    assert picture(.Wingdings, 0x21) == 0x1f589 && picture(.Wingdings, 0xfe) == 0x2611 && picture(.Wingdings2, 0x21) == 0x1f58a
+    assert picture(.Wingdings3, 0xf0) == 0x1f897 && picture(.Webdings, 0xff) == 0x1f54a
+    for font in [PictureFont.Wingdings, PictureFont.Wingdings2, PictureFont.Wingdings3, PictureFont.Webdings] {
+        assert picture(font, 0x20) == 0 && picture(font, 0x100) == 0 && picture(font, 0xf06c) == 0 && picture(font, 0x22) > 0x20
+    }
+}

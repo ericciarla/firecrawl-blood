@@ -1,0 +1,291 @@
+/// The ZIP container of OOXML, ODF and EPUB. It accepts what producers really write (a prefix
+/// before the archive, no central directory, names that differ in case) and never reads past a cap.
+namespace fcb.office
+
+struct Entry {
+    name: str
+    /// `name` in lower case, which `Pkg.entries` is sorted by.
+    fold: str
+    method: u16
+    flags: u16
+    crc: u32
+    packed: u64
+    size: u64
+    /// Where the local header starts.
+    at: u64
+    shown: bool = false
+}
+
+struct Pkg {
+    priv data: [u8]
+    priv entries: Vec<Entry> = []
+    /// Bytes inflated so far, over all parts.
+    priv total: u64 = 0
+    pub warnings: Vec<str> = []
+    limits: fcb.doc.Limits
+}
+
+priv fn u16_at(d: [u8], i: u64) -> u64 {
+    if i < d.len() && d.len() - i >= 2 { d[i].to_u64() | (d[i + 1].to_u64() << 8) } else { 0 }
+}
+
+priv fn u32_at(d: [u8], i: u64) -> u64 {
+    if i < d.len() && d.len() - i >= 4 { std.bytes.load_u32_le(d, i).to_u64() } else { 0 }
+}
+
+priv fn u64_at(d: [u8], i: u64) -> u64 {
+    if i < d.len() && d.len() - i >= 8 { std.bytes.load_u64_le(d, i) } else { 0 }
+}
+
+priv const SIG_LOCAL: u64 = 0x04034b50
+priv const SIG_CENTRAL: u64 = 0x02014b50
+priv const SIG_END: u64 = 0x06054b50
+
+priv fn entry_name(raw: [u8]) -> str {
+    let s = std.text.from_utf8_lossy(raw)
+    if s.contains("\\") { s = s.replace("\\", "/") }
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '/' { i += 1 }
+    if i > 0 { s[i..].clone() } else { s }
+}
+
+/// Where the end-of-central-directory record starts, or the length when there is none.
+priv fn end_record(d: [u8]) -> u64 {
+    if d.len() < 22 { return d.len() }
+    let i = d.len() - 22
+    let stop = if d.len() > 65_557 + 22 { d.len() - 65_557 - 22 } else { 0 }
+    loop {
+        if d[i] == 'P' && u32_at(d, i) == SIG_END { return i }
+        if i == stop { return d.len() }
+        i -= 1
+    }
+}
+
+priv fn central_entries(d: [u8], mut out: Vec<Entry>) fails { Error } {
+    let end = end_record(d)
+    if end == d.len() { return }
+    let size = u32_at(d, end + 12)
+    let at = u32_at(d, end + 16)
+    let tail = end
+    if (at == 0xffff_ffff || size == 0xffff_ffff || u16_at(d, end + 10) == 0xffff) && end >= 20 && u32_at(d, end - 20) == 0x07064b50 {
+        let z = u64_at(d, end - 12)
+        if u32_at(d, z) != 0x06064b50 && end >= 76 { z = end - 76 }
+        if u32_at(d, z) == 0x06064b50 {
+            size = u64_at(d, z + 40)
+            at = u64_at(d, z + 48)
+            tail = z
+        }
+    }
+    // A prefix before the archive shifts every offset by the same amount.
+    let shift: u64 = 0
+    if u32_at(d, at) != SIG_CENTRAL {
+        if size > tail { return }
+        let real = tail - size
+        if real < at || u32_at(d, real) != SIG_CENTRAL { return }
+        shift = real - at
+        at = real
+    } else if size <= tail && tail - size > at && u32_at(d, tail - size) == SIG_CENTRAL {
+        shift = tail - size - at
+        at = tail - size
+    }
+    while u32_at(d, at) == SIG_CENTRAL {
+        let n = u16_at(d, at + 28)
+        let x = u16_at(d, at + 30)
+        let c = u16_at(d, at + 32)
+        let next = at + 46 + n + x + c
+        if at + 46 + n > d.len() { break }
+        if out.len() >= MAX_ENTRIES { fail too_big("max_entry_count", "the archive has over $MAX_ENTRIES entries") }
+        let packed = u32_at(d, at + 20)
+        let full = u32_at(d, at + 24)
+        let local = u32_at(d, at + 42)
+        if packed == 0xffff_ffff || full == 0xffff_ffff || local == 0xffff_ffff {
+            let e = at + 46 + n
+            let stop = std.num.min(e + x, d.len())
+            while e + 4 <= stop {
+                let len = u16_at(d, e + 2)
+                if u16_at(d, e) == 1 {
+                    let f = e + 4
+                    if full == 0xffff_ffff { full = u64_at(d, f); f += 8 }
+                    if packed == 0xffff_ffff { packed = u64_at(d, f); f += 8 }
+                    if local == 0xffff_ffff { local = u64_at(d, f) }
+                    break
+                }
+                e += 4 + len
+            }
+        }
+        let name = entry_name(d[(at + 46)..(at + 46 + n)])
+        if local < d.len() && name.len() > 0 {
+            out.push(Entry {
+                fold: std.text.ascii_lower_str(name), name
+                method: u16_at(d, at + 10).to_u16(), flags: u16_at(d, at + 8).to_u16(), crc: u32_at(d, at + 16).to_u32()
+                packed, size: full, at: local + shift
+            })
+        }
+        at = next
+    }
+}
+
+/// Entries from the local headers alone, for an archive whose end is missing.
+priv fn scanned_entries(d: [u8], limits: fcb.doc.Limits, mut out: Vec<Entry>) fails { Error } {
+    let at: u64 = 0
+    let budget = limits.max_unpacked
+    while at + 30 <= d.len() {
+        if u32_at(d, at) != SIG_LOCAL {
+            at = std.bytes.find_byte(d, at + 1, d.len(), 'P')
+            continue
+        }
+        let flags = u16_at(d, at + 6)
+        let method = u16_at(d, at + 8)
+        let start = at + 30 + u16_at(d, at + 26) + u16_at(d, at + 28)
+        let name_end = at + 30 + u16_at(d, at + 26)
+        if start > d.len() { return }
+        if out.len() >= MAX_ENTRIES { fail too_big("max_entry_count", "the archive has over $MAX_ENTRIES entries") }
+        let packed = u32_at(d, at + 18)
+        let size = u32_at(d, at + 22)
+        if (flags & 8) != 0 && packed == 0 {
+            // Its size comes after the data, so only inflating finds the end.
+            packed = d.len() - start
+            if method == 8 {
+                let sink: Vec<u8> = []
+                let o = std.compress.deflate.Options { max_out: budget }
+                let n = (std.compress.deflate.inflate_consumed_into(d[start..], o, 32768, mut sink) ?? std.compress.deflate.InflatedInto { written: 0, consumed: packed }).consumed
+                budget -= std.num.min(budget, sink.len())
+                packed = std.num.min(packed, n)
+            }
+        }
+        packed = std.num.min(packed, d.len() - start)
+        let name = entry_name(d[(at + 30)..name_end])
+        if name.len() > 0 {
+            out.push(Entry { fold: std.text.ascii_lower_str(name), name, method: method.to_u16(), flags: (flags & 1).to_u16(), crc: 0, packed, size, at })
+        }
+        at = start + packed
+    }
+}
+
+/// Opens an archive. Its directory is read; no entry is inflated yet.
+fn Pkg.open(data: [u8], limits: fcb.doc.Limits) -> Pkg fails { Error } {
+    let entries: Vec<Entry> = []
+    let warnings: Vec<str> = []
+    central_entries(data, mut entries)?
+    if entries.len() == 0 {
+        scanned_entries(data, limits, mut entries)?
+        if entries.len() == 0 { fail malformed("not a readable zip archive") }
+        warnings.push("the archive has no directory; its parts were found by scanning")
+    }
+    // Stable, so of two entries with one name the later wins, as it does in other readers.
+    entries.sort_by { a, b => std.text.cmp(a.fold, b.fold) }
+    let kept: Vec<Entry> = []
+    let alike: u64 = 0
+    for e in move entries {
+        let n = kept.len()
+        alike = if n > 0 && kept[n - 1].fold == e.fold { alike + 1 } else { 0 }
+        let k = n - alike
+        while k < n && kept[k].name != e.name { k += 1 }
+        if k < n { kept[k] = e; alike -= 1 } else if alike < MAX_ALIKE { kept.push(e) } else { alike -= 1 }
+    }
+    Pkg { data, entries: kept, warnings, limits }
+}
+
+/// Names that differ only in case, of which an archive has two at most.
+priv const MAX_ALIKE: u64 = 8
+
+/// Marks a part as shown. False when it already was: naming one part many times would be a cheap
+/// way to a long answer.
+fn Pkg.once(mut p: Pkg, name: str) -> bool {
+    let .Some(i) = p.index(name) else { return true }
+    if p.entries[i].shown { return false }
+    p.entries[i].shown = true
+    true
+}
+
+fn Pkg.index(p: Pkg, name: str) -> Option<u64> {
+    let from: u64 = 0
+    while from < name.len() && name.byte(from) == '/' { from += 1 }
+    let want = name[from..].clone()
+    let fold = std.text.ascii_lower_str(want)
+    let i = p.entries.view_of().partition_point { e => std.text.cmp(e.fold, fold) is .Less }
+    let hit: Option<u64> = .None
+    let exact = false
+    while i < p.entries.len() && p.entries[i].fold == fold {
+        let same = p.entries[i].name == want
+        if same || !exact { hit = .Some(i); exact = same }
+        i += 1
+    }
+    hit
+}
+
+fn Pkg.has(p: Pkg, name: str) -> bool { p.index(name) is .Some(_) }
+
+/// Whether an entry needs a password.
+fn Pkg.sealed(p: Pkg, name: str) -> bool { p.index(name) is .Some(i) && (p.entries[i].flags & 1) != 0 }
+
+fn Pkg.warn(mut p: Pkg, move text: str) {
+    if p.warnings.len() < 50 && !p.warnings.contains(text) { p.warnings.push(move text) }
+}
+
+/// The bytes of a part, or `.None` when the archive has no such part.
+fn Pkg.part(mut p: Pkg, name: str) -> Option<Vec<u8>> fails { Error } {
+    let .Some(i) = p.index(name) else { return .None }
+    let at = p.entries[i].at
+    let method = p.entries[i].method
+    let size = p.entries[i].size
+    let crc = p.entries[i].crc
+    if (p.entries[i].flags & 1) != 0 { fail .Encrypted }
+    let n = p.data.len()
+    if at + 30 > n || u32_at(p.data, at) != SIG_LOCAL { fail malformed("no entry at the offset of $name") }
+    let start = at + 30 + u16_at(p.data, at + 26) + u16_at(p.data, at + 28)
+    if start > n { fail malformed("the entry $name starts past the end") }
+    let packed = std.num.min(p.entries[i].packed, n - start)
+    if p.limits.expired() { fail .Late }
+    let cap = p.limits.max_unpacked - std.num.min(p.limits.max_unpacked, p.total)
+    let out: Vec<u8> = []
+    let whole = true
+    if method == 0 {
+        if packed > cap { fail too_big("max_unpacked", "$name is too large to unpack") }
+        out.push_bytes(p.data[start..(start + packed)])
+    } else if method == 8 {
+        // The declared size can lie, so it is only a hint, and never more than deflate can reach.
+        let hint = std.num.min(size, std.num.min(packed.saturating_mul(1032), cap))
+        let o = std.compress.deflate.Options { max_out: cap, max_blocks: 16_000_000, size_hint: hint }
+        std.compress.deflate.inflate_into(p.data[start..(start + packed)], o, mut out) catch {
+            std.compress.deflate.Error.OutputTooLarge => fail too_big("max_unpacked", "$name is too large to unpack"),
+            // Kept as far as it goes, with a warning below.
+            std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => { whole = false; 0u64 }
+        }
+        if !whole && out.len() == 0 { fail malformed("corrupt archive entry: $name") }
+    } else { fail malformed("$name uses compression method $method") }
+    p.total += out.len()
+    if whole && crc != 0 && std.hash.crc32(out) != crc { whole = false }
+    if !whole { p.warn("the part $name is damaged; what could be read of it was kept") }
+    .Some(out)
+}
+
+/// A part that may be absent or unreadable. Only a safety limit still fails.
+fn Pkg.optional(mut p: Pkg, name: str) -> Option<Vec<u8>> fails { Error } {
+    p.part(name) catch {
+        e => {
+            if is_fatal(e) { fail e }
+            p.warn("skipped an unreadable part: $name")
+            .None
+        }
+    }
+}
+
+/// An optional part as XML.
+fn Pkg.xml(mut p: Pkg, name: str) -> Option<Xml> fails { Error } {
+    let .Some(b) = p.optional(name)? else { return .None }
+    let x = Xml.parse(move b) catch {
+        e => {
+            if is_fatal(e) { fail e }
+            p.warn("skipped a part that is not XML: $name")
+            return .None
+        }
+    }
+    .Some(x)
+}
+
+/// A part no output is possible without, as XML.
+fn Pkg.main_xml(mut p: Pkg, name: str) -> Xml fails { Error } {
+    let .Some(b) = p.part(name)? else { fail .Missing(name.clone()) }
+    Xml.parse(move b)?
+}
