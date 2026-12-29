@@ -87,13 +87,22 @@ priv fn rule_form(r: str) -> str {
 /// Blanks people paste around a rule: the ASCII ones, and no-break and wide spaces.
 priv const BLANKS: str = " \t\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{202f}\u{205f}\u{3000}"
 
+/// How many bytes the blank at `i` takes, and 0 when there is none.
+priv fn blank_at(s: str, i: u64) -> u64 {
+    if i >= s.len() { return 0 }
+    let b = s.byte(i)
+    if b < 128 { return if b == ' ' || b == '\t' { 1 } else { 0 } }
+    let n: u64 = if b == 0xc2 { 2 } else { 3 }
+    if (b == 0xc2 || (b >= 0xe1 && b <= 0xe3)) && i + n <= s.len() && BLANKS.contains(s[i..(i + n)]) { n } else { 0 }
+}
+
 /// The key in lower case and the value of a line. `Disallow /p` is read as `Disallow: /p`.
 priv fn robots_line(raw: str) -> (str, str) {
     let line = std.text.trim_matches(raw[..(raw.find("#") ?? raw.len())].clone(), BLANKS)
     let end: u64 = 0
-    while end < line.len() && line.byte(end) != ':' && line.byte(end) != ' ' && line.byte(end) != '\t' { end += 1 }
+    while end < line.len() && line.byte(end) != ':' && blank_at(line, end) == 0 { end += 1 }
     let at = end
-    while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
+    while blank_at(line, at) > 0 { at += blank_at(line, at) }
     if at < line.len() && line.byte(at) == ':' { at += 1 }
     let val = line[at..].clone().trim_matches(BLANKS)
     (std.text.lower(line[..end]), val)
