@@ -50,9 +50,24 @@ pub struct Folder {
     dir: str
     /// What the names of its own files start with.
     stem: str
+    /// How often to try again what the system denies, `PATIENCE_MS` apart.
+    tries: u64 = 0
 }
 
-pub fn Folder.named(dir: str, start: str) -> Folder { Folder { dir: dir.clone(), stem: "$MARK${slug_of(start)}" } }
+priv const PATIENCE_MS: i64 = 100
+
+/// On Windows a file that a virus scanner or another program holds open can't be renamed or removed,
+/// and the lock of a program that was killed can outlive it. Both pass. Elsewhere no means no.
+pub fn Folder.named(dir: str, start: str) -> Folder { Folder { dir: dir.clone(), stem: "$MARK${slug_of(start)}", tries: if std.os.target() is .Windows { 100 } else { 0 } } }
+
+/// Does something to a file, and again while the system denies it.
+priv fn Folder.insist(at: Folder, act: () -> Result<(), std.sys.IoError>) needs { std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..at.tries {
+        match act() { .Ok(_) => return, .Err(e) => if e.kind != std.sys.IoKind.Denied { fail e } }
+        std.sys.Clock.sleep(std.time.millis(PATIENCE_MS))
+    }
+    act()?
+}
 priv fn Folder.journal(p: Folder) -> str { "${p.dir}/${p.stem}.jsonl" }
 /// Where a page waits for its name.
 priv fn Folder.waiting(p: Folder, index: u64) -> str { "${p.dir}/${p.stem}-$index.md" }
@@ -167,17 +182,17 @@ priv fn note_line(n: api.Note) -> api.Fields {
 }
 
 /// Writes the plan's lines, and then renames.
-priv fn Contents.carry_out(mut s: Contents, plan: Plan, at: Folder, fd: std.os.Fd) needs { std.sys.Fs } fails { Unsaved } {
+priv fn Contents.carry_out(mut s: Contents, plan: Plan, at: Folder, fd: std.os.Fd) needs { std.sys.Clock, std.sys.Fs } fails { Unsaved } {
     if plan.lines.len() > 0 { s.end += std.sys.Fs.write_at(fd, s.end, plan.lines.view_of()) catch { std.sys.IoError { kind, .. } => fail Unsaved { why: "${at.journal()}: ${kind.message()}" } } }
-    for (from, to) in plan.moves { std.sys.Fs.rename(from, to) catch { std.sys.IoError { kind, .. } => fail Unsaved { why: "$to: ${kind.message()}" } } }
+    for (from, to) in plan.moves { at.insist({ => try { std.sys.Fs.rename(from, to)? } }) catch { std.sys.IoError { kind, .. } => fail Unsaved { why: "$to: ${kind.message()}" } } }
 }
 
 /// Keeps pages in a folder. `fd` is the journal, open.
-pub layer InFolder(at: Folder, move fd: std.os.Fd, move so_far: Contents): Shelf needs { std.sys.Fs } {
+pub layer InFolder(at: Folder, move fd: std.os.Fd, move so_far: Contents): Shelf needs { std.sys.Clock, std.sys.Fs } {
     let all: std.sync.Mutex<Contents> = std.sync.Mutex.new(so_far)
     defer std.sys.Fs.close_quiet(move fd)
 
-    fn put(p: CrawlPage) fails { Unsaved } { write_new(at.waiting(p.order), page_text(p)) catch { std.sys.IoError { kind, .. } => fail Unsaved { why: "${at.page(p.url, p.order + 1)}: ${kind.message()}" } } }
+    fn put(p: CrawlPage) fails { Unsaved } { at.insist({ => try { write_new(at.waiting(p.order), page_text(p))? } }) catch { std.sys.IoError { kind, .. } => fail Unsaved { why: "${at.page(p.url, p.order + 1)}: ${kind.message()}" } } }
     fn follow(mut c: api.Crawl, mut made: Vec<CrawlPage>) fails { Unsaved } {
         all.with { mut s =>
             let plan = Plan {}
@@ -313,11 +328,12 @@ priv fn Contents.sweep(s: Contents, at: Folder) needs { std.sys.Fs } {
     }
 }
 
+priv const LOCK_TRIES: u64 = 20
 priv const START_OVER: str = "or leave out --resume to start over."
 
 /// Opens the folder of a crawl, before its first fetch: anew, or with `resume` where the last run
 /// stopped. `None` when a new crawl can't have a journal here. Then its pages are saved at its end.
-pub fn open_folder(at: Folder, resume: bool, terms: Vec<str>, mut c: api.Crawl) -> Option<(std.os.Fd, Contents)> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Refused } {
+pub fn open_folder(at: Folder, resume: bool, terms: Vec<str>, mut c: api.Crawl) -> Option<(std.os.Fd, Contents)> needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Refused } {
     std.sys.Fs.make_dir_all(at.dir) catch { e => fail Refused { why: "${at.dir}: ${std.text.show(e)}", code: 1 } }
     let path = at.journal()
     if resume && !(std.sys.Fs.exists(path) ?? true) {
@@ -326,6 +342,11 @@ pub fn open_folder(at: Folder, resume: bool, terms: Vec<str>, mut c: api.Crawl) 
     }
     let fd = open_journal(path, resume) catch { Refused { why, code } => { if resume { fail Refused { why, code } }; return late(why) } }
     let lock = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? }
+    for _ in 0..std.num.min(at.tries, LOCK_TRIES) {
+        if !(lock is .Err(e) && e.kind == std.sys.IoKind.WouldBlock) { break }
+        std.sys.Clock.sleep(std.time.millis(PATIENCE_MS))
+        lock = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? }
+    }
     if lock is .Err(e) && e.kind == std.sys.IoKind.WouldBlock {
         std.sys.Fs.close_quiet(move fd)
         if resume { fail Refused { why: "Another crawl is writing to ${at.dir}. Use --resume when it has ended.", code: 1 } }
@@ -341,7 +362,7 @@ pub fn open_folder(at: Folder, resume: bool, terms: Vec<str>, mut c: api.Crawl) 
 }
 
 /// Reads the journal back, or starts one.
-priv fn begin(at: Folder, fd: std.os.Fd, resume: bool, terms: Vec<str>, mut c: api.Crawl) -> Contents needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Refused } {
+priv fn begin(at: Folder, fd: std.os.Fd, resume: bool, terms: Vec<str>, mut c: api.Crawl) -> Contents needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Refused } {
     let s = Contents { names: std.SecureMap.new() catch { std.sys.IoError { .. } => fail Refused { why: "This system gives no random numbers.", code: 1 } } }
     let plan = Plan {}
     c.take_notes()

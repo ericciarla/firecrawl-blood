@@ -12,6 +12,8 @@ TMP = tempfile.mkdtemp(prefix="fcb-resume-")
 WINDOWS = os.name == "nt"
 # A crawl that is killed leaves its connections open.
 http.server.ThreadingHTTPServer.handle_error = lambda *a: None
+# With Python's 5, Windows turns away some of 16 connections at once.
+http.server.ThreadingHTTPServer.request_queue_size = 128
 
 def folder():
     """A folder to crawl into, alone in another one, so that what lands beside it is seen."""
@@ -55,6 +57,19 @@ def as_they_come():
     check("they are whole, and have the names that they had before once it has ended", p.returncode == 0 and paths(s, out) == {"/slow", *pages} and set(early.values()) < set(files(out).values()) and [n[:4] for n in files(out)] == ["0001", "0002", "0003", "0004", "0005", "0006"], list(files(out)))
     check("only the journal stays beside them", len(hidden(out)) == 1 and hidden(out)[0].endswith(".jsonl"), hidden(out))
 
+def watched():
+    """Something opens each new file for a moment, as virus scanners do. On Windows nobody can rename it meanwhile."""
+    pages = tree(12); s = Site(lambda p: (time.sleep(0.01), pages.get(p))[1]); out = folder(); p = begin(s, out); held = {}; seen = set()
+    while p.poll() is None:
+        for n in os.listdir(out) if os.path.isdir(out) else []:
+            if n in seen or n.endswith(".jsonl"): continue
+            try: held[n] = open(os.path.join(out, n), "rb"), time.time() + 0.3; seen.add(n)
+            except OSError: pass
+        for n in [n for n, (f, end) in held.items() if time.time() > end]: held.pop(n)[0].close()
+        time.sleep(0.002)
+    for f, _ in held.values(): f.close()
+    check("a program that opens each new file for a moment doesn't end the crawl", p.returncode == 0 and paths(s, out) == set(pages) - {"/old"} and len(hidden(out)) == 1, (p.returncode, len(seen), count(out), hidden(out)))
+
 def kills():
     """A crawl killed at random moments and resumed until it is done has the files of one that ran through."""
     r = random.Random(int(os.environ.get("SEED", "5"))); lock = threading.Lock(); done = {"kills": 0, "crawls": 0, "bad": []}
@@ -67,13 +82,13 @@ def kills():
         want = files(whole); texts = sorted(want.values()); out = folder(); stops = 0; bad = []
         for turn in range(200):
             had = paths(s, out); s.log.clear(); p = begin(s, out, *more, *["--resume"] * (turn > 0))
-            try: p.wait(r.random() * took * 0.8 if turn < 12 else 60)
-            except subprocess.TimeoutExpired: p.kill(); p.wait()
+            try: p.wait(r.random() * took * 0.8 if turn < 12 else 60); killed = False
+            except subprocess.TimeoutExpired: p.kill(); p.wait(); killed = True
             time.sleep(0.02); again = had & set(asked(s))
             if again: bad.append(f"fetched again: {again}")
             if set(files(out).values()) - set(texts): bad.append("a file is not whole")
-            if p.returncode == 0: break
-            if p.returncode in (1, 2): bad.append(f"exit {p.returncode} in turn {turn}"); break
+            if not killed and p.returncode == 0: break
+            if not killed: bad.append(f"exit {p.returncode} in turn {turn}"); break
             stops += 1
         now = files(out)
         # What links lead to is found in the order in which pages land, which only one at a time makes certain.
@@ -146,7 +161,7 @@ def odd_folders():
             try: put(out, mine)
             except (OSError, NotImplementedError): return
             x = crawl(s, out, "--concurrency", "1", *flag)
-            check(f"{what}{', --resume' if flag else ''}: nothing outside the folder changes", x.returncode == code and read(mine) == b"my notes\n" * 9 and sorted(os.listdir(os.path.dirname(out))) == ["mine.txt", "out"] and (code != 0 or files(out) == want), (x, list(files(out))))
+            check(f"{what}{', --resume' if flag else ''}: nothing outside the folder changes", x.returncode == code and os.path.exists(mine) and read(mine) == b"my notes\n" * 9 and sorted(os.listdir(os.path.dirname(out))) == ["mine.txt", "out"] and (code != 0 or files(out) == want), (x, list(files(out))))
     at = lambda n: lambda out, mine: os.symlink(mine, os.path.join(out, n))
     case("the journal is a link", at(name), 1); case("the journal is a hard link", lambda out, mine: os.link(mine, os.path.join(out, name)), 1)
     case("the journal is a link to nothing", lambda out, mine: os.symlink(mine + "x", os.path.join(out, name)), 1)
@@ -175,14 +190,17 @@ def together():
     a, b = Site(slow(tree(12))), Site(slow(tree(15))); out = folder(); p, q = begin(a, out), begin(b, out); p.wait(60); q.wait(60); mine = lambda s: {f for f in files(out).values() if s.url.encode() in f.split(b"\n")[1]}
     check("two sites crawled into one folder at once", p.returncode == q.returncode == 0 and len(mine(a)) == 27 and len(mine(b)) == 33 and len(hidden(out)) == 2, (len(mine(a)), len(mine(b)), hidden(out)))
     for s in (a, b): s.log.clear(); x = crawl(s, out, "--resume"); check("each goes on by itself", x.returncode == 0 and asked(s) == [] and "/gone" in s.log, (x, s.log))
-    out = folder(); p = begin(a, out, "--concurrency", "2"); until(lambda: count(out) > 2); x = crawl(a, out, "--resume"); y = crawl(a, out); going = p.poll() is None; p.wait(60)
+    go = threading.Event(); pages = {**tree(12), "/": links("/slow", *[f"/a{i}" for i in range(12)])}; s = Site(lambda q: (go.wait(60), "<p>slow</p>")[1] if q == "/slow" and not go.is_set() else pages.get(q, "<p>slow</p>" if q == "/slow" else None))
+    out = folder(); p = begin(s, out); until(lambda: count(out) > 2); x = crawl(s, out, "--resume")
     check("while a crawl runs, --resume in its folder is refused", x.returncode == 1 and "Another crawl" in x.stderr, x)
-    check("the same site twice at once works as before, with a warning", y.returncode == 0 and p.returncode == 0 and "warning" in y.stderr and all(open(os.path.join(out, n), "rb").read() for n in listing(y)), (going, y))
+    q = begin(s, out); time.sleep(3); both = p.poll() is None and q.poll() is None; go.set(); p.wait(60); q.wait(60); texts = [f.split(b"\n")[1] for f in files(out).values()]
+    check("the same site twice at once works as before", both and p.returncode == q.returncode == 0 and len(set(texts)) == 26 and len(hidden(out)) == 1, (both, p.returncode, q.returncode, len(set(texts)), hidden(out)))
+    x = crawl(s, out, "--resume"); check("and the first of them can be gone on with", x.returncode == 0 and "/a1" not in s.log[-4:], (x, s.log[-4:]))
 
 if __name__ == "__main__":
     try:
         with concurrent.futures.ThreadPoolExecutor(4) as ex:
-            for f in [ex.submit(j) for j in (as_they_come, outage, more, another, damaged, odd_folders, names, together, kills)]:
+            for f in [ex.submit(j) for j in (as_they_come, watched, outage, more, another, damaged, odd_folders, names, together, kills)]:
                 try: f.result()
                 except Exception as e: check("case finished", False, repr(e))
     finally: shutil.rmtree(TMP, ignore_errors=True)
