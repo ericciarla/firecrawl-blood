@@ -20,7 +20,11 @@ priv fn file_kind(body: [u8], mime: str, ext: str) -> doc.Kind {
 
 /// Bytes in, Markdown out. `None` for a kind that no package converts.
 priv fn convert_document(kind: doc.Kind, body: [u8], mime: str, ext: str, limits: doc.Limits) -> Option<doc.Converted> {
-    if kind == doc.Kind.Office { .Some(office.convert(body, mime, ext, limits)) } else { .None }
+    match kind {
+        .Pdf => .Some(pdf.convert(body, limits)),
+        .Office => .Some(office.convert(body, mime, ext, limits)),
+        .Web => .None,
+    }
 }
 
 priv fn code_of(r: doc.Reason) -> str {
@@ -47,7 +51,7 @@ priv fn scrape_document(kind: doc.Kind, move body: Vec<u8>, at: str, status: u16
                 named.push(name.clone())
             }
             if kind == doc.Kind.Pdf && d.pages > 0 { p.metadata.number("numPages", d.pages) }
-            if d.needs_ocr.len() > 0 { p.warnings.push("${d.needs_ocr.len()} page(s) of this PDF are scanned images; the local engine has no OCR, so their text is missing.") }
+            if d.needs_ocr.len() > 0 && d.warning.len() == 0 { p.warnings.push("${d.needs_ocr.len()} page(s) of this PDF are scanned images; the local engine has no OCR, so their text is missing.") }
             if d.warning.len() > 0 { p.warnings.push(d.warning) }
             if spec.wants("markdown") { p.markdown = .Some(d.markdown) }
             .Page(p)

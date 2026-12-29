@@ -131,4 +131,4 @@ pub layer InTurn(most: u64): Converter needs { GlibcHeap, std.sys.Clock } {
 
 priv const WAIT_MAX_MS: u64 = 3_600_000
 
-priv fn is_convertible(kind: doc.Kind) -> bool { kind == doc.Kind.Office }
+priv fn is_convertible(kind: doc.Kind) -> bool { kind != doc.Kind.Web }

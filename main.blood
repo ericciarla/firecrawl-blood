@@ -34,7 +34,7 @@ serve does not unless --allow-private is. --user-agent TEXT replaces fcb's own.
 --tls12 makes these five read sites without TLS 1.3 over TLS 1.2. It is off by default, because
 that client is hand-written and has not been audited.
 
-Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried through
+Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs with a password) are retried through
 Firecrawl cloud, as Firecrawl Local does, and serve passes the parts of the API on that run there.
 FIRECRAWL_CLOUD=search keeps that to searches, and FIRECRAWL_CLOUD=off sends nothing. Your account
 is used when FIRECRAWL_API_KEY is set or you are logged in. Private addresses are never sent.
