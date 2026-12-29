@@ -318,7 +318,7 @@ priv fn read_batch(c: Config, r: Request, v: std.json.Value) -> Call fails { Fau
         let good = page_url(u) catch { Fault { .. } => { invalid.push(u.clone()); continue } }
         urls.push(good)
     }
-    if invalid.len() > 0 && (!flag(v, "ignoreInvalidURLs", true)? || urls.len() == 0) { fail bad("Invalid URL '${clip(invalid[0])}'.") }
+    if invalid.len() > 0 && (!flag(v, "ignoreInvalidURLs", true)? || urls.len() == 0) { fail invalid_url(invalid[0]) }
     let page = scrape_spec(v, c.support, BATCH_OWN)?
     let warnings = std.mem.take(mut page.warnings)
     let crawl = Crawl.batch(BatchSpec { urls: move urls, concurrency: number(v, "maxConcurrency", 16)?, page }, c.key())

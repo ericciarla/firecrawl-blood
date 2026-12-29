@@ -9,7 +9,7 @@ usage:
                   [--timeout MS] [--concurrency 16]
   fcb crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--include REGEX]...
                   [--exclude REGEX]... [--no-sitemap] [--delay SECONDS] [--concurrency N]
-                  [--out DIR] [--ignore-robots] and the page options of scrape
+                  [--out DIR [--resume]] [--ignore-robots] and the page options of scrape
   fcb map <url>   [--limit N] [--search TEXT] [--entire-domain] [--include REGEX]...
                   [--exclude REGEX]... [--no-sitemap] [--ignore-robots]
   fcb serve       [--host 127.0.0.1] [--port 3002] [--token TOKEN] [--allow-private]
@@ -54,12 +54,12 @@ priv fn call_of(c: api.Config, path: str, o: api.Fields) -> api.Call {
     read_call(c, api.Request { method: "POST", path: path.clone(), body: o.object() })
 }
 
-/// The reply of a call that was refused, with the URL it was about.
+/// The reply of a call that was refused, with the URL it was about but no login.
 priv fn refusal(reply: api.Reply, url: str) -> str {
     let v = std.json.Value.parse(reply.body) catch { std.json.Bad { .. } => return reply.body.clone() }
     let o = api.Fields {}
     o.flag("success", false)
-    o.text("url", url)
+    o.text("url", api.without_login(url))
     o.text("code", text_at(v, "code"))
     o.text("error", text_at(v, "error"))
     o.object()
@@ -149,22 +149,44 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Converter, Web, http.HostLookup, std.sy
             let api.JobCall.Start { crawl, warnings, .. } = move call else { return 1 }
             for w in warnings { std.sys.Stdio.eprintln("warning: $w") }
             let t0 = std.sys.Clock.now()
-            let res = run_crawl(move crawl, true, a.out.len() == 0)
-            let ms = (std.sys.Clock.now() - t0) / 1_000_000
-            let cs = (ms % 1000) / 10
-            let secs = if cs < 10 { "${ms / 1000}.0$cs" } else { "${ms / 1000}.$cs" }
-            if a.out.len() > 0 { return save_pages(res, a.out, secs) }
-            print_crawl(res, secs)
-            0
+            if a.out.len() == 0 {
+                let res = run_crawl(move crawl, true, true)
+                print_crawl(res, seconds_since(t0))
+                return 0
+            }
+            let at = Folder.named(a.out, crawl.start())
+            let opened = open_folder(at, a.resume, a.crawl_terms(), mut crawl) catch { Refused { why, code } => { std.sys.Stdio.eprintln(why); return code } }
+            match move opened {
+                .Some((fd, so_far)) => {
+                    let res = provide { InFolder(at, move fd, move so_far) } { run_crawl_onto(move crawl, true, false) }
+                    if res.unsaved.len() > 0 { std.sys.Stdio.eprintln("${res.unsaved}. The crawl ended here, and --resume goes on with it."); return 1 }
+                    let index = [index_line(file_name_for(res.pages[k].url, k), res.pages[k]) for k in 0..res.pages.len()]
+                    print_saved(res, index, a.out, seconds_since(t0))
+                    0
+                }
+                .None => {
+                    let res = run_crawl(move crawl, true, false)
+                    save_pages(res, a.out, seconds_since(t0))
+                }
+            }
         }
         .Reply(r) => { std.sys.Stdio.eprintln(error_in(r.body)); 1 }
         _ => 1,
     }
 }
 
+priv fn seconds_since(t0: u64) -> str needs { std.sys.Clock } {
+    let ms = (std.sys.Clock.now() - t0) / 1_000_000
+    let cs = (ms % 1000) / 10
+    if cs < 10 { "${ms / 1000}.0$cs" } else { "${ms / 1000}.$cs" }
+}
+
 /// How many failed pages `crawl --out` names.
 priv const FAILED_SHOWN: u64 = 50
 
+priv fn index_line(name: str, p: CrawlPage) -> str { "$name\t${one_line(p.url)}\t${one_line(p.title)}" }
+
+/// Saves the pages of a crawl that kept them until its end.
 priv fn save_pages(res: CrawlOutcome, dir: str, secs: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     std.sys.Fs.make_dir_all(dir) catch { e => { std.sys.Stdio.eprintln("$dir: ${std.text.show(e)}"); return 1 } }
     let slots: Vec<u64> = []
@@ -172,17 +194,20 @@ priv fn save_pages(res: CrawlOutcome, dir: str, secs: str) -> u8 needs { std.sys
     let index = std.tasks.par_map_dynamic(slots, 16) { k =>
         let p = res.pages[k]
         let name = file_name_for(p.url, k)
-        let body = "---\nurl: ${std.json.encode(one_line(p.url))}\ntitle: ${std.json.encode(one_line(p.title))}\n---\n\n${p.markdown}\n"
         let failed = ""
-        std.sys.Fs.write_atomic("$dir/$name", std.bytes.of_str(body)) catch { e => failed = "$name: ${std.text.show(e)}" }
-        if failed.len() > 0 { "!$failed" } else { "$name\t${one_line(p.url)}\t${one_line(p.title)}" }
+        std.sys.Fs.write_atomic("$dir/$name", std.bytes.of_str(page_text(p))) catch { e => failed = "$name: ${std.text.show(e)}" }
+        if failed.len() > 0 { "!$failed" } else { index_line(name, p) }
     }
     for line in index { if line.starts_with("!") { std.sys.Stdio.eprintln(line[1..]); return 1 } }
+    print_saved(res, index, dir, secs)
+    0
+}
+
+priv fn print_saved(res: CrawlOutcome, index: Vec<str>, dir: str, secs: str) needs { std.sys.Stdio } {
     for e in res.errors[..std.num.min(res.errors.len(), FAILED_SHOWN)] { std.sys.Stdio.eprintln("failed: ${one_line(e.url)}: ${one_line(e.error)}") }
     if res.errors.len() > FAILED_SHOWN { std.sys.Stdio.eprintln("failed: ${res.errors.len() - FAILED_SHOWN} more, all of which are in the output without --out") }
     std.sys.Stdio.eprintln("${res.pages.len()} pages in ${secs}s, ${res.errors.len()} errors, ${res.robots_blocked.len()} skipped by robots.txt, saved to $dir")
     for line in index { say(line); say("\n") }
-    0
 }
 
 priv fn print_crawl(res: CrawlOutcome, secs: str) needs { std.sys.Stdio } {

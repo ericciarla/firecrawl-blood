@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.0
+
+`crawl --out` saves its pages while it runs, and a crawl that was stopped can go on. [@popisec22](https://github.com/popisec22) proposed this and showed a way to do it in [#18](https://github.com/kllymx/firecrawl-blood/pull/18). Thank you!
+
+**Added**
+
+- `crawl --out` saves each page soon after it came, instead of all of them at the end. When a crawl is stopped or killed, the pages that it had are there.
+- `crawl --out DIR --resume` goes on with a crawl that was stopped. It fetches what is missing, tries failed pages again, and can extend a crawl with a higher `--limit`. The [guide](GUIDE.md#use) has the details. (proposed in [#18](https://github.com/kllymx/firecrawl-blood/pull/18) by [@popisec22](https://github.com/popisec22))
+
+**Changed**
+
+- `crawl --out` leaves a hidden file in the folder, such as `.fcb-crawl-docs.firecrawl.dev.jsonl`, for `--resume`. It has addresses and titles, and none of your headers.
+- `crawl --out` ends when a page can't be written, for instance because the disk is full, and at once when the folder can't be made. Before, it fetched every page first.
+- While a crawl runs, its files can be renamed, when a page before them fails or leads elsewhere. The names are final when it ends, and follow the same rule as before.
+- An address with a login in it, such as `https://user:password@example.com`, is refused before anything is fetched, with a message that doesn't repeat the login. It never worked. Send an `Authorization` header instead, with `--header`. When a page links to such an address, a crawl leaves the login out.
+- `crawl --out` needs less memory, because it doesn't keep the pages. For 1,478 saved pages, eight at a time, that is 27 MiB at most instead of 45.
+- Built with Blood 0.0.26.
+
+**Fixed**
+
+- On Windows, `crawl --out` waits up to ten seconds for a file that a virus scanner or another program holds open. It ended with an error.
+
 ## 0.4.1
 
 Crawls and maps cope better with large and busy sites, and fcb can trust certificates of your own next to the system's. Three pull requests by [@popisec22](https://github.com/popisec22) are behind most of this: [#15](https://github.com/kllymx/firecrawl-blood/pull/15), [#16](https://github.com/kllymx/firecrawl-blood/pull/16) and [#17](https://github.com/kllymx/firecrawl-blood/pull/17). Thank you!

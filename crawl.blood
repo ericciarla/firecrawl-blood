@@ -81,13 +81,15 @@ pub struct CrawlPage {
     /// The API's document, unless only the markdown was asked for.
     pub json: str = ""
     pub markdown: str = ""
-    order: u64
+    order: u64 = 0
 }
 
 pub struct CrawlOutcome {
     pub pages: Vec<CrawlPage> = []
     pub errors: Vec<api.PageFault> = []
     pub robots_blocked: Vec<str> = []
+    /// Why its pages could not be saved, which ended it.
+    pub unsaved: str = ""
 }
 
 /// What the workers of one crawl share.
@@ -96,6 +98,7 @@ priv struct Run {
     pages: Vec<CrawlPage> = []
     /// Whether the user knows that the site slows this crawl down.
     told: bool = false
+    unsaved: str = ""
 }
 
 /// Hands out what the crawl wants done, and closes the channel once that is nothing any more.
@@ -125,14 +128,31 @@ priv fn page_made(t: api.Task, spec: api.ScrapeSpec, move l: Landing, as_json: b
     out
 }
 
-priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spec: api.ScrapeSpec, strict: bool, as_json: bool) needs { Converter, Web, http.HostLookup, std.sys.Clock, std.sys.Stdio } {
+/// Puts away what a task brought, and tells the crawl.
+priv fn bring_in(m: std.sync.Mutex<Run>, t: api.Task, move landed: api.Landed, move made: Vec<CrawlPage>) needs { Shelf, std.sys.Clock } {
+    let put = try { for p in made { Shelf.put(p)? } }
+    m.with { mut r =>
+        let followed = try {
+            put?
+            let counts = r.crawl.landed(t, landed, now_ms())
+            let mine: Vec<CrawlPage> = if counts { std.mem.take(mut made) } else { [] }
+            Shelf.follow(mut r.crawl, mut mine)?
+            r.pages.append_move(mine)
+        }
+        // The crawl ends here: what it would fetch now has no place to go.
+        if followed is .Err(e) && r.unsaved.len() == 0 { r.unsaved = e.why.clone(); r.crawl.stop() }
+    }
+    for p in made { Shelf.drop_page(p) }
+}
+
+priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spec: api.ScrapeSpec, strict: bool, as_json: bool) needs { Converter, Shelf, Web, http.HostLookup, std.sys.Clock, std.sys.Stdio } {
     loop {
         let t = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
         let (landed, page, pause) = run_task(t, spec, strict)
         if pause > 0 && m.with({ mut r => r.crawl.put_off(t, pause, now_ms()) }) { pump(m, ch); continue }
         let made: Vec<CrawlPage> = []
         if move page is .Some(l) { made.push(page_made(t, spec, move l, as_json)) }
-        m.with { mut r => if r.crawl.landed(t, landed, now_ms()) { r.pages.append_move(std.mem.take(mut made)) } }
+        bring_in(m, t, move landed, move made)
         pump(m, ch)
     }
 }
@@ -140,6 +160,11 @@ priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spe
 /// Runs a crawl or a batch to its end, each page fetched and converted by a thread of its own. Pages
 /// come back in the order they were queued.
 pub fn run_crawl(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOutcome needs { Converter, Web, http.HostLookup, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    provide { InMemory } { run_crawl_onto(move crawl, strict, as_json) }
+}
+
+/// The same, with the pages where the `Shelf` keeps them.
+pub fn run_crawl_onto(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOutcome needs { Converter, Shelf, Web, http.HostLookup, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let width = crawl.width()
     let spec = crawl.page_spec()
     let ch: std.sync.Channel<api.Task> = std.sync.Channel.unbounded()
@@ -151,9 +176,15 @@ pub fn run_crawl(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOut
         for w in move workers { std.tasks.Task.join_ok(move w) }
     }
     ch.release()
+    close_crawl(move m)
+}
+
+/// What a crawl brought, once nothing works on it any more.
+priv fn close_crawl(move m: std.sync.Mutex<Run>) -> CrawlOutcome needs { Shelf } {
     let done = std.sync.Mutex.into_inner(move m)
+    if done.unsaved.len() == 0 { done.pages.append_move(Shelf.finish(mut done.crawl) catch { Unsaved { why } => { done.unsaved = why; [] } }) }
     done.pages.sort_unstable_by(|a, b| a.order.cmp(b.order))
-    CrawlOutcome { pages: done.pages, errors: done.crawl.errors, robots_blocked: done.crawl.blocked }
+    CrawlOutcome { pages: done.pages, errors: done.crawl.errors, robots_blocked: done.crawl.blocked, unsaved: done.unsaved }
 }
 
 /// Runs a map: its steps come one after another. Adds to `warnings` why its page could not be read.
@@ -178,6 +209,13 @@ pub fn run_map(move crawl: api.Crawl, search: str, mut warnings: Vec<str>) -> Ve
 
 /// Local's file name: a 4-digit index and the URL with unsafe characters as underscores.
 pub fn file_name_for(url: str, index: u64) -> str {
+    let n = index + 1
+    let pad = if n < 10 { "000" } else if n < 100 { "00" } else if n < 1000 { "0" } else { "" }
+    "$pad$n-${slug_of(url)}.md"
+}
+
+/// At most 120 letters, digits, hyphens, dots and underscores.
+priv fn slug_of(url: str) -> str {
     let s = url.clone()
     if s.starts_with("https://") { s = s[8..].clone() } else if s.starts_with("http://") { s = s[7..].clone() }
     let slug = ""
@@ -190,11 +228,7 @@ pub fn file_name_for(url: str, index: u64) -> str {
     let z = slug.len()
     while a < z && slug.byte(a) == '_' { a += 1 }
     while z > a && slug.byte(z - 1) == '_' { z -= 1 }
-    let body = slug[a..z].clone()
-    if body.len() > 120 { body = body[..120].clone() }
-    let n = index + 1
-    let pad = if n < 10 { "000" } else if n < 100 { "00" } else if n < 1000 { "0" } else { "" }
-    "$pad$n-$body.md"
+    slug[a..std.num.min(z, a + 120)].clone()
 }
 
 /// A value on one line: control characters, C1 included, become spaces, so that nothing a site

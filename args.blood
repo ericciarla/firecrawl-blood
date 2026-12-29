@@ -27,6 +27,7 @@ pub struct Args {
     out: str = ""
     ignore_robots: bool = false
     no_sitemap: bool = false
+    resume: bool = false
     ca_files: Vec<str> = []
     search: str = ""
     repeat: u64 = 1
@@ -127,6 +128,7 @@ priv fn Args.plain(mut a: Args, flag: str) -> bool {
         "--entire-domain" => a.entire_domain = true,
         "--ignore-robots" => a.ignore_robots = true,
         "--no-sitemap" => a.no_sitemap = true,
+        "--resume" => a.resume = true,
         "--no-browser" => a.no_browser = true,
         "--tls12" => a.tls12 = true,
         "--json" => {}
@@ -158,6 +160,7 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         let _ = a.valued(flag, argv[i])
         i += 1
     }
+    if a.cmd == "crawl" && a.resume && a.out.len() == 0 { a.reject("--resume needs --out with the folder of the crawl to go on with") }
     a
 }
 
@@ -169,7 +172,7 @@ priv fn long_name(flag: str) -> str {
 }
 
 priv const PAGE_FLAGS: [str; 9] = ["--format", "--markdown", "--full-page", "--include-tags", "--exclude-tags", "--header", "--timeout", "--public-only", "--user-agent"]
-priv const SITE_FLAGS: [str; 10] = ["--limit", "--max-depth", "--entire-domain", "--include", "--exclude", "--no-sitemap", "--delay", "--concurrency", "--out", "--ignore-robots"]
+priv const SITE_FLAGS: [str; 11] = ["--limit", "--max-depth", "--entire-domain", "--include", "--exclude", "--no-sitemap", "--delay", "--concurrency", "--out", "--resume", "--ignore-robots"]
 
 priv fn one_of(list: [str], s: str) -> bool {
     for x in list { if x == s { return true } }
@@ -227,6 +230,18 @@ pub fn Args.site_options(a: Args) -> api.Fields {
     if a.concurrency is .Some(n) { o.number("maxConcurrency", n) }
     if a.search.len() > 0 { o.text("search", a.search) }
     o
+}
+
+/// What makes a crawl another crawl: the options that say which pages it takes, and what of a page.
+/// The same whatever their order.
+pub fn Args.crawl_terms(a: Args) -> Vec<str> {
+    let t: Vec<str> = []
+    if a.max_depth is .Some(n) { t.push("--max-depth $n") }
+    for (on, flag) in [(a.entire_domain, "--entire-domain"), (a.ignore_robots, "--ignore-robots"), (a.no_sitemap, "--no-sitemap"), (a.full, "--full-page")] { if on { t.push(flag.clone()) } }
+    for (flag, values) in [("--include", a.includes.clone()), ("--exclude", a.excludes.clone()), ("--include-tags", a.include_tags.clone()), ("--exclude-tags", a.exclude_tags.clone())] { for v in values { t.push("$flag $v") } }
+    t.sort()
+    t.dedup()
+    t
 }
 
 pub fn Args.serve_config(a: Args) -> ServeCfg { ServeCfg { host: a.host.clone(), port: a.port, gate: api.Gate { token: a.token.clone(), hosts: a.allowed_hosts.clone() } } }

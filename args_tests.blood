@@ -46,3 +46,18 @@ test "--no-sitemap is for crawl and map" {
     }
     assert parse_args(["scrape", "https://e.com/", "--no-sitemap"]).idle_flags() == ["--no-sitemap"]
 }
+
+test "--resume goes with crawl --out" {
+    let a = parse_args(["crawl", "https://e.com/", "--out", "x", "--resume"])
+    assert a.resume && a.bad == "" && a.idle_flags() == []
+    assert parse_args(["crawl", "https://e.com/", "--resume"]).bad.contains("--out")
+    assert parse_args(["map", "https://e.com/", "--resume"]).idle_flags() == ["--resume"]
+}
+
+test "what makes a crawl another one is which pages it takes and what of them, in any order" {
+    let a = parse_args(["crawl", "https://e.com/", "--include", "/a", "--exclude", "/b", "--include", "/c", "--max-depth", "2", "--include-tags", "main, h1", "--no-sitemap"])
+    assert a.crawl_terms() == ["--exclude /b", "--include /a", "--include /c", "--include-tags main, h1", "--max-depth 2", "--no-sitemap"]
+    let b = parse_args(["crawl", "--no-sitemap", "--include-tags", "main, h1", "--include", "/c", "--include", "/a", "--include", "/c", "https://e.com/", "--max-depth", "2", "--exclude", "/b"])
+    assert a.crawl_terms() == b.crawl_terms()
+    assert parse_args(["crawl", "https://e.com/", "--limit", "9", "--concurrency", "2", "--delay", "1", "--timeout", "5000", "--header", "X-Key: secret", "--user-agent", "me", "--tls12"]).crawl_terms() == []
+}

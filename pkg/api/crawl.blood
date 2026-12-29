@@ -124,6 +124,24 @@ priv enum Kind { Crawl, Batch, Map }
 @derive(Copy, Eq)
 priv enum Stage { Robots, Sitemaps, Pages, Done }
 
+/// What a crawl has to know to go on another time. `Crawl.recall` takes these back in the same order.
+pub enum Note {
+    /// The next page that was found. Its place in that order is its index.
+    Found { url: str, depth: u64, hops: u64 }
+    /// The page with this index came. The host says so, with what it knows about the page.
+    Kept { index: u64 }
+    /// It came, but the host has lost it since.
+    Lost { index: u64 }
+    /// It led to another address, which was found as well or known already.
+    Moved { index: u64 }
+    /// A link that robots.txt keeps the crawl from.
+    Blocked { url: str, depth: u64 }
+}
+
+/// Whether a page is still to come.
+@derive(Copy, Eq)
+priv enum Fate { Open, Kept, Gone }
+
 /// A URL that was accepted, and how many links deep it was found.
 priv struct Stop {
     url: str
@@ -133,6 +151,8 @@ priv struct Stop {
     /// How often the site put it off, and whether it did so for longer than this job waits.
     put_off: u64 = 0
     refused: bool = false
+    /// Only while notes are taken.
+    fate: Fate = .Open
 }
 
 pub struct Crawl {
@@ -177,6 +197,14 @@ pub struct Crawl {
     pub errors: Vec<PageFault> = []
     /// What robots.txt kept the crawl from.
     pub blocked: Vec<str> = []
+    /// Whether `notes` are taken. The host takes them out.
+    noting: bool = false
+    pub notes: Vec<Note> = []
+    /// Links that robots.txt forbade in an earlier run, to ask about again.
+    held: Vec<(str, u64)> = []
+    /// How many pages, from the first, are settled, and which ones will not come, in order.
+    front: u64 = 0
+    gone: Vec<u64> = []
 }
 
 priv const HOPS_MAX: u64 = 10
@@ -249,8 +277,82 @@ pub fn Crawl.map(move m: MapSpec, key: std.crypto.SipKey) -> Crawl fails { Fault
     c
 }
 
+/// Takes notes from here on. Call it before the first `next`.
+pub fn Crawl.take_notes(mut c: Crawl) { c.noting = true }
+
+priv fn Crawl.note(mut c: Crawl, move n: Note) { if c.noting { c.notes.push(n) } }
+
+/// Takes back a note of an earlier run of the same crawl, after `take_notes` and before the first
+/// `next`. Answers whether it can be one: a page of another site can't. What was found and didn't come
+/// is asked for again, and so are robots.txt and the sitemaps. `counts` doesn't know such a crawl.
+pub fn Crawl.recall(mut c: Crawl, n: Note) -> bool {
+    match n {
+        .Found { url, depth, hops } => {
+            let k = canonical(url)
+            if k.len() == 0 || hops > HOPS_MAX { return false }
+            let key = c.visit_key(k)
+            let is_start = c.stops.len() == 0 && key == c.visit_key(canonical(c.spec.url))
+            if !is_start && !c.scope.allows(url) { return false }
+            // A page that redirected to its own address is the only one found twice.
+            if !add_new(mut c.visited, key) && (hops == 0 || !add_new(mut c.visited, "redirect $url")) { return false }
+            c.stops.push(Stop { url: url.clone(), depth, hops })
+        }
+        .Kept { index } => {
+            if !c.is_open(index) { return false }
+            c.stops[index].fate = .Kept
+            c.kept += 1
+        }
+        .Lost { index } => {
+            if index >= c.stops.len() || c.stops[index].fate != Fate.Kept { return false }
+            c.stops[index].fate = .Open
+            c.kept -= 1
+        }
+        .Moved { index } => {
+            if !c.is_open(index) { return false }
+            c.lose(index)
+        }
+        .Blocked { url, depth } => c.held.push((url.clone(), depth)),
+    }
+    true
+}
+
+priv fn Crawl.is_open(c: Crawl, index: u64) -> bool { index < c.stops.len() && c.stops[index].fate == Fate.Open }
+
+/// The page with this index will not come.
+priv fn Crawl.lose(mut c: Crawl, index: u64) {
+    if !c.noting { return }
+    c.stops[index].fate = .Gone
+    c.gone.insert(c.gone_before(index), index) ?? ()
+}
+
+priv fn Crawl.gone_before(c: Crawl, index: u64) -> u64 {
+    let low: u64 = 0
+    let high = c.gone.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if c.gone[mid] < index { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// How many pages were found.
+pub fn Crawl.found(c: Crawl) -> u64 { c.stops.len() }
+
+/// How many of them, from the first, have come or will not come. Needs notes, as `place` does.
+pub fn Crawl.settled(mut c: Crawl) -> u64 {
+    while c.front < c.stops.len() && c.stops[c.front].fate != Fate.Open { c.front += 1 }
+    c.front
+}
+
+/// How many pages come before the one with this index, if all come that still may. It is certain once
+/// `settled` has passed the index.
+pub fn Crawl.place(c: Crawl, index: u64) -> u64 { index - c.gone_before(index) }
+
 /// The most pages to fetch at once.
 pub fn Crawl.width(c: Crawl) -> u64 { if c.delay_ms() > 0 { 1 } else { c.spec.concurrency } }
+
+/// The address it starts from.
+pub fn Crawl.start(c: Crawl) -> str { c.spec.url.clone() }
 
 /// How its pages are to be scraped.
 pub fn Crawl.page_spec(c: Crawl) -> ScrapeSpec { c.spec.page.clone() }
@@ -313,11 +415,55 @@ priv fn Crawl.start_pages(mut c: Crawl) {
         return
     }
     if c.spec.sitemap != SitemapUse.Only {
-        let _ = add_new(mut c.visited, c.visit_key(canonical(start)))
+        let is_new = add_new(mut c.visited, c.visit_key(canonical(start)))
         // The start page is asked about like any other.
-        if robots_allowed(c.robots, robots_target(start)) { c.stops.push(Stop { url: start }) } else { c.blocked.push(start) }
+        if is_new { if robots_allowed(c.robots, robots_target(start)) { c.find(start, 0, 0) } else { c.blocked.push(start) } }
     }
+    c.go_on()
     for u in listed { c.offer(u, 1) }
+}
+
+/// Asks robots.txt again about what an earlier run found.
+priv fn Crawl.go_on(mut c: Crawl) {
+    if !c.noting { return }
+    for i in 0..c.stops.len() {
+        let s = c.stops[i].clone()
+        let linked = s.depth > 0 && s.hops == 0
+        if s.fate != Fate.Open || c.allows(s.url, if linked { canonical(s.url) } else { s.url.clone() }) { continue }
+        c.blocked.push(s.url)
+        c.lose(i)
+    }
+    for (url, depth) in std.mem.take(mut c.held) {
+        let k = canonical(url)
+        if c.allows(url, k) { c.offer(url, depth) } else if c.scope.allows(url) && add_new(mut c.visited, c.visit_key(k)) { c.blocked.push(url.clone()) }
+    }
+    c.pass_settled()
+}
+
+/// Goes past pages that an earlier run settled.
+priv fn Crawl.pass_settled(mut c: Crawl) { while c.sent < c.stops.len() && c.stops[c.sent].fate != Fate.Open { c.sent += 1 } }
+
+/// The index of the next page that nobody has asked for.
+priv fn Crawl.take_next(mut c: Crawl) -> u64 {
+    let i = c.sent
+    c.sent += 1
+    c.pass_settled()
+    i
+}
+
+/// Whether robots.txt allows a link, also in its canonical form `k`, without its final slash: that is
+/// what a host may try next.
+priv fn Crawl.allows(c: Crawl, url: str, k: str) -> bool { robots_allowed(c.robots, robots_target(url)) && robots_allowed(c.robots, robots_target(k)) }
+
+/// Queues a page.
+priv fn Crawl.find(mut c: Crawl, move url: str, depth: u64, hops: u64) {
+    if c.noting { c.notes.push(.Found { url: url.clone(), depth, hops }) }
+    c.stops.push(Stop { url, depth, hops })
+}
+
+priv fn Crawl.block(mut c: Crawl, move url: str, depth: u64) {
+    if c.noting { c.notes.push(.Blocked { url: url.clone(), depth }) }
+    c.blocked.push(url)
 }
 
 /// `k` without its query, when that does not count.
@@ -333,14 +479,15 @@ priv fn Crawl.visit_key(c: Crawl, k: str) -> str {
     if end < p.len() && p.byte(end) == '/' { p } else { "${p[..end]}/${p[end..]}" }
 }
 
-/// Queues a link if it is new, in scope and allowed.
-priv fn Crawl.offer(mut c: Crawl, link: str, depth: u64) {
-    if !add_new(mut c.raw, link) || !c.scope.allows(link) { return }
+/// Queues a link if it is new, in scope and allowed. A login in it is left out.
+priv fn Crawl.offer(mut c: Crawl, found: str, depth: u64) {
+    if !add_new(mut c.raw, found) { return }
+    let link = without_login(found)
+    if !c.scope.allows(link) { return }
     let k = canonical(link)
     if k.len() == 0 || !add_new(mut c.visited, c.visit_key(k)) { return }
     let url = link[..(link.find("#") ?? link.len())].clone()
-    // Without its final slash too: that is what a host may try next.
-    if robots_allowed(c.robots, robots_target(url)) && robots_allowed(c.robots, robots_target(k)) { c.stops.push(Stop { url, depth }) } else { c.blocked.push(url) }
+    if c.allows(url, k) { c.find(url, depth, 0) } else { c.block(url, depth) }
 }
 
 /// What to do now. Call it until it stops answering `Fetch`.
@@ -365,7 +512,7 @@ pub fn Crawl.next(mut c: Crawl, now_ms: u64) -> Step {
         if c.active >= c.width() { return .Busy }
         let at_ms = std.num.max(c.next_at_ms, c.paused_until_ms)
         if at_ms > now_ms { return .Wait { ms: at_ms - now_ms } }
-        let i = c.again.remove(0) catch { NotFound { .. } => { c.sent += 1; c.sent - 1 } }
+        let i = c.again.remove(0) catch { NotFound { .. } => c.take_next() }
         c.active += 1
         let links = match c.kind {
             .Crawl => c.stops[i].depth < c.spec.max_depth && c.spec.sitemap != SitemapUse.Only,
@@ -403,6 +550,7 @@ pub fn Crawl.landed(mut c: Crawl, task: Task, move got: Landed, now_ms: u64) -> 
     let counts = match move got {
         .Page { url, links } => {
             c.kept += 1
+            c.stops[task.index].fate = .Kept
             if c.kind == Kind.Map {
                 c.candidates.push(url)
                 for l in links { c.candidates.push(l.clone()) }
@@ -411,8 +559,8 @@ pub fn Crawl.landed(mut c: Crawl, task: Task, move got: Landed, now_ms: u64) -> 
             }
             true
         }
-        .Moved { to } => { c.moved(stop, to, now_ms); false }
-        .Failed(f) => { c.errors.push(PageFault { url: stop.url.clone(), code: f.code, error: f.error, at_ms: now_ms }); false }
+        .Moved { to } => { c.moved(task.index, to, now_ms); false }
+        .Failed(f) => { c.miss(task.index, f.code, f.error, now_ms); false }
         .Robots(_) | .Sitemap(_) => false,
     }
     if stop.refused && c.refusals >= REFUSALS_MAX { c.give_up(now_ms) }
@@ -454,9 +602,9 @@ pub fn Crawl.put_off(mut c: Crawl, task: Task, wait_ms: u64, now_ms: u64) -> boo
 /// Leaves the site alone: what was not fetched yet is an error.
 priv fn Crawl.give_up(mut c: Crawl, now_ms: u64) {
     let left = std.mem.take(mut c.again)
-    while c.sent < c.stops.len() { left.push(c.sent); c.sent += 1 }
+    while c.sent < c.stops.len() { left.push(c.take_next()) }
     if left.len() == 0 { return }
-    for i in left { let url = c.stops[i].url.clone(); c.miss(url, "HTTP_ERROR", "not fetched, because the site asks for a longer pause than fcb makes", now_ms) }
+    for i in left { c.miss(i, "HTTP_ERROR", "not fetched, because the site asks for a longer pause than fcb makes", now_ms) }
     c.told.push("The site asks for a longer pause than fcb makes (${PAUSES_MS / 1000} s in all), so ${left.len()} more page(s) were not fetched.")
 }
 
@@ -490,18 +638,25 @@ priv fn Crawl.link_of(c: Crawl, u: str, needle: str) -> str {
 }
 
 /// A redirect is a new page to ask about: in scope, allowed, and not fetched before.
-priv fn Crawl.moved(mut c: Crawl, from: Stop, to: str, now_ms: u64) {
-    if from.hops >= HOPS_MAX { c.miss(from.url, "REDIRECT", "more than $HOPS_MAX redirects", now_ms); return }
-    if !c.scope.allows(to) { c.miss(from.url, "REDIRECT", "redirects to ${clip(to)}, which is outside this crawl", now_ms); return }
+priv fn Crawl.moved(mut c: Crawl, index: u64, to: str, now_ms: u64) {
+    let from = c.stops[index].clone()
+    if from.hops >= HOPS_MAX { c.miss(index, "REDIRECT", "more than $HOPS_MAX redirects", now_ms); return }
+    let bare = without_login(to)
+    if !c.scope.allows(bare) { c.miss(index, "REDIRECT", "redirects to ${clip(bare)}, which is outside this crawl", now_ms); return }
+    if bare != to { c.miss(index, "REDIRECT", "redirects to ${clip(bare)} with a login in the address, which is not fetched", now_ms); return }
     let k = canonical(to)
     // To its own address with a slash, or with a cookie: worth one more try.
     let key = if k == canonical(from.url) { "redirect $to" } else { c.visit_key(k) }
-    if !add_new(mut c.visited, key) { return }
-    if robots_allowed(c.robots, robots_target(to)) { c.stops.push(Stop { url: to.clone(), depth: from.depth, hops: from.hops + 1 }) } else { c.blocked.push(to.clone()) }
+    if add_new(mut c.visited, key) { if robots_allowed(c.robots, robots_target(to)) { c.find(to.clone(), from.depth, from.hops + 1) } else { c.block(to.clone(), from.depth) } }
+    // Last, so that whoever reads only the first of these notes asks for this page again.
+    c.lose(index)
+    c.note(.Moved { index })
 }
 
-priv fn Crawl.miss(mut c: Crawl, url: str, code: str, error: str, now_ms: u64) {
-    c.errors.push(PageFault { url: url.clone(), code: code.clone(), error: error.clone(), at_ms: now_ms })
+/// A page that could not be had. No note says so: the next run asks for it again.
+priv fn Crawl.miss(mut c: Crawl, index: u64, code: str, error: str, now_ms: u64) {
+    c.lose(index)
+    c.errors.push(PageFault { url: c.stops[index].url.clone(), code: code.clone(), error: error.clone(), at_ms: now_ms })
 }
 
 /// What a map found, each once, with `search` in it, up to the limit.
