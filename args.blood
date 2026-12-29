@@ -125,7 +125,6 @@ priv fn Args.plain(mut a: Args, flag: str) -> bool {
         "--ignore-robots" => a.ignore_robots = true,
         "--no-browser" => a.no_browser = true,
         "--tls12" => a.tls12 = true,
-        "--no-tls12" => a.tls12 = false,
         "--json" => {}
         _ => return false,
     }
@@ -175,7 +174,7 @@ priv fn one_of(list: [str], s: str) -> bool {
 
 priv fn takes(cmd: str, flag: str) -> bool {
     if flag == "--json" || flag == "--browser" { return true }
-    if flag == "--tls12" || flag == "--no-tls12" { return one_of(["scrape", "crawl", "map", "serve", "mcp"][..], cmd) }
+    if flag == "--tls12" { return one_of(["scrape", "crawl", "map", "serve", "mcp"][..], cmd) }
     match cmd {
         "scrape" => one_of(PAGE_FLAGS[..], flag) || flag == "--concurrency",
         "crawl" => one_of(PAGE_FLAGS[..], flag) || one_of(SITE_FLAGS[..], flag),

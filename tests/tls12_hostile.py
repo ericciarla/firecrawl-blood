@@ -117,8 +117,8 @@ def says(*parts, goodbye=True):
     return talk
 
 
-def run(*args, env={}, timeout=40):
-    if "--no-tls12" not in args:
+def run(*args, env={}, timeout=40, tls12=True):
+    if tls12:
         args = (*args, "--tls12")
     try:
         return subprocess.run([FCB, *args], capture_output=True, encoding="utf-8", errors="replace", env=ENV | env, timeout=timeout)
@@ -333,18 +333,18 @@ def served(url, *flags):
 
 def keys():
     """A Firecrawl key goes out over TLS 1.3 or not at all."""
-    # Off, the switch keeps a site that would do TLS 1.2 from being asked.
+    # Without the switch no site is asked over TLS 1.2.
     s = Site(lambda c, _r: c.sendall(page(HELLO)))
-    a = scrape(s, "--no-tls12")
-    check("keys: --no-tls12 asks nothing over TLS 1.2", a["success"] is False and "--tls12" in a["error"] and not s.spoke and not s.asked, (a, s.spoke))
-    for switch, wanted in (("--tls12", True), ("--no-tls12", False)):
+    a = scrape(s, tls12=False)
+    check("keys: nothing is asked over TLS 1.2 without --tls12", a["success"] is False and "--tls12" in a["error"] and not s.spoke and not s.asked, (a, s.spoke))
+    for switch, wanted in ((["--tls12"], True), ([], False)):
         s = Site(lambda c, _r: c.sendall(page(HELLO)))
-        check(f"keys: serve {switch} reads it: {wanted}", served(s.url, switch).get("success") is wanted and bool(s.asked) is wanted, s.spoke)
+        check(f"keys: serve {switch} reads it, {wanted}", served(s.url, *switch).get("success") is wanted and bool(s.asked) is wanted, s.spoke)
         s = Site(lambda c, _r: c.sendall(page(HELLO)))
         calls = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}},
                  {"method": "notifications/initialized"}, {"id": 2, "method": "tools/call", "params": {"name": "firecrawl_scrape", "arguments": {"url": s.url}}}]
-        said = subprocess.run([FCB, "mcp", switch], input="".join(json.dumps({"jsonrpc": "2.0"} | c) + "\n" for c in calls), capture_output=True, encoding="utf-8", env=ENV, timeout=40).stdout
-        check(f"keys: mcp {switch} reads it: {wanted}", ("hello there" in said) is wanted and '"id":2' in said.replace(" ", "") and bool(s.asked) is wanted, said[-300:])
+        said = subprocess.run([FCB, "mcp", *switch], input="".join(json.dumps({"jsonrpc": "2.0"} | c) + "\n" for c in calls), capture_output=True, encoding="utf-8", env=ENV, timeout=40).stdout
+        check(f"keys: mcp {switch} reads it, {wanted}", ("hello there" in said) is wanted and '"id":2' in said.replace(" ", "") and bool(s.asked) is wanted, said[-300:])
     for name, newest, wanted in (("only TLS 1.2", ssl.TLSVersion.TLSv1_2, False), ("TLS 1.3", ssl.TLSVersion.TLSv1_3, True)):
         cloud = Site(lambda c, _r: c.sendall(page('{"success":true,"data":{"web":[],"markdown":"from the cloud"}}')), context(newest=newest))
         env = {"FIRECRAWL_CLOUD": "auto", "FIRECRAWL_API_URL": cloud.url, "FIRECRAWL_API_KEY": "fc-secret"}

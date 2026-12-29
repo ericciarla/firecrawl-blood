@@ -124,7 +124,7 @@ A retry sends the full address (with its query), the formats and tags you asked 
 
 ## Limits
 
-- **TLS 1.2 is only for sites that refuse TLS 1.3**, with the ciphers that are still considered safe (ECDHE with AES-GCM or ChaCha20). `--tls12` lets `scrape`, `crawl`, `map`, `serve` and `mcp` use it, and `--no-tls12` keeps them from it. **fcb's TLS 1.2 client is hand-written and has not been audited.** Somebody on your network can make any site look as if it refused TLS 1.3, and so have fcb use that client. What goes to Firecrawl Cloud, your API key included, never does. Anything older fails locally, and the Cloud may help for `scrape` and `serve`.
+- **TLS 1.3 only, unless you pass `--tls12`.** With it, `scrape`, `crawl`, `map`, `serve` and `mcp` read sites that refuse TLS 1.3 over TLS 1.2, with the ciphers that are still considered safe (ECDHE with AES-GCM or ChaCha20). **It is off by default because fcb's TLS 1.2 client is hand-written and has not been audited.** Once it is on, somebody on your network can make any site look as if it refused TLS 1.3, and so have fcb use that client. What goes to Firecrawl Cloud, your API key included, never does. Without the flag, and for anything older than TLS 1.2, the Cloud may help for `scrape` and `serve`.
 - **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
 - **No JavaScript rendering or PDFs locally.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
 - **Old and locked Office files are refused:** Word before 6, PowerPoint before 97, Excel before 5, and anything that needs a password. In PPT files numbered lists come out as bullets.
