@@ -479,9 +479,11 @@ priv fn Crawl.visit_key(c: Crawl, k: str) -> str {
     if end < p.len() && p.byte(end) == '/' { p } else { "${p[..end]}/${p[end..]}" }
 }
 
-/// Queues a link if it is new, in scope and allowed.
-priv fn Crawl.offer(mut c: Crawl, link: str, depth: u64) {
-    if !add_new(mut c.raw, link) || !c.scope.allows(link) { return }
+/// Queues a link if it is new, in scope and allowed. A login in it is left out.
+priv fn Crawl.offer(mut c: Crawl, found: str, depth: u64) {
+    if !add_new(mut c.raw, found) { return }
+    let link = without_login(found)
+    if !c.scope.allows(link) { return }
     let k = canonical(link)
     if k.len() == 0 || !add_new(mut c.visited, c.visit_key(k)) { return }
     let url = link[..(link.find("#") ?? link.len())].clone()
@@ -639,7 +641,9 @@ priv fn Crawl.link_of(c: Crawl, u: str, needle: str) -> str {
 priv fn Crawl.moved(mut c: Crawl, index: u64, to: str, now_ms: u64) {
     let from = c.stops[index].clone()
     if from.hops >= HOPS_MAX { c.miss(index, "REDIRECT", "more than $HOPS_MAX redirects", now_ms); return }
-    if !c.scope.allows(to) { c.miss(index, "REDIRECT", "redirects to ${clip(to)}, which is outside this crawl", now_ms); return }
+    let bare = without_login(to)
+    if !c.scope.allows(bare) { c.miss(index, "REDIRECT", "redirects to ${clip(bare)}, which is outside this crawl", now_ms); return }
+    if bare != to { c.miss(index, "REDIRECT", "redirects to ${clip(bare)} with a login in the address, which is not fetched", now_ms); return }
     let k = canonical(to)
     // To its own address with a slash, or with a cookie: worth one more try.
     let key = if k == canonical(from.url) { "redirect $to" } else { c.visit_key(k) }

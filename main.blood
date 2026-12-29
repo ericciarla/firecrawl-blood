@@ -54,12 +54,12 @@ priv fn call_of(c: api.Config, path: str, o: api.Fields) -> api.Call {
     read_call(c, api.Request { method: "POST", path: path.clone(), body: o.object() })
 }
 
-/// The reply of a call that was refused, with the URL it was about.
+/// The reply of a call that was refused, with the URL it was about but no login.
 priv fn refusal(reply: api.Reply, url: str) -> str {
     let v = std.json.Value.parse(reply.body) catch { std.json.Bad { .. } => return reply.body.clone() }
     let o = api.Fields {}
     o.flag("success", false)
-    o.text("url", url)
+    o.text("url", api.without_login(url))
     o.text("code", text_at(v, "code"))
     o.text("error", text_at(v, "error"))
     o.object()

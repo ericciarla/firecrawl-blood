@@ -45,11 +45,24 @@ pub fn canonical(u: str) -> str {
 pub fn page_url(input: str) -> str fails { Fault } {
     let t = input.trim()
     if t.len() == 0 { fail bad("The 'url' field is required.") }
-    let u = std.url.parse(if t.contains("://") { t.clone() } else { "https://$t" }) catch {
-        std.Malformed { .. } => fail bad("Invalid URL '${clip(t)}'."),
-    }
+    let u = std.url.parse(with_scheme(t)) catch { std.Malformed { .. } => fail invalid_url(t) }
+    if u.userinfo.len() > 0 { fail bad("A URL with a login in it, as in https://user:password@example.com, is not fetched. Leave the login out and send an Authorization header instead.") }
     if u.scheme != "http" && u.scheme != "https" { fail bad("Only http and https URLs can be scraped, not '${clip(t)}'.") }
     u.href()
+}
+
+priv fn with_scheme(t: str) -> str { if t.contains("://") { t.clone() } else { "https://$t" } }
+
+/// What stands before an "@" may be a password, so it is not repeated.
+priv fn invalid_url(t: str) -> Fault { bad(if t.contains("@") { "Invalid URL. If there is a login in it, leave that out and send an Authorization header instead." } else { "Invalid URL '${clip(t)}'." }) }
+
+/// A URL, or what a caller typed for one, without the login before its host. In what is not a URL,
+/// everything up to the last "@" may be one.
+pub fn without_login(url: str) -> str {
+    if !url.contains("@") { return url.clone() }
+    let u = std.url.parse(with_scheme(url.trim())) catch { std.Malformed { .. } => return "***${url[(url.rfind("@") ?? 0)..]}" }
+    if u.userinfo.len() == 0 { return url.clone() }
+    "${u.scheme}://${u.text[((u.text.find("@") ?? 0) + 1)..]}"
 }
 
 /// At most 200 bytes of what a caller sent, for an error message.

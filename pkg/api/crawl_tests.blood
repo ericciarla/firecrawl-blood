@@ -13,7 +13,7 @@ priv fn answer(site: Vec<(str, str)>, t: Task) -> Landed {
         .Page => {
             let what = there ?? "!"
             if what == "!" { return .Failed(Fault { code: "FETCH_FAILED", error: "HTTP 404" }) }
-            if what.starts_with("-> ") { return .Moved { to: "https://e.com${what[3..]}" } }
+            if what.starts_with("-> ") { return .Moved { to: if what.starts_with("-> http") { what[3..].clone() } else { "https://e.com${what[3..]}" } } }
             let links: Vec<str> = []
             if t.want_links { for l in what.split(" ") { if l.len() > 0 { links.push(if l.starts_with("http") { l.clone() } else { "https://e.com$l" }) } } }
             .Page { url: t.url.clone(), links }

@@ -14,6 +14,7 @@
 - `crawl --out` leaves a hidden file in the folder, such as `.fcb-crawl-docs.firecrawl.dev.jsonl`, for `--resume`. It has addresses and titles, and none of your headers.
 - `crawl --out` ends when a page can't be written, for instance because the disk is full, and at once when the folder can't be made. Before, it fetched every page first.
 - While a crawl runs, its files can be renamed, when a page before them fails or leads elsewhere. The names are final when it ends, and follow the same rule as before.
+- An address with a login in it, such as `https://user:password@example.com`, is refused before anything is fetched, with a message that doesn't repeat the login. It never worked. Send an `Authorization` header instead, with `--header`. When a page links to such an address, a crawl leaves the login out.
 - `crawl --out` needs less memory, because it doesn't keep the pages. For 1,478 saved pages, eight at a time, that is 27 MiB at most instead of 45.
 - Built with Blood 0.0.26.
 

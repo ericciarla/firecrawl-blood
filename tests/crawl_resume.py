@@ -185,6 +185,18 @@ def names():
     write(os.path.join(out, "notes.txt"), "mine"); x = crawl(s, out); now = files(out)
     check("a folder with an earlier crawl gets the new pages, and keeps the rest", x.returncode == 0 and all(now[n] != b"old" for n in listing(x)) and now["notes.txt"] == b"mine", x)
 
+def logins():
+    """An address with a login is refused, and one that a page or a sitemap has is followed without it."""
+    pages = {}; s = Site(pages); at = s.url.replace("://", "://user:secret@")
+    for typed in (at + "/", at[7:] + "/", s.url.replace("://", "://user:sec/ret@") + "/"):
+        for cmd in ("crawl", "map", "scrape"):
+            out = folder(); x = run(cmd, typed, *["--out", out] * (cmd == "crawl"))
+            check(f"{cmd} refuses {typed.replace(s.url[7:], 'HOST')} before it asks for anything", x.returncode == 1 and "Authorization header" in x.stdout + x.stderr and not any(w in x.stdout + x.stderr for w in ("secret", "sec/ret")) and s.log == [] and not os.path.exists(out), x)
+    pages |= {"/": links("/a", at + "/b", "/old"), "/a": "<p>a</p>", "/b": "<p>b</p>", "/old": (302, {"Location": at + "/new"}, ""), "/map": "<p>map</p>", "/sitemap.xml": f"<urlset><url><loc>{at}/map</loc></url></urlset>"}
+    out = folder(); x = crawl(s, out)
+    check("a login in a link, a sitemap or a redirect gets into no file name and not into the journal", x.returncode == 0 and paths(s, out) == {"/", "/a", "/b", "/map"} and "secret" not in x.stdout + x.stderr + "".join(os.listdir(out)) and b"secret" not in read(journal(out)) and "/new" not in s.log, (x, s.log))
+    s.log.clear(); x = crawl(s, out, "--resume"); check("and --resume tries only that redirect again", x.returncode == 0 and asked(s) == ["/old"] and b"secret" not in read(journal(out)), (x, s.log))
+
 def together():
     slow = lambda t: lambda p: (time.sleep(0.02), t.get(p))[1]
     a, b = Site(slow(tree(12))), Site(slow(tree(15))); out = folder(); p, q = begin(a, out), begin(b, out); p.wait(60); q.wait(60); mine = lambda s: {f for f in files(out).values() if s.url.encode() in f.split(b"\n")[1]}
@@ -200,7 +212,7 @@ def together():
 if __name__ == "__main__":
     try:
         with concurrent.futures.ThreadPoolExecutor(4) as ex:
-            for f in [ex.submit(j) for j in (as_they_come, watched, outage, more, another, damaged, odd_folders, names, together, kills)]:
+            for f in [ex.submit(j) for j in (as_they_come, watched, outage, more, another, damaged, odd_folders, names, logins, together, kills)]:
                 try: f.result()
                 except Exception as e: check("case finished", False, repr(e))
     finally: shutil.rmtree(TMP, ignore_errors=True)

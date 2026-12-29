@@ -109,6 +109,23 @@ test "however often a crawl is stopped, and however many pages it fetches at onc
     }
 }
 
+test "a login in a link or a redirect is in no note, and the link is followed without it" {
+    let site: Vec<(str, str)> = [
+        ("/robots.txt", "User-agent: *\nDisallow: /no\n"),
+        ("/sitemap.xml", "<urlset><url><loc>https://user:secret@e.com/map</loc></url></urlset>"),
+        ("/", "https://user:secret@e.com/a /a https://secret@e.com/no https://user:secret@other.com/ /old /@b"),
+        ("/map", ""), ("/a", ""), ("/@b", ""),
+        ("/old", "-> https://user:secret@e.com/new"),
+        ("/new", ""),
+    ]
+    let c = noting(CrawlSpec { url: "https://e.com/" })?
+    assert follow(mut c, site, 1, 1000).fetched == ["/", "/map", "/a", "/old", "/@b"]
+    assert c.blocked == ["https://e.com/no"]
+    assert c.errors.len() == 1 && c.errors[0].url == "https://e.com/old" && c.errors[0].error.contains("https://e.com/new with a login")
+    let again = noting(CrawlSpec { url: "https://e.com/" })?
+    for n in follow(mut again, site, 1, 1000).notes { if n is .Found { url, .. } | .Blocked { url, .. } { assert !url.contains("secret") } }
+}
+
 test "a sitemap that could not be read at first is read later" {
     let site = winding()
     let without = [x.clone() for x in site if x.0 != "/sitemap.xml"]

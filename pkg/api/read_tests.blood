@@ -77,6 +77,22 @@ test "requests that make no sense are a 400 that says why" {
     }
 }
 
+test "an address with a login is refused, and the answer does not repeat it" {
+    let typed = ["https://user:secret@e.com/", "user:secret@e.com", "https://secret@e.com/a", "https://:secret@e.com/", "https://user:s@secret@e.com/", " HTTP://user:secret@e.com ", "ftp://user:secret@e.com/", "https://user:secret/@e.com/", "https://user:secret#@e.com/", "https://user:secret@"]
+    for url in typed {
+        for (path, body) in [("/v2/scrape", "{\"url\":\"$url\"}"), ("/v2/map", "{\"url\":\"$url\"}"), ("/v2/crawl", "{\"url\":\"$url\"}"), ("/v2/batch/scrape", "{\"urls\":[\"$url\"]}"), ("/v2/batch/scrape", "{\"urls\":[\"e.com\",\"$url\"],\"ignoreInvalidURLs\":false}")] {
+            let got = outcome(post(path, body))
+            assert got.starts_with("400 ") && got.contains("login") && got.contains("Authorization header") && !got.contains("secret")
+        }
+        assert !without_login(url).contains("secret")
+    }
+    assert without_login("user:secret@e.com/a?b=c@d#e") == "https://e.com/a?b=c@d#e"
+    for url in ["https://e.com/@user", "https://e.com/?mail=a@b.c", "e.com/@user", "https://e.com/#a@b"] {
+        assert without_login(url) == url
+        assert outcome(post("/v2/scrape", "{\"url\":\"$url\"}")).starts_with("scrape https://e.com/")
+    }
+}
+
 test "formats: names, objects, aliases, and a warning for the rest" {
     let s = spec_of("{\"formats\":[\"markdown\",{\"type\":\"json\",\"schema\":{}},\"links\",\"summary\",\"markdown\",\"raw_html\"]}")?
     assert names(s) == "markdown,links,rawHtml,"
