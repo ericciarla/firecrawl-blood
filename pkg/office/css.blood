@@ -93,7 +93,7 @@ priv fn read_css(text: str) -> Sheets {
         a = skip_ws(d, a, open)
         if a < open && d[a] == '@' {
             let head = lowered(d[a..std.num.min(open, a + 200)])
-            if head.starts_with("@media") && !head.contains("print") && !head.contains("amzn-mobi") { inside += 1; i = open + 1; continue }
+            if head.starts_with("@media") && is_for_all(head[6..]) { inside += 1; i = open + 1; continue }
             i = css_block(d, open)
             continue
         }
@@ -117,6 +117,15 @@ priv fn read_css(text: str) -> Sheets {
         if n > 0 && out.keys[n - 1] == r.0 { out.v[n - 1].add(r.1) } else { out.keys.push(r.0); out.v.push(r.1) }
     }
     out
+}
+
+/// Whether a media query holds on every screen. What hides text on some devices only hides none here.
+priv fn is_for_all(query: str) -> bool {
+    for one in std.text.split(query, ",") {
+        let q = one.trim()
+        if q == "" || q == "all" || q == "screen" || q == "only screen" { return true }
+    }
+    false
 }
 
 /// Past the block that opens at `i`, with the blocks in it.

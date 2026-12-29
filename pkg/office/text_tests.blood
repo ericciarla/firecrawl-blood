@@ -28,12 +28,14 @@ test "rtf: a file cut in the middle keeps its text" {
     assert md(bytes_of("{\\rtf1 {\\b Hello {\\i the")).contains("Hello")
 }
 
-priv fn epub_of(page: str) -> Vec<u8> {
+priv fn epub_of(page: str) -> Vec<u8> { styled_epub(".h { display: none } em.x { font-weight: bold }", page) }
+
+priv fn styled_epub(css: str, page: str) -> Vec<u8> {
     zipped([
         ("mimetype", "application/epub+zip")
         ("META-INF/container.xml", "<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/c.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>")
         ("OEBPS/c.opf", "<package xmlns=\"http://www.idpf.org/2007/opf\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Book</dc:title><dc:creator>Ann</dc:creator></metadata><manifest><item id=\"a\" href=\"a.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"b\" href=\"b.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"b\"/><itemref idref=\"a\"/></spine></package>")
-        ("OEBPS/a.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><style>.h { display: none } em.x { font-weight: bold }</style></head><body>$page</body></html>")
+        ("OEBPS/a.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><style>$css</style></head><body>$page</body></html>")
         ("OEBPS/b.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>First</h1></body></html>")
     ])
 }
@@ -103,4 +105,20 @@ test "doc: a table" {
     let row: Vec<u8> = [0x16, 0x24, 1, 0x17, 0x24, 1]
     let d = doc_of("a\u{7}b\u{7}\u{7}1\u{7}2\u{7}\u{7}End\r", [(0, 0, cell.clone()), (4, 0, row.clone()), (5, 0, cell.clone()), (9, 0, row.clone()), (10, 0, [])])
     assert md(d) == "|  |  |\n| --- | --- |\n| a | b |\n| 1 | 2 |\n\nEnd" || md(d) == "| a | b |\n| --- | --- |\n| 1 | 2 |\n\nEnd"
+}
+
+test "epub: only what is hidden on every screen is left out" {
+    let wrong: Vec<str> = []
+    for (query, hides) in [("", true), ("all", true), ("screen", true), ("only screen", true), ("print, screen", true), ("print", false), ("not screen", false), ("amzn-kf8", false), ("amzn-mobi", false), ("(max-width: 480px)", false), ("screen and (min-width: 481px)", false)] {
+        let d = styled_epub("@media $query { .n { display: none } }", "<p>a</p><p class=\"n\">b</p>")
+        if md(d).contains("b") == hides { wrong.push(query.clone()) }
+    }
+    assert wrong == []
+}
+
+test "an embedded object's name stands apart from the words around it" {
+    let v: Vec<Inline> = [.Text { text: "variance", style: 0 }, .Image { alt: "Embedded object: Equation.3", url: "" }, .Text { text: "is, or", style: 0 }, .Image { alt: "Embedded object: X", url: "" }, .Text { text: ".", style: 0 }]
+    let out = std.bytes.Bytes.new()
+    Out { notes: std.BTreeMap.new(), anchors: std.BTreeMap.new() }.inlines(v, 0, false, mut out)
+    assert std.text.from_utf8_lossy(out.view_of()) == "variance Embedded object: Equation.3 is, or Embedded object: X."
 }

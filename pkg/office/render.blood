@@ -660,7 +660,13 @@ fn Out.inlines(r: Out, v: Vec<Inline>, ctx: u8, label: bool, mut out: std.bytes.
                     out.push_str("](")
                     push_url(mut out, url)
                     out.push_byte(')')
-                } else { escape(mut out, t, ctx, if label { IN_LABEL } else { 0 }, 0) }
+                } else {
+                    // An object's name is no part of the sentence it stands in.
+                    let object = t.starts_with("Embedded object: ")
+                    if object && out.len() > base && std.text.is_ascii_alnum(out.byte(out.len() - 1)) { out.push_byte(' ') }
+                    escape(mut out, t, ctx, if label { IN_LABEL } else { 0 }, 0)
+                    if object && more && runs[k + 1].text && std.text.is_ascii_alnum(text.byte(runs[k + 1].a)) { out.push_byte(' ') }
+                }
             },
             .Anchor(id) => {
                 if r.anchors.get_view(id) is .Some(a) {
