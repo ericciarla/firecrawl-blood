@@ -56,7 +56,7 @@ test "robots groups: only our own names let us in, another Firecrawl crawler's r
 }
 
 test "robots lines that Local reads too: no colon, pasted blanks, no User-agent" {
-    for rules in ["User-agent *\nDisallow /p\n", "User-agent:\u{a0}*\nDisallow:\u{3000}/p\u{2002}\n", " User-agent :\t*\n\tDisallow : /p # x:y\n", "Disallow: /p\n"] {
+    for rules in ["User-agent *\nDisallow /p\n", "User-agent:\u{a0}*\nDisallow:\u{3000}/p\u{2002}\n", " User-agent :\t*\n\tDisallow : /p # x:y\n", "User-agent\u{a0}: *\nDisallow\u{3000}\u{a0}:/p\n", "User-agent\u{202f}*\nDisallow\u{a0}/p\n", "Disallow: /p\n"] {
         let r = parse_robots(rules)
         assert !robots_allowed(r, "/p")
         assert robots_allowed(r, "/")

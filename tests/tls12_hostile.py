@@ -3,10 +3,10 @@
 
 Loopback only. Needs `openssl` to make a certificate authority of its own, which SSL_CERT_FILE names.
 """
-import concurrent.futures, gzip, json, os, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.request
+import concurrent.futures, gzip, json, os, shutil, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
+from pki import DIR, authority, certificate, curve
 
 FCB = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./fcb")
-DIR = tempfile.mkdtemp()
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("FCB_", "FIRECRAWL"))} | {"FIRECRAWL_CLOUD": "off", "SSL_CERT_FILE": f"{DIR}/ca.pem"}
 results, lock = [], threading.Lock()
 
@@ -15,37 +15,6 @@ def check(name, ok, got=""):
     with lock:
         results.append(bool(ok))
         print(("ok   " if ok else "FAIL ") + name + ("" if ok else f"\n     got: {str(got)[:400]}"), flush=True)
-
-
-def openssl(*args):
-    subprocess.run(["openssl", *args], cwd=DIR, check=True, capture_output=True)
-
-
-def curve(name):
-    # LibreSSL writes out the whole curve unless told to name it.
-    return ("ec", "-pkeyopt", f"ec_paramgen_curve:{name}", "-pkeyopt", "ec_param_enc:named_curve")
-
-
-def authority(name):
-    # A config of its own: with the system's, OpenSSL 1.1.1 puts some extensions in twice.
-    with open(f"{DIR}/{name}.conf", "w") as f:
-        f.write("[req]\ndistinguished_name=d\nx509_extensions=x\n[d]\n[x]\nkeyUsage=critical,keyCertSign\nbasicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\n")
-    openssl("req", "-x509", "-config", f"{name}.conf", "-newkey", *curve("prime256v1"), "-nodes", "-keyout", f"{name}.key", "-out", f"{name}.pem", "-days", "30", "-subj", f"/CN={name}")
-
-
-def certificate(name, ca, names, key=curve("prime256v1"), dates=None):
-    with open(f"{DIR}/{name}.ext", "w") as f:
-        f.write(f"subjectAltName={names}\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n")
-    openssl("req", "-newkey", *key, "-nodes", "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj", "/CN=site")
-    if dates:
-        with open(f"{DIR}/ca.conf", "w") as f:
-            f.write("[ca]\ndefault_ca=c\n[c]\ndatabase=index\nnew_certs_dir=.\nserial=serial\ndefault_md=sha256\npolicy=p\n[p]\ncommonName=supplied\n")
-        open(f"{DIR}/index", "w").close()
-        with open(f"{DIR}/serial", "w") as f:
-            f.write("01\n")
-        openssl("ca", "-batch", "-config", "ca.conf", "-in", f"{name}.csr", "-cert", f"{ca}.pem", "-keyfile", f"{ca}.key", "-out", f"{name}.pem", "-notext", "-startdate", dates[0], "-enddate", dates[1], "-extfile", f"{name}.ext")
-    else:
-        openssl("x509", "-req", "-sha256", "-in", f"{name}.csr", "-CA", f"{ca}.pem", "-CAkey", f"{ca}.key", "-CAcreateserial", "-out", f"{name}.pem", "-days", "30", "-extfile", f"{name}.ext")
 
 
 def context(cert="site", newest=ssl.TLSVersion.TLSv1_2, ciphers=None, alpn=None):

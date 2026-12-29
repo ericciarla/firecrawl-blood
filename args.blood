@@ -26,6 +26,8 @@ pub struct Args {
     concurrency: Option<u64> = .None
     out: str = ""
     ignore_robots: bool = false
+    no_sitemap: bool = false
+    ca_files: Vec<str> = []
     search: str = ""
     repeat: u64 = 1
     host: str = "127.0.0.1"
@@ -88,6 +90,7 @@ priv fn Args.valued(mut a: Args, flag: str, v: str) -> bool {
             let s = std.num.parse_f64(v) catch { std.Malformed { .. } => -1.0 }
             if s >= 0.0 && s <= 60.0 { a.delay_s = "$s" } else { a.reject("--delay $v: seconds, from 0 to 60") }
         }
+        "--ca-file" => a.ca_files.push(v.clone()),
         "--out" | "-o" => a.out = v.clone(),
         "--search" => a.search = v.clone(),
         "--host" => a.host = v.clone(),
@@ -123,6 +126,7 @@ priv fn Args.plain(mut a: Args, flag: str) -> bool {
         "--allow-private" => a.allow_private = true,
         "--entire-domain" => a.entire_domain = true,
         "--ignore-robots" => a.ignore_robots = true,
+        "--no-sitemap" => a.no_sitemap = true,
         "--no-browser" => a.no_browser = true,
         "--tls12" => a.tls12 = true,
         "--json" => {}
@@ -165,7 +169,7 @@ priv fn long_name(flag: str) -> str {
 }
 
 priv const PAGE_FLAGS: [str; 9] = ["--format", "--markdown", "--full-page", "--include-tags", "--exclude-tags", "--header", "--timeout", "--public-only", "--user-agent"]
-priv const SITE_FLAGS: [str; 9] = ["--limit", "--max-depth", "--entire-domain", "--include", "--exclude", "--delay", "--concurrency", "--out", "--ignore-robots"]
+priv const SITE_FLAGS: [str; 10] = ["--limit", "--max-depth", "--entire-domain", "--include", "--exclude", "--no-sitemap", "--delay", "--concurrency", "--out", "--ignore-robots"]
 
 priv fn one_of(list: [str], s: str) -> bool {
     for x in list { if x == s { return true } }
@@ -173,12 +177,12 @@ priv fn one_of(list: [str], s: str) -> bool {
 }
 
 priv fn takes(cmd: str, flag: str) -> bool {
-    if flag == "--json" || flag == "--browser" { return true }
+    if flag == "--json" || flag == "--browser" || flag == "--ca-file" { return true }
     if flag == "--tls12" { return one_of(["scrape", "crawl", "map", "serve", "mcp"][..], cmd) }
     match cmd {
         "scrape" => one_of(PAGE_FLAGS[..], flag) || flag == "--concurrency",
         "crawl" => one_of(PAGE_FLAGS[..], flag) || one_of(SITE_FLAGS[..], flag),
-        "map" => one_of(["--limit", "--search", "--entire-domain", "--ignore-robots", "--timeout", "--public-only", "--user-agent"][..], flag),
+        "map" => one_of(["--limit", "--search", "--entire-domain", "--include", "--exclude", "--no-sitemap", "--ignore-robots", "--timeout", "--public-only", "--user-agent"][..], flag),
         "serve" => one_of(["--host", "--port", "--token", "--allowed-host", "--allow-private", "--user-agent"][..], flag),
         "mcp" => one_of(["--public-only", "--max-chars", "--user-agent"][..], flag),
         "search" | "find-tools" => flag == "--limit",
@@ -218,6 +222,7 @@ pub fn Args.site_options(a: Args) -> api.Fields {
     if a.excludes.len() > 0 { o.texts("excludePaths", a.excludes) }
     if a.entire_domain { o.flag("crawlEntireDomain", true) }
     if a.ignore_robots { o.flag("ignoreRobotsTxt", true) }
+    if a.no_sitemap { o.text("sitemap", "skip") }
     if a.delay_s.len() > 0 { o.raw("delay", a.delay_s) }
     if a.concurrency is .Some(n) { o.number("maxConcurrency", n) }
     if a.search.len() > 0 { o.text("search", a.search) }

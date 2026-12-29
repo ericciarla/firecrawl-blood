@@ -23,7 +23,7 @@ export FIRECRAWL_CLOUD=off
 ./fcb serve --port 3002                          # the Firecrawl API on 127.0.0.1
 ```
 
-`fcb help` lists every flag. Sites see a browser's User-Agent that ends in `FirecrawlBlood/0.4.0`; `--user-agent` or `FIRECRAWL_LOCAL_USER_AGENT` sets another. A flag that does nothing for a command gets a warning. `--browser` is there so that Local's command lines work; `always` gets a warning too, since fcb has no browser. fcb exits with 0 when all went well, 1 when something failed and 2 when the command line makes no sense.
+`fcb help` lists every flag. Sites see a browser's User-Agent that ends in `FirecrawlBlood/0.4.1`; `--user-agent` or `FIRECRAWL_LOCAL_USER_AGENT` sets another. A flag that does nothing for a command gets a warning. `--browser` is there so that Local's command lines work; `always` gets a warning too, since fcb has no browser. fcb exits with 0 when all went well, 1 when something failed and 2 when the command line makes no sense.
 
 **Pages.** By default a scrape leaves out navigation, headers, footers, cookie banners and the like. `--full-page` keeps them. `--include-tags` and `--exclude-tags` take CSS selectors: the first keeps only what they match, the second drops it. `html` is the cleaned page, `rawHtml` the page as it came, and `rawBase64` its bytes, for files of any type. The metadata has the title, description, language, icon, author, canonical address, headings, JSON-LD and every meta tag of the page, under Firecrawl's names.
 
@@ -31,11 +31,15 @@ export FIRECRAWL_CLOUD=off
 
 **Office files** come back as Markdown too: DOCX, PPTX, XLSX, XLSB, DOC, PPT, XLS, ODT, ODS, ODP, RTF and EPUB. For these and for PDFs it doesn't matter what type the site gives them. AI agents can also read files on this machine, through `fcb mcp`. A document may unpack to 128 MiB and become 32 MiB of Markdown. Beyond that it is cut short with a warning, or refused. So is one that is damaged or needs a password. fcb converts as many at once as the machine has cores, and the others wait their turn within their `--timeout`.
 
-**Crawls** follow links from the first page, below its path unless you say `--entire-domain`, and read the sitemap. `--concurrency` (8, at most 64) pages are fetched side by side. `--include` and `--exclude` are regular expressions for the path, can be repeated, and need no `^` to match in the middle. Look-around and back-references (`(?=x)`, `\1`) aren't supported. The first page is always read. Links that end in `.pdf`, `.docx`, `.zip` and other endings of files are not followed, as in Local. Scrape those by their address. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses, and lists the pages that failed. Without it, you get one JSON document with every page.
+**Crawls** follow links from the first page, below its path unless you say `--entire-domain`, and read the site's sitemaps, unless you say `--no-sitemap`. `--concurrency` (8, at most 64) pages are fetched side by side. `--include` and `--exclude` are regular expressions for the path, can be repeated, and need no `^` to match in the middle. Look-around and back-references (`(?=x)`, `\1`) aren't supported. The first page is always read. Links that end in `.pdf`, `.docx`, `.zip` and other endings of files are not followed, as in Local. Scrape those by their address. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses, and lists the pages that failed. Without it, you get one JSON document with every page.
 
 **A site's own pace.** robots.txt is obeyed unless you pass `--ignore-robots`. If it asks for a pause between pages, fcb keeps it, fetches one page at a time and says so. `--delay SECONDS` sets another pause.
 
-`map` lists subdomains too. The [Public Suffix List](https://publicsuffix.org/) decides where a site ends, as in Local: `docs.example.co.uk` belongs to `example.co.uk`, but `someone.github.io` and `another.github.io` are separate sites.
+A site that answers 429 or 503 with a `Retry-After` gets its pause as well: `crawl` and `map` fetch nothing from it until the time is over, say so, and then ask for the same page again. All pauses of a crawl together come to 30 seconds at most. If the site wants more than that, its pages are errors, and after three such answers in a row the rest is not even asked for. One page is asked for again five times at most. Single and batch scrapes don't wait.
+
+`map` lists subdomains too, and takes `--include`, `--exclude` and `--no-sitemap` as `crawl` does. `--search TEXT` keeps the addresses that contain it. The [Public Suffix List](https://publicsuffix.org/) decides where a site ends, as in Local: `docs.example.co.uk` belongs to `example.co.uk`, but `someone.github.io` and `another.github.io` are separate sites.
+
+**Large sitemaps.** fcb stops reading sitemaps once they have given a few times as many addresses as `--limit` allows: twice as many for `map`, four times for `crawl`. With `--search`, `--include` or `--exclude`, only the addresses that these keep count, so it looks further: at up to 50 sitemaps and 50,000 addresses in each, for ten seconds more at most. `map` tells you when it stopped there and found fewer links than `--limit`.
 
 ## The API
 
@@ -122,14 +126,15 @@ A retry sends the full address (with its query), the formats and tags you asked 
 - **Markdown from a page is still untrusted.** The links fcb writes lead only to `http`, `https`, `mailto` and `tel` addresses, its images only to `http` and `https`, and neither an address nor brackets in a link's text can end the link early. Text that would read as a heading, a link or an HTML tag is escaped, but emphasis such as `*this*` is not, and pages served as plain text or Markdown come through as written. Sanitize it before you render it.
 - A sitemap on another site, such as a CDN, is read only over https and never from a private address, whoever names it: robots.txt, a redirect or a sitemap index. The pages it lists are crawled only if they are on the site you asked for.
 - **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
-- **`SSL_CERT_FILE`** names a PEM file of certificates to trust instead, on every system. Set it if a proxy on your network signs with a certificate of its own.
+- **`SSL_CERT_FILE`** names a PEM file of certificates to trust instead of the system's, on every system. Set it if a proxy on your network signs with a certificate of its own.
+- **`--ca-file FILE`**, which can be repeated, and **`FCB_CA_FILE`** add certificates to those instead of replacing them, whether they are the system's or come from `SSL_CERT_FILE`. Use them for an authority of your company's own, or for a site that forgets to send its intermediate certificate: name a PEM file with that intermediate. `FCB_CA_FILE` takes several files, with `:` between them, or `;` on Windows. fcb stops if a file is missing or has no certificate in it. **What you add is trusted for every site, and for Firecrawl Cloud**, so add no more than you need. On macOS it can't be combined with `FCB_KEYCHAIN=1`.
 
 ## Limits
 
 - **TLS 1.3 only, unless you pass `--tls12`.** With it, `scrape`, `crawl`, `map`, `serve` and `mcp` read sites that refuse TLS 1.3 over TLS 1.2, with the ciphers that are still considered safe (ECDHE with AES-GCM or ChaCha20). **It is off by default because fcb's TLS 1.2 client is hand-written and has not been audited.** Once it is on, somebody on your network can make any site look as if it refused TLS 1.3, and so have fcb use that client. What goes to Firecrawl Cloud, your API key included, never does. Without the flag, and for anything older than TLS 1.2, the Cloud may help for `scrape` and `serve`.
 - **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
 - **No JavaScript rendering.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
-- **PDFs are read by their layout, which can go wrong.** Tables without drawn lines are the weakest part: cells can end up glued together or in the wrong column. Formulas come out line by line, not as LaTeX. Some headings are missed, and some lines become headings that aren't. A small index can land on the wrong line, and tall bars and flat braces are missing. Letters and signs that fcb doesn't know are left out, with a warning from three on a page. When other pages have text, a page whose words are drawn as lines is left out without one. Page headers and footers can stay in when the page numbers restart or skip. Raised cents stay raised (`$3.²⁹`) when the point is as large as the price, because they could be a footnote.
+- **PDFs are read by their layout, which can go wrong.** Tables without drawn lines are the weakest part: cells can end up glued together or in the wrong column. Formulas come out line by line, not as LaTeX. Some headings are missed, and some lines become headings that aren't. A small index can land on the wrong line, and tall bars and flat braces are missing. Letters and signs that fcb doesn't know are left out, with a warning from three on a page. A page whose words are drawn as lines or kept as small pictures is left out, also with a warning. A few such words, as in a logo or a title, go missing without one, and so do those on a page with much other text. Page headers and footers can stay in when the page numbers restart or skip. Raised cents stay raised (`$3.²⁹`) when the point is as large as the price, because they could be a footnote.
 - **A document made to be slow can hold a core until its `--timeout`.** Other documents wait meanwhile, but pages don't.
 - **Old and locked Office files are refused:** Word before 6, PowerPoint before 97, Excel before 5, and anything that needs a password. In PPT files numbered lists come out as bullets.
 - **Charsets come from what the page declares:** a byte-order mark, the `Content-Type` header, or a `<meta>` tag near the top, as in browsers. A page that declares nothing is read as UTF-8, with no guessing. `fcb file` reads UTF-8 only.
@@ -174,11 +179,12 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 |---|---|
 | `main.blood`, `args.blood` | The commands and their flags, and `crawl --out` files |
 | `fetch.blood` | Request headers, redirects, gzip, certificate roots, the metadata-address guard |
+| `roots_extra.blood` | The certificates that `--ca-file` and `FCB_CA_FILE` add |
 | `scrape.blood` | One page: fetch, block detection, Cloud fallback |
 | `tree.blood`, `rules.blood`, `clean.blood`, `select.blood` | A page as a tree, what counts as page furniture, the cleaned HTML, CSS selectors |
 | `html.blood`, `markdown.blood`, `tables.blood`, `code.blood`, `formula.blood`, `escape.blood`, `links.blood`, `edges.blood` | The tree as Markdown |
 | `head.blood` | Metadata |
-| `crawl.blood` | Runs the crawls and maps that `pkg/api` plans |
+| `crawl.blood`, `pause.blood` | Runs the crawls and maps that `pkg/api` plans. What a site's `Retry-After` asks for |
 | `serve.blood` | The server |
 | `cloud.blood`, `private.blood`, `login.blood` | Firecrawl Cloud, what must not go there, and signing in |
 | `mcp_host.blood` | `fcb mcp` and `fcb init`: what the MCP package needs from the program |
@@ -190,5 +196,5 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 | `pkg/pdf` | PDFs to Markdown. `pkg/pdftool` has its fuzzer, and `tools/mktables.py` there generates `tables.blood` |
 | `pkg/office` | Office files to Markdown. `pkg/officetool` has its fuzzer |
 | `pkg/charset` | Text from bytes in any charset a page declares, with the WHATWG tables, generated by `tools/mkcharsets.py` |
-| `tests/` | Sites, addresses and callers that misbehave, on loopback: `python3 tests/crawl_hostile.py ./fcb`. `fuzz.py` makes up broken pages, API requests and MCP messages |
+| `tests/` | Sites, addresses and callers that misbehave, on loopback: `python3 tests/crawl_hostile.py ./fcb`. `ca_file.py` is about certificates. `fuzz.py` makes up broken pages, API requests and MCP messages |
 | `*_tests.blood` | Unit tests |

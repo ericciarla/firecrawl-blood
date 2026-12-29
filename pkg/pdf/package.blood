@@ -1,7 +1,7 @@
 /// Reads PDF files: bytes in, Markdown and metadata out.
 Package {
     name: "fcb.pdf"
-    version: "0.4.0"
+    version: "0.4.1"
     deps: [Dep { name: "fcb.doc", source: .Path { path: "../doc" }, caps: [] }]
     caps: []
 }

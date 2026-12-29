@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.1
+
+Crawls and maps cope better with large and busy sites, and fcb can trust certificates of your own next to the system's. Three pull requests by [@popisec22](https://github.com/popisec22) are behind most of this: [#15](https://github.com/kllymx/firecrawl-blood/pull/15), [#16](https://github.com/kllymx/firecrawl-blood/pull/16) and [#17](https://github.com/kllymx/firecrawl-blood/pull/17). Thank you!
+
+**Added**
+
+- `--ca-file` and `FCB_CA_FILE` add certificates to the system's, such as a company's own authority, or the intermediate one that a site forgets to send. `SSL_CERT_FILE` still replaces them. ([#15](https://github.com/kllymx/firecrawl-blood/pull/15) by [@popisec22](https://github.com/popisec22))
+- `crawl` and `map` wait when a site answers 429 or 503 with a `Retry-After`, say so, and then ask again. It is one pause for the whole crawl, and all of them come to 30 seconds at most. On a test site that allows 50 requests a second, a crawl now gets all 201 pages. It got 50. (based on [#16](https://github.com/kllymx/firecrawl-blood/pull/16) by [@popisec22](https://github.com/popisec22))
+- `--no-sitemap` crawls and maps without the site's sitemaps. (based on [#17](https://github.com/kllymx/firecrawl-blood/pull/17) by [@popisec22](https://github.com/popisec22))
+
+**Fixed**
+
+- `map --search`, and `--include` and `--exclude` for `crawl` and `map`, find what stands further down in large sitemaps. Addresses that they drop used up the limit before. The [guide](GUIDE.md#use) has the bounds. (based on [#17](https://github.com/kllymx/firecrawl-blood/pull/17) by [@popisec22](https://github.com/popisec22))
+- The home page no longer comes back twice when a sitemap or a link leaves out its final `/`.
+- A rule in robots.txt with a no-break space before its colon counts. (based on [#17](https://github.com/kllymx/firecrawl-blood/pull/17) by [@popisec22](https://github.com/popisec22))
+- `map` with `--include` or `--exclude` no longer warns that they do nothing there. They already filtered its addresses in 0.4.0, and `fcb help` now says so.
+- A PDF page whose words are drawn as lines gets a warning that names it, and one whose words are kept as small pictures counts as a picture without text. When other pages had text, both were left out without a word. The words are still missing, because fcb has no OCR. A PDF with nothing but such pages goes to Firecrawl Cloud when that is on, as a scan does.
+- CI builds Linux files that start on glibc 2.34, as the README promises, and checks that they do. The x86-64 files of 0.3.1 to 0.3.3 need 2.36. Those of 0.4.0 don't.
+
 ## 0.4.0
 
 fcb now does most of what Firecrawl Local does: the whole local part of the Firecrawl v2 API, tools for AI agents, and the commands that run on Firecrawl Cloud. The [guide](GUIDE.md) describes all of it.
@@ -35,7 +54,7 @@ fcb now does most of what Firecrawl Local does: the whole local part of the Fire
 - Failed scrapes answer with Firecrawl Local's codes: 403 for a refused address, 408 for a timeout, 415 for a type fcb can't read. They were all 502.
 - A second URL for `crawl` or `map` is an error, and a flag that does nothing for a command gets a warning.
 - Nothing goes to Firecrawl Cloud that names an address on your machine or network, wherever in the request it stands. fcb also refuses to send what it can't check, such as a body that isn't UTF-8.
-- The binary has grown from 3.4 to 8.7 MB on macOS and from 3.7 to 9.5 MB on Linux. HTML pages take about 4% more CPU each than in 0.3.3 ([numbers](BENCHMARKS.md#040-next-to-033)).
+- The binary has grown from 3.4 to 8.7 MB on macOS and from 3.7 to 9.6 MB on Linux. HTML pages take about 4% more CPU each than in 0.3.3 ([numbers](BENCHMARKS.md#040-next-to-033)).
 
 ## 0.3.3
 

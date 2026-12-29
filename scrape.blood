@@ -9,6 +9,8 @@ pub struct Landing {
     /// The links of the page, when they were asked for.
     pub links: Vec<str> = []
     pub title: str = ""
+    /// How long the site asks to be left alone, in ms; 0 when it does not.
+    pub pause_ms: u64 = 0
 }
 
 /// Signs that a short page is a bot check or a refusal, not content (Local's list).
@@ -164,18 +166,20 @@ priv fn failed(code: str, error: str) -> Landing { Landing { got: .Failed(api.Fa
 /// the caller's headers are for this site.
 pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bool, named: bool) -> Landing needs { Converter, Web } {
     let away = !named
-    let l = scrape_from(url, spec, follow, want_links, mut away)
+    let pause: u64 = 0
+    let l = scrape_from(url, spec, follow, want_links, mut away, mut pause)
+    l.pause_ms = pause
     let kept: Vec<str> = [name.clone() for (name, _) in spec.headers if away && api.is_private_header(name)]
     if kept.len() == 0 { return l }
-    let Landing { got, links, title, moved } = move l
+    let Landing { got, links, title, moved, .. } = move l
     let told = match move got {
         .Page(p) => { p.warnings.push("These headers were not sent to this page, because it is on another site than the one you gave them for: ${std.text.join(kept, ", ")}."); api.Scraped.Page(p) }
         other => other,
     }
-    Landing { got: told, links, title, moved }
+    Landing { got: told, links, title, moved, pause_ms: pause }
 }
 
-priv fn scrape_from(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bool, mut away: bool) -> Landing needs { Converter, Web } {
+priv fn scrape_from(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bool, mut away: bool, mut pause: u64) -> Landing needs { Converter, Web } {
     let how = conversion_of(spec, want_links) catch { b => return Landing { got: .Failed(selector_fault(b)) } }
     let deadline = deadline_in(spec.timeout_ms)
     let at = url.clone()
@@ -184,6 +188,7 @@ priv fn scrape_from(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bo
         let r = fetch_page(at, ms_until(deadline), follow, spec.headers, mut away) catch { e => { let f = fault_of(e); return Landing { got: .Failed(f) } } }
         if r.url.len() > 0 { at = r.url.clone() }
         let status = r.status
+        pause = pause_asked(r)
         if !follow && status >= 300 && status < 400 {
             if r.header("Location") is .Some(to) {
                 let next = std.url.resolve(at, to) catch { std.Malformed { .. } => return failed("FETCH_FAILED", "The site redirects to something that is not a URL.") }
@@ -225,7 +230,7 @@ priv fn scrape_from(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bo
 /// The page with the bytes it was made from, as the API's rawBase64.
 priv fn with_file(move l: Landing, move file: str) -> Landing {
     if file.len() == 0 { return l }
-    let Landing { got, links, title, moved } = move l
+    let Landing { got, links, title, moved, .. } = move l
     let with = match move got {
         .Page(p) => { p.extra.text("rawBase64", file); api.Scraped.Page(p) }
         other => other,

@@ -84,6 +84,41 @@ def gz():
 def accept():
     s = Site(lambda p: (404, {}, "no") if "markdown" in s.accept else {"/": "<main><p>hello</p><a href='/a'>a</a></main>", "/a": "<p>more</p>"}.get(p)); a, b, c = run("scrape", s.url + "/", "--markdown"), crawl(s), run("map", s.url + "/")
     check("a site that answers 404 to anyone who takes markdown is scraped, crawled and mapped", "hello" in a.stdout and '"total":2' in b.stdout and "/a" in c.stdout, (a.stdout, b.stdout, c.stdout))
+def limited(per_second, after, n=200):
+    came, gate = [], threading.Lock()
+    def pages(p):
+        if p in ("/robots.txt", "/sitemap.xml"): return None
+        with gate:
+            now = time.time(); came[:] = [t for t in came if now - t < 1]
+            if len(came) >= per_second: return 429, {"Retry-After": after}, "slow down"
+            came.append(now)
+        return links(*[f"/p{i}" for i in range(n)]) if p == "/" else "<p>x</p>"
+    return Site(pages)
+def pauses():
+    s = limited(50, "1"); t = time.time(); r = crawl(s, "--limit", "500"); j = json.loads(r.stdout)
+    check("a site that allows 50 requests a second is crawled whole", j["total"] == 201 and j["errors"] == [] and len(s.log) < 300, (j["total"], j["errors"][:2], len(s.log), time.time() - t))
+    check("each pause is said once, when it starts", 1 <= r.stderr.count("The site asks for a pause, so nothing is fetched for 1 s.") <= 8, r.stderr)
+    s = limited(1, "3600"); t = time.time(); r = crawl(s, "--limit", "500"); j = json.loads(r.stdout)
+    check("a pause that is too long ends the crawl instead of asking for every page", j["total"] == 1 and len(j["errors"]) == 200 and len(s.log) < 25 and time.time() - t < 10 and "longer pause" in r.stderr, (j["total"], len(j["errors"]), len(s.log), r.stderr))
+    s = limited(0, "0"); t = time.time(); r = crawl(s, timeout=60); j = json.loads(r.stdout)
+    check("a site that is never ready is given up", r.returncode == 0 and len(j["errors"]) == 1 and len(s.log) < 12, (r.returncode, r.stdout[:200], len(s.log)))
+def put_off():
+    asked = []
+    def pages(p):
+        asked.append(p)
+        if asked.count(p) == 1: return 503, {"Retry-After": "1"}, ""
+        return {"/robots.txt": "Disallow: /no", "/sitemap.xml": f"<urlset><url><loc>{s.url}/only-here</loc></url><url><loc>{s.url}/no</loc></url></urlset>", "/": "<p>x</p>", "/only-here": "<p>y</p>"}.get(p)
+    s = Site(pages); r = crawl(s); j = json.loads(r.stdout); check("robots.txt and sitemaps are asked for again after a pause", j["total"] == 2 and j["robotsBlocked"] == [s.url + "/no"], (s.log, r.stdout[:300]))
+    asked.clear(); r = run("map", s.url + "/"); check("map waits too, and says so", "/only-here" in r.stdout and "asks for a pause" in r.stderr, (r.stdout, r.stderr))
+def big_sitemap():
+    def pages(p):
+        if p == "/sitemap.xml": return "<sitemapindex>" + "".join(f"<sitemap><loc>{s.url}/s{i}.xml</loc></sitemap>" for i in range(60)) + "</sitemapindex>"
+        if p.endswith(".xml"): return "<urlset>" + "".join(f"<url><loc>{s.url}/{'guide' if i == 7 else 'page'}/{p[2:-4]}/{i}</loc></url>" for i in range(100)) + "</urlset>"
+        return "<p>x</p>"
+    s = Site(pages); count = lambda *a: (s.log.clear(), len(json.loads(run("map", s.url + "/", *a).stdout)["links"]), len([p for p in s.log if p.endswith(".xml")]))[1:]
+    plain, search, only, none = count("--limit", "20"), count("--limit", "20", "--search", "GUIDE"), count("--limit", "20", "--include", "^/guide/"), count("--no-sitemap")
+    check("a search or a filter finds what is far down in the sitemaps, and a plain map reads no more than before", (plain, search, only, none) == ((20, 2), (20, 41), (20, 41), (1, 0)), (plain, search, only, none))
+    s.log.clear(); crawl(s, "--no-sitemap"); check("--no-sitemap reads none in a crawl", s.log == ["/robots.txt", "/"], s.log)
 def charsets():
     ja = "<title>阿部 寛</title><main><p>日本語のページ</p></main>"; kinds = {"/header": ("text/html; charset=Shift_JIS", ja.encode("cp932")), "/meta": ("text/html", b"<meta charset=euc-jp>" + ja.encode("euc-jp")), "/bom": ("text/html", ja.encode("utf-16")), "/utf8": ("text/html", ja.encode())}
     s = Site({p: (200, {"Content-Type": t}, b) for p, (t, b) in kinds.items()} | {"/": links(*kinds)}); r = {p: run("scrape", s.url + p).stdout for p in kinds}; c = crawl(s).stdout
@@ -110,7 +145,7 @@ def fuzz():
     check("150 damaged sites: no crash, no hang", not bad, bad[:2])
 
 if __name__ == "__main__":
-    jobs = [lambda a=a: robots(*a) for a in ROBOTS] + [start_page, big_robots, chain, bare, flags, sitemap, neighbours, numbers, gz, accept, charsets, fuzz]
+    jobs = [lambda a=a: robots(*a) for a in ROBOTS] + [start_page, big_robots, chain, bare, flags, sitemap, neighbours, numbers, gz, accept, pauses, put_off, big_sitemap, charsets, fuzz]
     with concurrent.futures.ThreadPoolExecutor(8) as ex:
         for f in [ex.submit(j) for j in jobs]:
             try: f.result()

@@ -149,8 +149,10 @@ pub fn Scope.allows(s: Scope, u: str) -> bool {
     s.chosen(u, p.path)
 }
 
+pub fn Scope.has_patterns(s: Scope) -> bool { s.includes.len() > 0 || s.excludes.len() > 0 }
+
 priv fn Scope.chosen(s: Scope, url: str, path: str) -> bool {
-    if s.includes.len() == 0 && s.excludes.len() == 0 { return true }
+    if !s.has_patterns() { return true }
     let text = if s.full_url { url.clone() } else { path.clone() }
     !any_match(s.excludes, text) && (s.includes.len() == 0 || any_match(s.includes, text))
 }

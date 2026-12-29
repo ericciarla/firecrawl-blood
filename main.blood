@@ -8,9 +8,10 @@ usage:
                   [--include-tags TAGS] [--exclude-tags TAGS] [--header 'Name: value']...
                   [--timeout MS] [--concurrency 16]
   fcb crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--include REGEX]...
-                  [--exclude REGEX]... [--delay SECONDS] [--concurrency N] [--out DIR]
-                  [--ignore-robots] and the page options of scrape
-  fcb map <url>   [--limit N] [--search TEXT] [--entire-domain] [--ignore-robots]
+                  [--exclude REGEX]... [--no-sitemap] [--delay SECONDS] [--concurrency N]
+                  [--out DIR] [--ignore-robots] and the page options of scrape
+  fcb map <url>   [--limit N] [--search TEXT] [--entire-domain] [--include REGEX]...
+                  [--exclude REGEX]... [--no-sitemap] [--ignore-robots]
   fcb serve       [--host 127.0.0.1] [--port 3002] [--token TOKEN] [--allow-private]
                   [--allowed-host NAME]...
                   the Firecrawl v2 API, for its SDKs
@@ -33,6 +34,9 @@ serve does not unless --allow-private is. --user-agent TEXT replaces fcb's own.
 
 --tls12 makes these five read sites without TLS 1.3 over TLS 1.2. It is off by default, because
 that client is hand-written and has not been audited.
+
+--ca-file FILE (repeatable; also FCB_CA_FILE=a.pem:b.pem, with ; instead of : on Windows) adds
+certificate authorities to the trusted ones, for servers that send an incomplete chain.
 
 Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs with a password) are retried
 through Firecrawl cloud, as Firecrawl Local does. So are scans, PDFs without text on any page.
@@ -118,7 +122,7 @@ priv fn cmd_scrape(a: Args) -> u8 needs { Converter, Web, Uplink, http.HostLooku
     if failed { 1 } else { 0 }
 }
 
-priv fn cmd_map(a: Args) -> u8 needs { Converter, Web, http.HostLookup, std.sys.Stdio, std.sys.Random } {
+priv fn cmd_map(a: Args) -> u8 needs { Converter, Web, http.HostLookup, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let o = a.site_options()
     o.text("url", a.targets[0])
     match move call_of(api_config(), "/v2/map", o) {
@@ -257,13 +261,18 @@ priv fn with_environment(mut a: Args) needs { std.sys.Env } {
     if !a.allow_private { a.allow_private = !one_of(["", "0", "f", "false", "n", "no", "off"][..], std.text.lower(env_or("FIRECRAWL_LOCAL_ALLOW_PRIVATE", ""))) }
 }
 
-priv fn run(a: Args) -> u8 needs { Converter, Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
-    if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return 0 }
-    if a.help || a.cmd == "help" { say(HELP); return 0 }
-    if a.bad.len() > 0 { std.sys.Stdio.eprintln(a.bad); say(HELP); return 2 }
+/// Version, help and bad arguments are answered before any CA file or network setup.
+priv fn early_exit(a: Args) -> Option<u8> needs { std.sys.Stdio } {
+    if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return .Some(0) }
+    if a.help || a.cmd == "help" { say(HELP); return .Some(0) }
+    if a.bad.len() > 0 { std.sys.Stdio.eprintln(a.bad); say(HELP); return .Some(2) }
     let (least, most) = targets_of(a.cmd)
-    if a.cmd.len() == 0 || a.targets.len() < least { say(HELP); return 2 }
-    if a.targets.len() > most { std.sys.Stdio.eprintln("${a.cmd}: '${a.targets[most]}' is one too many"); return 2 }
+    if a.cmd.len() == 0 || a.targets.len() < least { say(HELP); return .Some(2) }
+    if a.targets.len() > most { std.sys.Stdio.eprintln("${a.cmd}: '${a.targets[most]}' is one too many"); return .Some(2) }
+    .None
+}
+
+priv fn run(a: Args) -> u8 needs { Converter, Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     if a.browser == "always" { std.sys.Stdio.eprintln("warning: --browser always: fcb does not run a browser") }
     for f in a.idle_flags() { std.sys.Stdio.eprintln("warning: $f does nothing for fcb ${a.cmd}") }
     if a.cmd == "scrape" { return cmd_scrape(a) }
@@ -293,6 +302,7 @@ pub fn main() -> u8 {
         if argv.len() > 0 && argv[0] == "init" { return cmd_init(argv) }
         let a = parse_args(argv)
         with_environment(mut a)
+        if early_exit(a) is .Some(code) { return code }
         let open = if a.cmd == "serve" { a.allow_private } else { !a.public_only }
         let cfg = http.ClientReactorConfig.default()
             .with_allow_http(true)
@@ -300,13 +310,25 @@ pub fn main() -> u8 {
             .with_max_idle_per_host(64)
         let own_roots = env_or("SSL_CERT_FILE", "")
         let built_in = std.os.target() is .MacOs && own_roots.len() == 0 && env_or("FCB_KEYCHAIN", "") != "1"
+        let ca_paths = a.ca_files.clone()
+        for p in split_ca_list(env_or("FCB_CA_FILE", "")) { ca_paths.push(p.clone()) }
+        let extra = load_extra_ca(ca_paths) catch {
+            CaError { detail } => {
+                std.sys.Stdio.eprintln(detail)
+                return 2
+            }
+        }
+        if keychain_conflict(std.os.target() is .MacOs, env_or("FCB_KEYCHAIN", "") == "1", extra.len()) {
+            std.sys.Stdio.eprintln("FCB_KEYCHAIN=1 uses only the Keychain and cannot be combined with --ca-file or FCB_CA_FILE")
+            return 2
+        }
         let login = login_path()
         provide { GlibcHeap } { let _ = keep_less() }
         try {
             provide { std.tasks.PoolTasks } {
-                provide { GlibcHeap, InTurn(std.tasks.Tasks.width()), http.DnsLookup, Guarded, RootsIn(own_roots), http.Client.Reactor(cfg), Direct, Tls12Sites(open), OrOlder(a.tls12), Patient } {
+                provide { GlibcHeap, InTurn(std.tasks.Tasks.width()), http.DnsLookup, Guarded, RootsIn(own_roots), ExtraRoots(extra), http.Client.Reactor(cfg), Direct, Tls12Sites(open), OrOlder(a.tls12), Patient } {
                     if !built_in { return provide { ToCloud(login, !open) } { run_as(a) } }
-                    provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter, OlderOrOuter(open), OrOlder(a.tls12), Patient, ToCloud(login, !open) } { run_as(a) }
+                    provide { BuiltInRoots, ExtraRoots(extra), http.Client.Reactor(cfg), OrOuter, OlderOrOuter(open), OrOlder(a.tls12), Patient, ToCloud(login, !open) } { run_as(a) }
                 }
             }
         } catch {

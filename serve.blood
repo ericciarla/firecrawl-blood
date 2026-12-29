@@ -71,7 +71,8 @@ priv fn Desk.errands(d: Desk) needs { Converter, Web, http.HostLookup, std.sys.C
         let e = d.work.recv() catch { std.sync.ChannelClosed { .. } => break }
         let found = d.jobs.with { mut j => j.page_spec(e.job) }
         let .Some(spec) = found else { continue }
-        let (landed, page) = run_task(e.task, spec, false)
+        let (landed, page, pause) = run_task(e.task, spec, false)
+        if pause > 0 && d.jobs.with({ mut j => j.put_off(e.job, e.task, pause, wall_ms()) }) { d.pump(e.job); continue }
         let json = match page {
             .Some(l) => document_json(e.task.url, spec, l.got),
             .None => "",
@@ -82,7 +83,7 @@ priv fn Desk.errands(d: Desk) needs { Converter, Web, http.HostLookup, std.sys.C
     }
 }
 
-/// Wakes jobs when their crawl delay is over. The threads for errands start with the first job.
+/// Wakes jobs when their crawl delay or a pause is over. The threads for errands start with the first job.
 pub fn Desk.keep_time(d: Desk) needs { Converter, Web, http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
     let first = d.later.recv() catch { std.sync.ChannelClosed { .. } => return }
     let due: Vec<Later> = [first]
@@ -140,7 +141,7 @@ priv fn Desk.run(d: Desk, move call: api.Call, path: str) -> api.Reply needs { C
         .Reply(reply) => reply,
         .Scrape { url, spec } => api.scrape_reply(url, spec, scrape_page(url, spec, d.cloud)),
         .Map { crawl, search, warnings } => {
-            let links = run_map(move crawl, search, mut warnings)
+            let links = provide { std.sys.Stdio.Null } { run_map(move crawl, search, mut warnings) }
             api.map_reply(links, warnings)
         }
         .Job(call) => {

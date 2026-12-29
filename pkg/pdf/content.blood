@@ -85,6 +85,8 @@ priv struct Page {
     /// The last shapes that were filled, and which of them comes next.
     drawn: Vec<Rule> = []
     next: u64 = 0
+    /// What looks like words among the shapes.
+    hand: Hand = Hand {}
     /// Whether anything on the page shows, or may show: this is what a page without text is asked for.
     painted: bool = false
     /// Whether what it draws cannot be unpacked.
@@ -240,6 +242,9 @@ priv struct Path {
     clips: bool = false
     /// What the path reaches over, on the page.
     reach: Rule = NOWHERE
+    /// The piece being built, and those before it.
+    piece: Shape = NO_SHAPE
+    shapes: Vec<Shape> = []
     x: f64 = 0.0
     y: f64 = 0.0
     start_x: f64 = 0.0
@@ -247,10 +252,13 @@ priv struct Path {
 }
 
 priv const NOWHERE: Rule = Rule { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9, thick: 0.0 }
+priv const NO_SHAPE: Shape = Shape { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9, steps: 0 }
 
 @inline priv fn stretch_to(mut path: Path, x: f64, y: f64) {
     let r = path.reach
     path.reach = Rule { x0: f32_min(r.x0, x.to_f32()), y0: f32_min(r.y0, y.to_f32()), x1: f32_max(r.x1, x.to_f32()), y1: f32_max(r.y1, y.to_f32()), thick: 0.0 }
+    let q = path.piece
+    path.piece = Shape { x0: f32_min(q.x0, x.to_f32()), y0: f32_min(q.y0, y.to_f32()), x1: f32_max(q.x1, x.to_f32()), y1: f32_max(q.y1, y.to_f32()), steps: q.steps }
 }
 
 priv const MAX_OPERANDS: u64 = 48
@@ -571,6 +579,7 @@ priv fn add_rectangle(mut path: Path, m: Matrix, x0: f64, y0: f64, x1: f64, y1: 
     path.start_y = y0
     stretch_to(mut path, px(m, x0, y0), py(m, x0, y0))
     stretch_to(mut path, px(m, x1, y1), py(m, x1, y1))
+    path.piece.steps = 1
     if length(m.b, m.c) > 0.001 && length(m.a, m.d) > 0.001 { return }
     if path.boxes.len() < 20_000 { path.boxes.push(box_of(px(m, x0, y0), py(m, x0, y0), px(m, x1, y1), py(m, x1, y1))) }
 }
@@ -583,6 +592,7 @@ priv fn line_to(mut path: Path, m: Matrix, x: f64, y: f64) {
     let by = py(m, x, y)
     path.x = x
     path.y = y
+    path.piece.steps = path.piece.steps.saturating_add(1)
     let w = if ax < bx { bx - ax } else { ax - bx }
     let h = if ay < by { by - ay } else { ay - by }
     if (w < 0.7 || h < 0.7) && w + h > 0.5 && path.pieces.len() < 20_000 {
@@ -596,6 +606,7 @@ priv fn curve_to(mut path: Path, m: Matrix, args: Vec<Obj>, i: u64) {
     path.x = arg(args, i)
     path.y = arg(args, i + 1)
     path.curved = true
+    path.piece.steps = path.piece.steps.saturating_add(1)
     for j in 0..i / 2 { let x = arg(args, 2 * j); let y = arg(args, 2 * j + 1); stretch_to(mut path, px(m, x, y), py(m, x, y)) }
     stretch_to(mut path, px(m, path.x, path.y), py(m, path.x, path.y))
 }
@@ -604,6 +615,8 @@ priv fn curve_to(mut path: Path, m: Matrix, args: Vec<Obj>, i: u64) {
 priv fn finish_piece(mut path: Path) {
     let first = path.first.to_u64()
     path.first = path.pieces.len().to_u32()
+    if path.piece.steps > 0 && path.shapes.len() < 20_000 { path.shapes.push(path.piece) }
+    path.piece = NO_SHAPE
     if path.curved {
         path.curves = path.curves.saturating_add(1)
         path.curved = false
@@ -680,6 +693,10 @@ priv fn finish_path(mut r: Reader, mut page: Page, mut path: Path, s: State, fil
             if page.drawn.len() < 16 { page.drawn.push(drawn) } else { page.drawn[page.next] = drawn; page.next = (page.next + 1) % 16 }
         }
     }
+    if !skip && (filled && !s.clear_fill || stroked && !s.clear_stroke) {
+        for q in path.shapes { if seen_part(s, Rule { x0: q.x0, y0: q.y0, x1: q.x1, y1: q.y1, thick: 0.0 }) is .Some(_) { draw_shape(mut page.hand, q) } }
+    }
+    path.shapes.clear()
     path.reach = NOWHERE
     path.odd = false
     path.curves = 0

@@ -1,0 +1,166 @@
+/// Extra certificate authorities, added to the ones the system (or macOS build) already trusts.
+/// They never replace them: an incomplete chain from a server (an intermediate it forgot to send)
+/// is the use case, so the extra file may hold intermediates as well as roots.
+namespace fcb
+
+pub struct CaError { pub detail: str }
+
+/// Reads and checks PEM bundles: each file must hold at least one certificate `pkg/tls` accepts.
+pub fn load_extra_ca(paths: Vec<str>) -> std.bytes.Bytes needs { std.sys.Fs } fails { CaError } {
+    let all = std.bytes.Bytes.new()
+    for p in paths {
+        let raw = std.sys.Fs.read(p) catch { e => fail CaError { detail: "cannot read CA file $p: ${std.text.show(e)}" } }
+        let store = tls.TrustStore.from_pem(raw.view_of()) catch { _ => fail CaError { detail: "CA file $p is not a valid PEM certificate bundle" } }
+        if store.len() == 0 { fail CaError { detail: "CA file $p holds no usable certificate" } }
+        all.push_bytes(raw.view_of())
+        all.push_str("\n")
+    }
+    all
+}
+
+/// Decodes every `-----BEGIN CERTIFICATE-----` block of a PEM bundle into DER, with the same
+/// line rules as `TrustStore.from_pem`: a boundary must be a whole line (trailing blanks allowed),
+/// not a substring in a comment or an indented line, and any other block label (PRIVATE KEY and
+/// the like) is skipped whole, including any boundary-looking text inside it. `load_extra_ca`
+/// has already verified the bundle, so malformed blocks here are skipped rather than trusted.
+pub fn extra_ca_ders(pem: std.bytes.Bytes) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let raw = pem.view_of()
+    let begin_pfx = std.bytes.of_str("-----BEGIN ")
+    let end_pfx = std.bytes.of_str("-----END ")
+    let dashes = std.bytes.of_str("-----")
+    let cert_label = std.bytes.of_str("CERTIFICATE")
+    let at: u64 = 0
+    while at < raw.len {
+        let eol = std.bytes.find_byte2(raw, at, raw.len, 0x0a, 0x0d)
+        let to = eol
+        while to > at && (raw[to - 1] == 0x20 || raw[to - 1] == 0x09) { to -= 1 }
+        let next = if eol < raw.len { eol + 1 } else { eol }
+        let ll = to - at
+        let is_begin = ll >= begin_pfx.len() + dashes.len()
+            && std.bytes.eq(raw[at..(at + begin_pfx.len())], begin_pfx.view_of())
+            && std.bytes.eq(raw[(to - dashes.len())..to], dashes.view_of())
+        if is_begin {
+            let label = raw[(at + begin_pfx.len())..(to - dashes.len())]
+            let is_cert = std.bytes.eq(label, cert_label.view_of())
+            let b64 = std.bytes.Bytes.new()
+            let p: u64 = next
+            let closed = false
+            while p < raw.len {
+                let e2 = std.bytes.find_byte2(raw, p, raw.len, 0x0a, 0x0d)
+                let t2 = e2
+                while t2 > p && (raw[t2 - 1] == 0x20 || raw[t2 - 1] == 0x09) { t2 -= 1 }
+                let n2 = if e2 < raw.len { e2 + 1 } else { e2 }
+                let l2 = t2 - p
+                let is_end = l2 >= end_pfx.len() + dashes.len()
+                    && std.bytes.eq(raw[p..(p + end_pfx.len())], end_pfx.view_of())
+                    && std.bytes.eq(raw[(t2 - dashes.len())..t2], dashes.view_of())
+                if is_end {
+                    let end_label = raw[(p + end_pfx.len())..(t2 - dashes.len())]
+                    closed = std.bytes.eq(end_label, label)
+                    p = n2
+                    break
+                }
+                if is_cert {
+                    // Same as pem_block: text to the first blank, then the bytes without blanks.
+                    let ws = std.bytes.find_byte2(raw, p, t2, 0x20, 0x09)
+                    if ws == t2 {
+                        b64.push_bytes(raw[p..t2])
+                    } else {
+                        b64.push_bytes(raw[p..ws])
+                        for i in (ws + 1)..t2 {
+                            if raw[i] != 0x20 && raw[i] != 0x09 { b64.push_byte(raw[i]) }
+                        }
+                    }
+                }
+                p = n2
+            }
+            if is_cert && closed && b64.len() > 0 {
+                let der = std.enc.base64_decode_vec(b64.view_of(), std.enc.Base64.Standard) catch { std.Malformed { .. } => Vec.new<u8>() }
+                if der.len() > 0 { out.push(der) }
+            }
+            at = p
+            continue
+        }
+        at = next
+    }
+    out
+}
+
+/// Whether FCB_KEYCHAIN=1 with extra CA files must be refused: only macOS uses the Keychain.
+priv fn keychain_conflict(is_mac: bool, keychain: bool, extra_len: u64) -> bool {
+    is_mac && keychain && extra_len > 0
+}
+
+/// Splits a list of paths on `sep`, trimming whitespace and dropping empty entries.
+pub fn split_ca_paths(v: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in v.split(sep) {
+        let t = part.trim()
+        if t.len() > 0 { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Splits `FCB_CA_FILE` with the platform's list separator: `;` on Windows, where `:` is the
+/// drive letter in a path such as `C:\certs\ca.pem`, and `:` everywhere else.
+pub fn split_ca_list_for(v: str, windows: bool) -> Vec<str> {
+    split_ca_paths(v, if windows { ";" } else { ":" })
+}
+
+/// Splits `FCB_CA_FILE` for the host this binary runs on.
+pub fn split_ca_list(v: str) -> Vec<str> {
+    split_ca_list_for(v, std.os.target() is .Windows)
+}
+
+/// Whether `der` is the kind of certificate a system DER store's `ca_only` rule keeps: a
+/// self-issued CA allowed to sign certificates.
+priv fn der_is_self_issued_ca(der: Vec<u8>) -> bool {
+    let cert = tls.Cert.parse_anchor(der.view_of()) catch { tls.CertRejected { .. } => return false }
+    if !cert.ca { return false }
+    let b = der.view_of()
+    let i = cert.issuer.off.to_u64()
+    let il = i + cert.issuer.len.to_u64()
+    let s = cert.subject.off.to_u64()
+    let sl = s + cert.subject.len.to_u64()
+    if il > b.len || sl > b.len { return false }
+    if !std.bytes.eq(b[i..il], b[s..sl]) { return false }
+    match cert.key_usage {
+        .Some(ku) => ku.key_cert_sign,
+        .None => true,
+    }
+}
+
+/// Adds `extra` (PEM) to a root source: appended as PEM to a PEM bundle, or decoded to DER and
+/// appended to a native store (Windows CryptoAPI or the macOS Keychain). A native store's own
+/// certificates are first filtered by its `ca_only` rule, then the extra certificates are added
+/// with `ca_only` off, so an intermediate or self-signed site certificate from `--ca-file` is not
+/// thrown away as a non-self-issued CA. Every `denied` certificate is kept. The Keychain-only
+/// conflict is refused in `main` when configured.
+pub fn add_extra_roots(move base: std.sys.RootSource, extra: std.bytes.Bytes) -> std.sys.RootSource {
+    if extra.len() == 0 { return base }
+    match move base {
+        std.sys.RootSource.Pem { bytes } => {
+            let b = bytes.clone()
+            b.push_str("\n")
+            b.push_bytes(extra.view_of())
+            std.sys.RootSource.Pem { bytes: b }
+        },
+        std.sys.RootSource.Der { certs, ca_only, denied } => {
+            let merged: Vec<Vec<u8>> = []
+            for der in certs {
+                if !ca_only || der_is_self_issued_ca(der) { merged.push(der.clone()) }
+            }
+            for der in move extra_ca_ders(extra) { merged.push(der) }
+            std.sys.RootSource.Der { certs: merged, ca_only: false, denied: denied.clone() }
+        },
+    }
+}
+
+/// The system roots plus `extra` (PEM), whether the system store is PEM or native DER.
+pub layer ExtraRoots(extra: std.bytes.Bytes): std.sys.TlsRoots needs { std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let base = std.sys.TlsRoots.system_roots()?
+        add_extra_roots(move base, extra)
+    }
+}
