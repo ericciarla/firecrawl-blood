@@ -75,6 +75,18 @@ test "the signs of old journal fonts" {
     assert text_in("<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+AdvPi1/Encoding<</Differences[1/H11005/H11002/H11021]>>>>", [], "(\\001\\002\\003)").markdown == "=−<\n"
 }
 
+test "signs that nothing confirms count as missing letters" {
+    let missing = "Some letters on one page are missing, because its fonts do not say what they are."
+    let pi = text_in("<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+MathematicalPi-One/Encoding<</Differences[1/H11001/H9255/H11009]>>>>", [], "(\\001\\002\\003\\002)")
+    assert pi.markdown == "+\n"
+    assert pi.warning == missing
+    // Not the letters that have the codes of these parts of a brace.
+    let brace = text_in("<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+CMEX10/Encoding<</BaseEncoding/WinAnsiEncoding/Differences[122/bracehtipdownleft/bracehtipdownright/bracehtipupleft/bracehtipupright]>>>>", [], "(z{|})")
+    assert brace.markdown == ""
+    assert brace.warning.contains("letters")
+    assert text_in("<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+MSBM10/Encoding<</Differences[1/notsubsetoreql/subsetornoteql/notsubseteql]>>>>", [], "(\\001\\002\\003)").markdown == "⊊⫋⊈\n"
+}
+
 test "the signs of Office's formula font" {
     // Word writes glyph numbers, spaces and zeros for the characters it does not know.
     let map = stream_of("", "1 begincodespacerange <0000> <FFFF> endcodespacerange 4 beginbfchar <0372> <0030> <0BB8> <0020> <0D46> <0D46> <0D4C> <0000> endbfchar 1 beginbfrange <0723> <073C> <D835DC34> endbfrange")

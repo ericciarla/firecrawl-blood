@@ -151,7 +151,8 @@ priv fn char_of_name(name: [u8]) -> u32 {
     0
 }
 
-/// The forms of Arabic letters in Windows' fonts, named by numbers that Adobe's list leaves out. Runs as in the orders of fonts.
+/// The forms of Arabic letters in Windows' fonts, named by numbers that Adobe's list leaves out.
+/// Read by a script from the glyph names and maps of such fonts inside public PDFs. Runs as in the orders of fonts.
 priv const AFII_FORMS: [u64; 69] = [
     0xf52100010000fe82, 0xf52200010000fe84, 0xf52300010000fe86, 0xf52400010000fe88, 0xf52500020000fe8b, 0xf52700010000fe8a, 0xf52800010000fe8e, 0xf52900020000fe91, 0xf52b00010000fe90, 0xf52c00010000fe94, 0xf52d00020000fe97,
     0xf52f00010000fe96, 0xf53000020000fe9b, 0xf53200010000fe9a, 0xf53300020000fe9f, 0xf53500010000fe9e, 0xf53600020000fea3, 0xf53800010000fea2, 0xf53900020000fea7, 0xf53b00010000fea6, 0xf53c00010000feaa, 0xf53d00010000feac,

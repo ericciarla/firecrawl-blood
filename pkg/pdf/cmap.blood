@@ -101,7 +101,7 @@ priv fn read_cmap(d: [u8], mut b: Budget) -> Cmap {
                 } else if v is .Str { .. } { add_text(mut m, codes[0], codes[1], text_of(a, v)) }
                 else if v is .Name { .. } {
                     let c = char_of_name(text_of(a, v))
-                    if c != 0 { m.ranges.push(Range { lo: codes[0], hi: codes[1], to: c }) }
+                    if c != 0 && c != NAMELESS { m.ranges.push(Range { lo: codes[0], hi: codes[1], to: c }) }
                 }
             },
             _ => {},

@@ -1,5 +1,8 @@
 /// The symbol fonts of journals, whose maps to Unicode are missing or wrong: `¼` for `=`, `þ` for
 /// `+`, and nothing at all for `<`. Their glyphs have names, and those can be told apart.
+///
+/// The signs of TeX's fonts, Mathematical Pi and Cambria Math were checked one by one against the
+/// glyphs drawn in public PDFs and the maps in those files.
 namespace fcb.pdf
 
 /// How a font names its glyphs, by the name of the font.
@@ -30,7 +33,7 @@ priv fn naming_of(font: str) -> Naming {
 /// TeX's symbol font by code; its script capitals are plain ones here.
 priv const SIGNS: [u32; 128] = [
     0x2212, 0xb7, 0xd7, 0x2a, 0xf7, 0x22c4, 0xb1, 0x2213, 0x2295, 0x2296, 0x2297, 0x2298, 0x2299, 0x25cb, 0x25e6, 0x2022,
-    0x224d, 0x2261, 0x2286, 0x2287, 0x2264, 0x2265, 0x227c, 0x227d, 0x223c, 0x2248, 0x2282, 0x2283, 0x226a, 0x226b, 0x227a, 0x227b,
+    0x224d, 0x2261, 0x2286, 0x2287, 0x2264, 0x2265, 0x2aaf, 0x2ab0, 0x223c, 0x2248, 0x2282, 0x2283, 0x226a, 0x226b, 0x227a, 0x227b,
     0x2190, 0x2192, 0x2191, 0x2193, 0x2194, 0x2197, 0x2198, 0x2243, 0x21d0, 0x21d2, 0x21d1, 0x21d3, 0x21d4, 0x2196, 0x2199, 0x221d,
     0x2032, 0x221e, 0x2208, 0x220b, 0x25b3, 0x25bd, 0x338, 0x21a6, 0x2200, 0x2203, 0xac, 0x2205, 0x211c, 0x2111, 0x22a4, 0x22a5,
     0x2135, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 0x222a, 0x2229, 0x228e, 0x2227, 0x2228,
@@ -44,24 +47,23 @@ priv const SLANTED: [u32; 48] = [
     0x3b6, 0x3b7, 0x3b8, 0x3b9, 0x3ba, 0x3bb, 0x3bc, 0x3bd, 0x3be, 0x3c0, 0x3c1, 0x3c3, 0x3c4, 0x3c5, 0x3c6, 0x3c7,
     0x3c8, 0x3c9, 0x3b5, 0x3d1, 0x3d6, 0x3f1, 0x3c2, 0x3c6, 0x21bc, 0x21bd, 0x21c0, 0x21c1, 0, 0, 0x25b7, 0x25c1,
 ]
-priv const SLANTED_MARKS: [(u64, u32); 12] = [
-    (58, '.'), (59, ','), (61, '/'), (63, 0x22c6), (64, 0x2202), (91, 0x266d), (92, 0x266e), (93, 0x266f), (96, 0x2113), (123, 0x131), (124, 0x237), (125, 0x2118),
+priv const SLANTED_MARKS: [(u64, u32); 15] = [
+    (58, '.'), (59, ','), (61, '/'), (63, 0x22c6), (64, 0x2202), (91, 0x266d), (92, 0x266e), (93, 0x266f), (94, 0x2323), (95, 0x2322), (96, 0x2113), (123, 0x131), (124, 0x237), (125, 0x2118),
+    (126, 0x20d7),
 ]
 
-/// Mathematical Pi, by the number after the `H`. Those of the letters run through the Greek alphabet.
-priv const PI: [(u32, u32); 43] = [
-    (9269, 0x3c2), (9276, 0x3d6), (9277, 0x3d1), (9278, 0x3d5), (9280, 0x3b5), (11001, '+'), (11002, 0x2212), (11003, 0xd7), (11004, 0xf7), (11005, '='), (11006, 0xb1), (11007, 0x2213), (11008, 0x221d),
-    (11009, 0x221e), (11011, 0x223c), (11015, 0x2248), (11021, '<'), (11022, '>'), (11032, 0x2032), (11033, 0x2033), (11034, 0xb0), (11229, 0x2243),
-    (11349, 0x2264), (11350, 0x2265), (11546, 0x2212), (12135, 0x25c6), (12331, 0x25c7), (17074, 0x25bc), (17188, 0x2207), (20648, 0x2016), (20841, '|'),
-    (20849, '('), (20850, ')'), (20851, '['), (20852, ']'), (20853, '{'), (20854, '}'), (20855, 0x27e8), (20856, 0x27e9), (20858, 0x2211),
-    (20881, 0x221a), (20885, 0x222b), (22073, 0x25a1),
+/// Mathematical Pi, by the number after the `H`: the glyphs seen drawn in public PDFs. The others count
+/// as letters that are missing.
+priv const PI: [(u32, u32); 39] = [
+    (9003, 0x393), (9004, 0x394), (9251, 0x3b1), (9252, 0x3b2), (9253, 0x3b3), (9254, 0x3b4), (9262, 0x3bc), (9263, 0x3bd), (9274, 0x3c8), (9275, 0x3c9),
+    (11001, '+'), (11002, 0x2212), (11003, 0xd7), (11005, '='), (11006, 0xb1), (11007, 0x2213), (11008, 0x221d), (11011, 0x223c), (11015, 0x2248),
+    (11021, '<'), (11022, '>'), (11032, 0x2032), (11229, 0x2243), (11349, 0x2264), (11350, 0x2265), (11546, 0x2212), (12135, 0x25c6), (12331, 0x25c7),
+    (17074, 0x25bc), (17188, 0x2207), (20648, 0x2016), (20841, '|'), (20849, '('), (20850, ')'), (20851, '['), (20852, ']'), (20856, 0x27e9),
+    (20885, 0x222b), (22073, 0x25a1),
 ]
 
 /// The character a glyph of Mathematical Pi shows, or 0.
 priv fn pi_char(n: u32) -> u32 {
-    // Capitals from 9001 on, small letters from 9251 on; each has a place for the final sigma.
-    if n >= 9001 && n <= 9024 { return 0x391 + (n - 9001) + (if n > 9017 { 1 } else { 0 }) }
-    if n >= 9251 && n <= 9275 && n != 9269 { return 0x3b1 + (n - 9251) - (if n > 9269 { 1 } else { 0 }) + (if n > 9267 { 1 } else { 0 }) }
     for (from, to) in PI { if from == n { return to } }
     0
 }

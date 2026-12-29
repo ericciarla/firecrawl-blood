@@ -134,7 +134,7 @@ priv fn read_post(t: [u8], mut by_glyph: Vec<u32>, mut b: Budget) {
             let s = starts[i - 258].to_u64()
             char_of_name(cut(t, s + 1, s + 1 + at(t, s).to_u64()))
         } else { 0 }
-        if c != 0 { note_glyph(mut by_glyph, g, c) }
+        if c != 0 && c != NAMELESS { note_glyph(mut by_glyph, g, c) }
     }
 }
 

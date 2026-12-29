@@ -33,7 +33,8 @@ def name_hash(name):
 
 
 # Glyph names TeX's and other math fonts use, which Adobe's list lacks. Parts that only make a
-# bracket or a root longer count as spaces.
+# bracket or a root longer count as spaces. Each was checked against Adobe's list, Unicode's data,
+# or the glyphs drawn in public PDFs and the maps in those files.
 EXTRA = """
 epsilon1=03F5 rho1=03F1 pi1=03D6 lscript=2113 flat=266D natural=266E sharp=266F star=22C6 tie=2040
 arrowlefttophalf=21BC arrowleftbothalf=21BD arrowrighttophalf=21C0 arrowrightbothalf=21C1
@@ -56,22 +57,22 @@ arrowparrleftright=21C6 arrowparrrightleft=21C4 shiftleft=21B0 shiftright=21B1 s
 squiggleleftright=21AD curlyleft=21AB curlyright=21AC circleequal=2257 followsorequal=227F
 greaterorsimilar=2273 greaterorapproxeql=2A86 multimap=22B8 therefore=2234 because=2235
 equalsdots=2251 defines=225C precedesorequal=227E lessorsimilar=2272 lessorapproxeql=2A85
-equalorless=22DC equalorgreater=22DD equalorprecedes=22DE equalorfollows=22DF precedesorcurly=227C
+equalorless=2A95 equalorgreater=2A96 equalorprecedes=22DE equalorfollows=22DF precedesorcurly=227C
 lessdblequal=2266 lessorgreater=2276 lessequalgreater=22DA lessorequalslant=2A7D
 equaldotrightleft=2253 equaldotleftright=2252 followsorcurly=227D greaterdblequal=2267
 greaterorless=2277 greaterlessequal=22DB greaterorequalslant=2A7E square=25A1 squareimage=228F
 squareoriginal=2290 triangleleftequal=22B4 trianglerightequal=22B5 blacktriangleright=25B6
-triangledownsld=25BC triangledown=25BD blacktriangleleft=25C0 trianglesolid=25B2 trianglesld=25B2
+triangledownsld=25BC blacktriangleleft=25C0 trianglesolid=25B2
 subsetdblequal=2AC5 supersetdblequal=2AC6 subsetdbl=22D0 supersetdbl=22D1 uprise=22CF downfall=22CE
-planckover2pi=210F planckover2pi1=210F planckover=210F maltesecross=2720 Finv=2132 beth=2136
+planckover2pi=210F planckover2pi1=210F maltesecross=2720 Finv=2132 beth=2136
 gimel=2137 daleth=2138 lessdot=22D6 greaterdot=22D7 multicloseleft=22C9 multicloseright=22CA
-bardblex=2016 shortmid=2223 notbar=2224 notparallel=2226 notlessequal=2270 notgreaterequal=2271
+bardblex=2016 notbar=2224 notparallel=2226 notlessequal=2270 notgreaterequal=2271
 notless=226E notgreater=226F notprecedes=2280 notfollows=2281 emptyset=2205 emptysetstress=2205
-backepsilon=03F6 eth1=00F0 equalorsimilar=2242 kappa1=03F0 digamma=03DD hslash=210F
-visiblespace=2423 compwordmark=200C cwm=200C perthousandzero=2080 ffi=FB03 ffl=FB04 ff=FB00
-dotlessj=0237 dbar=0111 Dbar=0110 ng=014B Ng=014A SS=1E9E Zdotaccent=017B zdotaccent=017C
+equalorsimilar=2242 digamma=03DD
+visiblespace=2423 cwm=200C perthousandzero=2080 ffi=FB03 ffl=FB04 ff=FB00
+dotlessj=0237 dbar=0111 Dbar=0110 Zdotaccent=017B zdotaccent=017C
 Scommaaccent=0218 scommaaccent=0219 Tcommaaccent=021A tcommaaccent=021B nbspace=00A0
-hyphenminus=002D rupee=20B9 bitcoin=20BF interrobang=203D numero=2116 copyleft=1F12F
+hyphenminus=002D bitcoin=20BF interrobang=203D numero=2116 copyleft=1F12F
 summationtext=2211 summationdisplay=2211 producttext=220F productdisplay=220F integraltext=222B
 integraldisplay=222B contintegraltext=222E contintegraldisplay=222E uniontext=22C3 uniondisplay=22C3
 intersectiontext=22C2 intersectiondisplay=22C2 unionmultitext=2A04 unionmultidisplay=2A04
@@ -83,24 +84,23 @@ tildewider=0303 tildewidest=0303 parenlefttp=239B parenleftex=0020 parenleftbt=2
 parenrightex=0020 parenrightbt=23A0 bracketlefttp=23A1 bracketleftex=0020 bracketleftbt=23A3
 bracketrighttp=23A4 bracketrightex=0020 bracketrightbt=23A6 bracelefttp=23A7 braceleftmid=23A8
 braceleftbt=23A9 braceex=0020 bracerighttp=23AB bracerightmid=23AC bracerightbt=23AD integralex=23AE
-bracehtipdownleft=23DF bracehtipdownright=23DF bracehtipupleft=23DE bracehtipupright=23DE
 radicalex=203E arrowvertex=23D0 arrowhorizex=23AF registersans=00AE registerserif=00AE
 copyrightsans=00A9 copyrightserif=00A9 trademarksans=2122 trademarkserif=2122
-threequartersemdash=2014 rupiah=20A8 onefitted=0031 centinferior=00A2 centsuperior=00A2
+threequartersemdash=2014 centinferior=00A2 centsuperior=00A2
 commainferior=002C commasuperior=002C dollarinferior=0024 dollarsuperior=0024 hypheninferior=002D
 hyphensuperior=002D periodinferior=002E periodsuperior=002E asuperior=1D43 bsuperior=1D47
 dsuperior=1D48 esuperior=1D49 isuperior=2071 lsuperior=02E1 msuperior=1D50 osuperior=1D52
-rsuperior=02B3 ssuperior=02E2 tsuperior=1D57 isolatinsmall=0069
+rsuperior=02B3 ssuperior=02E2 tsuperior=1D57
 prime=2032 subsetnoteql=228A supersetnoteql=228B notsubseteql=2288 notsuperseteql=2289 integerdivide=2216
 notlessorslnteql=2270 notgreaterorslnteql=2271 lessnotequal=2A87 greaternotequal=2A88 notapproxequal=2247
 subsetornotdbleql=2ACB supersetornotdbleql=2ACC downslope=2572 upslope=2571 Digamma=03DC fork=22D4
-complement=2201 circlering=229A visualspace=2423 radicalbt=221A Ifractur=2111 Rfractur=211C
+complement=2201 circlering=229A radicalbt=221A Ifractur=2111 Rfractur=211C
 lessornotequal=2268 greaterornotequal=2269 lessornotdbleql=2268 greaterornotdbleql=2269 notprecedesoreql=22E0
 notfollowsoreql=22E1 precedeornoteqvlnt=22E8 followornoteqvlnt=22E9 lessornotsimilar=22E6
 greaterornotsimilar=22E7 notlessdblequal=2270 notgreaterdblequal=2271 precedenotslnteql=2AB5
 follownotslnteql=2AB6 precedenotdbleqv=2AB9 follownotdbleqv=2ABA lessnotdblequal=2A89 greaternotdblequal=2A8A
-notsimilar=2241 notsubsetoreql=2288 notsupersetoreql=2289 notsubsetordbleql=2288 notsupersetordbleql=2289
-subsetornoteql=228A supersetornoteql=228B notshortbar=2224 notshortparallel=2226 notturnstile=22AC
+notsimilar=2241 notsubsetoreql=228A notsupersetoreql=228B notsubsetordbleql=2288 notsupersetordbleql=2289
+subsetornoteql=2ACB supersetornoteql=2ACC notshortbar=2224 notshortparallel=2226 notturnstile=22AC
 notforces=22AE notsatisfies=22AD notforcesextra=22AF nottriangeqlright=22ED nottriangeqlleft=22EC
 nottriangleleft=22EA nottriangleright=22EB notarrowleft=219A notarrowright=219B notdblarrowleft=21CD
 notdblarrowright=21CF notdblarrowboth=21CE notarrowboth=21AE dividemultiply=22C7 notexistential=2204 Gmir=2141
@@ -111,8 +111,17 @@ nand=22BC perpcorrespond=2A5E measuredangle=2221 sphericalangle=2222 smile=2323 
 intersectiondbl=22D2 multiopenleft=22CB multiopenright=22CC geomequivalent=224E rightanglenw=231C
 rightanglene=231D rightanglesw=231E rightanglese=231F circleS=24C8 circleR=24C7 dotplus=2214 revsimilar=223D
 revasymptequal=22CD intercal=22BA circleasterisk=229B check=2713 dblbracketleft=27E6 dblbracketright=27E7
-vextendsingle=0020 vextenddouble=0020 radicaltp=0020 radicalvertex=0020 arrowaxisleft=0020 arrowaxisright=0020
-axisshort=0020 barex=0020 arrowvertexdbl=0020 arrowdblbt=0020 arrowdbltp=0020 llbracket=27E6 rrbracket=27E7 nequal=2260 vec=20D7
+radicaltp=0020 radicalvertex=0020 arrowaxisleft=2190 arrowaxisright=2192
+axisshort=0020 arrowvertexdbl=0020 arrowdblbt=21D3 arrowdbltp=21D1 llbracket=27E6 rrbracket=27E7 nequal=2260 vec=20D7
+"""
+
+# Names for which none of these confirms a sign, among them the pieces that tall bars and flat braces
+# are made of. Their glyphs count as letters that are missing: without an entry, the code of the glyph
+# would pass for its letter.
+UNSURE = """
+triangledown trianglesld planckover shortmid backepsilon eth1 kappa1 hslash compwordmark ng Ng
+rupiah rupee onefitted isolatinsmall SS visualspace bracehtipdownleft bracehtipdownright
+bracehtipupleft bracehtipupright vextendsingle vextenddouble barex
 """
 
 
@@ -132,6 +141,8 @@ for file in ["glyphlist.txt", "zapfdingbats.txt"]:
 for pair in EXTRA.split():
     name, code = pair.split("=")
     names[name] = int(code, 16)
+for name in UNSURE.split():
+    names[name] = 0xFFFF
 names = {n: c for n, c in names.items() if c <= 0xFFFF and not 0xE000 <= c < 0xF900}
 by_hash = sorted((name_hash(n), c) for n, c in names.items())
 assert len({h for h, _ in by_hash}) == len(by_hash), "two names share a hash"
