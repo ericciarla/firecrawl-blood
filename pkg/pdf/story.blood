@@ -118,6 +118,10 @@ priv struct Facts {
     scan: u32 = 0
     /// Shapes with curves.
     shapes: u32 = 0
+    /// Whether anything on it shows, or may show.
+    painted: bool = false
+    /// Whether what it draws cannot be unpacked.
+    broken: bool = false
 }
 
 priv struct Story {

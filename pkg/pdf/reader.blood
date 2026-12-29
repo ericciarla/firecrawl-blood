@@ -73,11 +73,24 @@ priv fn read_page(mut r: Reader, t: Tree, index: u64, lean_x: f64, lean_y: f64) 
             if bytes.len() > MAX_STREAM { break }
         }
     }
+    let start = skip_space(bytes, 0)
+    if start >= bytes.len() || !looks_like_content(cut(bytes, start, start + 80)) { page.broken = holds_data(mut r.f, contents) }
     let u = Runner { resources }
     run_content(mut r, mut page, bytes, mut u, state)
     draw_notes(mut r, mut page, o, state)
     if page.chars.len() >= MAX_GLYPHS { r.f.budget.full = true }
     page
+}
+
+/// Whether the instructions of a page are longer in the file than an empty stream is once packed.
+@overflow(wrap)
+priv fn holds_data(mut f: File, contents: Obj) -> bool {
+    if is_stream(contents) { let (from, to) = stream_span(mut f, contents); return to - from > 16 }
+    for i in 0..lesser(count(contents), 100) {
+        let part = elem(mut f, contents, i)
+        if is_stream(part) { let (from, to) = stream_span(mut f, part); if to - from > 16 { return true } }
+    }
+    false
 }
 
 priv const K_LINK: u64 = k("Link")
@@ -133,15 +146,20 @@ priv fn draw_notes(mut r: Reader, mut page: Page, o: Obj, s: State) {
         let a = elem(mut r.f, notes, i)
         let kind = name_key(get(mut r.f, a, K_SUBTYPE))
         if kind == K_LINK { note_link(mut r, mut page, a, s.ctm); continue }
-        if kind != k("Widget") && kind != k("FreeText") && kind != k("Stamp") { continue }
         let flags = natural(get(mut r.f, a, k("F")), 0)
-        if flags & 0x22 != 0 || !spend(mut r.f.budget, 64) { continue }
+        if flags & 0x22 != 0 { continue }
+        if kind != k("Widget") && kind != k("FreeText") && kind != k("Stamp") { if kind != k("Popup") { page.painted = true }; continue }
+        if !spend(mut r.f.budget, 64) { continue }
         let look = get(mut r.f, get(mut r.f, a, k("AP")), k("N"))
         if is_dict(look) && !is_stream(look) {
             let state = name_key(get(mut r.f, a, k("AS")))
             look = get(mut r.f, look, state)
         }
-        if !is_stream(look) { continue }
+        if !is_stream(look) {
+            // What a field holds shows even when the file has no drawing of it.
+            if kind != k("Widget") || !is_null(get(mut r.f, a, k("V"))) || !is_null(get(mut r.f, get(mut r.f, a, k("Parent")), k("V"))) { page.painted = true }
+            continue
+        }
         let area = read_box(mut r.f, get(mut r.f, a, k("Rect"))) ?? Box { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
         let own = read_box(mut r.f, get(mut r.f, look, k("BBox"))) ?? Box { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
         if wide_of(area) <= 0.0 || wide_of(own) <= 0.0 { continue }

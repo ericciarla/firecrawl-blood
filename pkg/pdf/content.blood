@@ -85,6 +85,12 @@ priv struct Page {
     /// The last shapes that were filled, and which of them comes next.
     drawn: Vec<Rule> = []
     next: u64 = 0
+    /// Whether anything on the page shows, or may show: this is what a page without text is asked for.
+    painted: bool = false
+    /// Whether what it draws cannot be unpacked.
+    broken: bool = false
+    /// A colour with one part may be white on a scale of greys, or the full strength of an ink.
+    inks: bool = false
 }
 
 /// The graphics state.
@@ -182,6 +188,7 @@ priv const O_QUOTES: u64 = k("\"")
 priv const O_DO: u64 = k("Do")
 priv const O_GS: u64 = k("gs")
 priv const O_BI: u64 = k("BI")
+priv const O_SH: u64 = k("sh")
 priv const O_BDC: u64 = k("BDC")
 priv const O_BMC: u64 = k("BMC")
 priv const O_EMC: u64 = k("EMC")
@@ -326,8 +333,8 @@ priv fn run_content(mut r: Reader, mut page: Page, d: [u8], mut u: Runner, start
         else if op == O_BB || op == O_BBSTAR { line_to(mut path, s.ctm, path.start_x, path.start_y); finish_path(mut r, mut page, mut path, s, true, true, u.skipping > 0) }
         else if op == O_CLIP || op == O_CLIPSTAR { path.clips = true; continue }
         else if op == O_N { path = Path {} }
-        else if op == O_G || op == O_RG || op == O_K || op == O_SC || op == O_SCN { s.fill = color_of(args, s.fill) }
-        else if op == O_GG || op == O_RGG || op == O_KK || op == O_SCC || op == O_SCNN { s.stroke = color_of(args, s.stroke) }
+        else if op == O_G || op == O_RG || op == O_K || op == O_SC || op == O_SCN { s.fill = color_of(args, s.fill); if args.len() == 1 && (op == O_SC || op == O_SCN) { page.inks = true } }
+        else if op == O_GG || op == O_RGG || op == O_KK || op == O_SCC || op == O_SCNN { s.stroke = color_of(args, s.stroke); if args.len() == 1 && (op == O_SCC || op == O_SCNN) { page.inks = true } }
         else if op == O_BT { text = Matrix {}; line = text }
         else if op == O_TC { s.spacing = arg(args, 0) }
         else if op == O_TW { s.word_spacing = arg(args, 0) }
@@ -350,6 +357,7 @@ priv fn run_content(mut r: Reader, mut page: Page, d: [u8], mut u: Runner, start
         else if op == O_BDC || op == O_BMC { open_mark(mut r, mut page, mut u, args) }
         else if op == O_EMC { if u.marks.len() > marks { close_mark(mut r, mut page, mut u) } }
         else if op == O_GS { if args.len() > 0 { graphics_state(mut r, mut u, mut s, name_key(args[0])) } }
+        else if op == O_SH { if u.skipping == 0 { page.painted = true } }
         else if op == O_BI { skip_picture(mut r, mut page, d, mut p, s, u.skipping > 0) }
         args.clear()
         arena_release(mut r.scratch, Mark { items: 0, pairs: 0, pool: 0 })
@@ -379,7 +387,7 @@ priv fn show(mut r: Reader, mut page: Page, u: Runner, mut s: State, mut text: M
 /// Shows one string.
 @overflow(wrap)
 priv fn show_text(mut r: Reader, mut page: Page, u: Runner, s: State, mut text: Matrix, o: Obj) {
-    if !s.has_font { return }
+    if !s.has_font { if u.skipping == 0 { page.painted = true }; return }
     let mark: i32 = if u.marks.len() > 0 { u.marks[u.marks.len() - 1].mark } else { -1 }
     show_glyphs(mut page, r.fonts[s.font.to_u64()], text_of(r.scratch, o), s, mut text, mark, u.skipping > 0)
 }
@@ -659,6 +667,10 @@ priv fn seen_part(s: State, r: Rule) -> Option<Rule> {
 @overflow(wrap)
 priv fn finish_path(mut r: Reader, mut page: Page, mut path: Path, s: State, filled: bool, stroked: bool, skip: bool) {
     finish_piece(mut path)
+    if !skip && !page.painted && (filled && !s.clear_fill && (page.inks || !is_pale(s.fill)) || stroked && !s.clear_stroke && (page.inks || !is_pale(s.stroke))) {
+        let x = path.reach
+        if x.x1 > 0.0 && x.y1 > 0.0 && x.x0 < page.width.to_f32() && x.y0 < page.height.to_f32() && seen_part(s, x) is .Some(_) { page.painted = true }
+    }
     if filled && !skip && !s.clear_fill {
         page.shapes = page.shapes.saturating_add(path.curves)
         let drawn = path.reach

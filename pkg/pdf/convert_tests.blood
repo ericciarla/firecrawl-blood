@@ -57,6 +57,22 @@ test "pages that are pictures are listed, and pages with text are not" {
     assert read_whole(pages_with([read], [picture], "/XObject<</P 7 0 R>>", "")).markdown.starts_with("Words that a machine found")
 }
 
+test "a PDF without any text says why" {
+    // Words drawn as lines, too few of them to be told from a drawing.
+    let drawn = read_whole(pages_with(["1 w 100 300 400 250 re S 100 300 m 500 550 l S 526 400 m 540 410 l 526 420 l S\n", ""], [], "", ""))
+    assert drawn.markdown == "" && drawn.needs_ocr.len() == 1 && drawn.needs_ocr[0] == 1
+    assert drawn.warning.starts_with("No text could be read in this PDF.")
+    let picture = "<</Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/Length 1>>stream\nx\nendstream"
+    let small = read_whole(pages_with(["q 60 0 0 20 72 700 cm /P Do Q\n"], [picture], "/XObject<</P 7 0 R>>", ""))
+    assert small.needs_ocr.len() == 1 && small.warning.starts_with("No text could be read")
+    // White on white, and nothing at all.
+    let blank = read_whole(pages_with(["1 g 0 0 612 792 re f\n", ""], [], "", ""))
+    assert blank.markdown == "" && blank.needs_ocr.len() == 0
+    assert blank.warning == "This PDF has no text, and nothing is drawn on its pages."
+    let broken = read_whole(pdf_of(["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Count 1/Kids[3 0 R]>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R>>", stream_of("/Filter/FlateDecode", "these bytes were never packed")], ""))
+    assert broken.needs_ocr.len() == 1 && broken.warning.starts_with("This PDF is damaged")
+}
+
 test "encryption that opens without a password, and one that does not" {
     for x in [SAMPLE_RC4_40, SAMPLE_RC4_128, SAMPLE_AES_128, SAMPLE_AES_256, SAMPLE_PACKED_OBJECTS] {
         let doc = read_whole(std.enc.base64_decode_vec(std.bytes.of_str(x), .Standard)?)
