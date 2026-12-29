@@ -11,6 +11,7 @@
 - A crawl into a folder leaves a hidden file there, such as `.fcb-crawl-docs.firecrawl.dev.jsonl`, for `--resume`.
 - `crawl --out` ends when a page can't be written, for instance because the disk is full, or at once when the folder can't be made. Before, it fetched every page first.
 - A crawl into a folder needs less memory, because it doesn't keep the pages.
+- Built with Blood 0.0.26.
 
 ## 0.4.1
 
