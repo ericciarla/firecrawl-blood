@@ -285,6 +285,9 @@ def start():
 ENV = {**os.environ, "FIRECRAWL_CLOUD": "off", "FIRECRAWL_API_KEY": "", "NO_PROXY": "*"}
 
 
+HEALTH = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+
+
 class Server:
     """`fcb serve`. With `cloud`, what it doesn't do itself goes to a Cloud that knows nothing."""
 
@@ -298,18 +301,39 @@ class Server:
         self.ids = []
         for _ in range(100):
             try:
-                self.ask(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                self.ask(HEALTH)
                 return
             except OSError:
                 time.sleep(0.05)
 
-    def ask(self, request):
-        with socket.create_connection(("127.0.0.1", self.port), timeout=20) as s:
+    def ask(self, request, limit=20):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=limit) as s:
             s.sendall(request)
             got = b""
-            while part := s.recv(65536):
-                got += part
+            try:
+                while part := s.recv(65536):
+                    got += part
+            except TimeoutError:
+                if request != HEALTH:
+                    self.examine(s, request, got)
+                raise
         return got
+
+    def examine(self, s, request, got):
+        """Prints what can be known about a call that gets no answer: a stuck server, a stuck call, or a server that sleeps until someone else calls."""
+        print("no answer to %r, only %r" % (request[:400], got[:200]), flush=True)
+        if sys.platform == "darwin":
+            r = subprocess.run(["sample", str(self.p.pid), "1", "-mayDie"], capture_output=True, text=True)
+            print("\n".join((r.stdout or r.stderr).splitlines()[:250]), flush=True)
+        try:
+            print("another call: %r" % self.ask(HEALTH, 5)[:40], flush=True)
+        except OSError as e:
+            print("another call: %r" % e, flush=True)
+        s.settimeout(5)
+        try:
+            print("this call, after that: %r" % s.recv(65536)[:200], flush=True)
+        except OSError as e:
+            print("this call, after that: %r" % e, flush=True)
 
     def try_out(self, seed):
         """What went wrong with this request, or ""."""
