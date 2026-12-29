@@ -93,6 +93,7 @@ jobs:
           python=python3
           python3 --version || python=python
           $python tests/crawl_hostile.py "$FCB"
+          $python tests/crawl_resume.py "$FCB"
           $python tests/serve_hostile.py "$FCB"
           $python tests/ca_file.py "$FCB"
           # Not tried on Windows yet.
