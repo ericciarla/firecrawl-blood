@@ -47,7 +47,8 @@ priv fn ours_to_set(name: str) -> bool {
 
 /// GET with up to 10 redirects. Like Local, an https page may redirect to http.
 pub fn fetch(url: str, timeout_ms: u64) -> http.ClientResponse needs { Web } fails { http.ClientError } {
-    send_until(request(url, timeout_ms), deadline_in(timeout_ms), true)?
+    let away = false
+    send_until(request(url, timeout_ms), deadline_in(timeout_ms), true, mut away)?
 }
 
 /// `ms` from now, on the clock of `std.perf.now_ns()`.
@@ -58,8 +59,8 @@ pub fn ms_until(deadline_ns: u64) -> u64 { deadline_ns.saturating_sub(std.perf.n
 priv const HOPS_MAX: u64 = 10
 
 /// Sends a GET, following up to 10 redirects when `follow`, all of it by `deadline_ns`. The reply's
-/// `url` says where it ended.
-priv fn send_until(move req: http.ClientRequest, deadline_ns: u64, follow: bool) -> http.ClientResponse needs { Web } fails { http.ClientError } {
+/// `url` says where it ended. A redirect to another site leaves private headers behind and sets `away`.
+priv fn send_until(move req: http.ClientRequest, deadline_ns: u64, follow: bool, mut away: bool) -> http.ClientResponse needs { Web } fails { http.ClientError } {
     let hops: u64 = 0
     loop {
         let r = Web.send(req, false)?
@@ -72,7 +73,11 @@ priv fn send_until(move req: http.ClientRequest, deadline_ns: u64, follow: bool)
         if left == 0 { fail refused(req.url, .Timeout { phase: .Total }) }
         let next = std.url.resolve(req.url, to) catch { std.Malformed { .. } => fail refused(req.url, .BadRedirect { detail: "the Location header is not a URL" }) }
         if next.scheme != "http" && next.scheme != "https" { fail refused(req.url, .BadRedirect { detail: "it leads to a ${next.scheme} address" }) }
-        if next.origin() != origin_of(req.url) { for name in ["Authorization", "Proxy-Authorization", "Cookie"] { req.headers.remove(name) } }
+        if !api.is_same_site(req.url, next.href()) {
+            away = true
+            let private = [h.name.clone() for h in req.headers.entries() if api.is_private_header(h.name) && !ours_to_set(h.name)]
+            for name in private { req.headers.remove(name) }
+        }
         req.url = next.href()
         req.timeout = within(left)
     }
@@ -87,14 +92,16 @@ priv fn origin_of(url: str) -> str {
 
 /// GET of a page to convert, markdown welcome. A site that refuses with a 4xx is asked once more
 /// for HTML alone, unless it said to slow down; if that is refused too, the first reply stands.
-pub fn fetch_page(url: str, timeout_ms: u64, follow: bool, headers: Vec<(str, str)> = []) -> http.ClientResponse needs { Web } fails { http.ClientError } {
+/// `away` says that `url` is not on the site the headers are for, and afterwards that the reply isn't.
+pub fn fetch_page(url: str, timeout_ms: u64, follow: bool, headers: Vec<(str, str)>, mut away: bool) -> http.ClientResponse needs { Web } fails { http.ClientError } {
     let deadline = deadline_in(timeout_ms)
-    let r = send_until(request_for(url, timeout_ms, ACCEPT_PAGE, headers), deadline, follow)?
+    let mine: Vec<(str, str)> = [(name.clone(), value.clone()) for (name, value) in headers if !away || !api.is_private_header(name)]
+    let r = send_until(request_for(url, timeout_ms, ACCEPT_PAGE, mine), deadline, follow, mut away)?
     if r.status < 400 || r.status >= 500 || r.status == 429 { return r }
     for (name, _) in headers { if std.text.lower(name) == "accept" { return r } }
     let left = ms_until(deadline)
     if left == 0 { return r }
-    let html = send_until(request_for(url, left, ACCEPT_HTML, headers), deadline, follow) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return r }
+    let html = send_until(request_for(url, left, ACCEPT_HTML, mine), deadline, follow, mut away) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return r }
     if html.status < 400 { html } else { r }
 }
 

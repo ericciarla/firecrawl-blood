@@ -25,7 +25,8 @@ test "a site that answers 404 to anyone who takes markdown is scraped, crawled a
 
 priv fn status_of(any: u16, html: u16) -> u16 {
     provide { Picky(any, html) } {
-        let r = fetch_page("https://e.com/", 1000, true) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return 0 }
+        let away = false
+        let r = fetch_page("https://e.com/", 1000, true, [], mut away) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return 0 }
         r.status
     }
 }

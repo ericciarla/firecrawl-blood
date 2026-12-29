@@ -223,3 +223,17 @@ test "a job that was stopped ignores what still comes in" {
     assert !c.landed(t, answer(site(), t), 1)
     assert c.counts().1 == 0
 }
+
+test "a caller's headers are for the site it names" {
+    let wrong: Vec<str> = []
+    for (url, same) in [
+        ("https://e.com/x?y", true), ("https://e.com:443/", true), ("https://E.com/", true),
+        ("http://e.com/", false), ("https://www.e.com/", false), ("https://e.com:8443/", false), ("https://e.com.evil.com/", false), ("https://e.com@evil.com/", false), ("file:///e.com", false), ("", false),
+    ] { if is_same_site("https://e.com/a", url) != same { wrong.push(url.clone()) } }
+    for (from, to, same) in [("http://e.com/", "https://e.com/", true), ("http://e.com:80/", "https://e.com:443/", true), ("http://e.com:8080/", "https://e.com:8080/", false), ("http://e.com/", "https://e.com:8443/", false), ("http://e.com/", "https://evil.com/", false), ("http://[::1]/", "https://[::1]/", true)] {
+        if is_same_site(from, to) != same { wrong.push("$from $to") }
+    }
+    assert wrong == []
+    for name in ["Authorization", "cookie", "X-Api-Key", "Referer", "X-Anything"] { assert is_private_header(name) }
+    for name in ["User-Agent", "accept-language", "Accept"] { assert !is_private_header(name) }
+}

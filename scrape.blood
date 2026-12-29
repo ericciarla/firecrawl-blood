@@ -160,14 +160,28 @@ priv const JS_WARNING: str = "This page builds its content with JavaScript, so t
 priv fn failed(code: str, error: str) -> Landing { Landing { got: .Failed(api.Fault { code: code.clone(), error: error.clone() }) } }
 
 /// Scrapes `url` on this machine. `follow` goes where redirects lead; without it the first one ends
-/// the scrape, as `Landing.moved`. `want_links` is for a crawl, whatever the formats.
-pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bool) -> Landing needs { Converter, Web } {
+/// the scrape, as `Landing.moved`. `want_links` is for a crawl, whatever the formats. `named` says that
+/// the caller's headers are for this site.
+pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bool, named: bool) -> Landing needs { Converter, Web } {
+    let away = !named
+    let l = scrape_from(url, spec, follow, want_links, mut away)
+    let kept: Vec<str> = [name.clone() for (name, _) in spec.headers if away && api.is_private_header(name)]
+    if kept.len() == 0 { return l }
+    let Landing { got, links, title, moved } = move l
+    let told = match move got {
+        .Page(p) => { p.warnings.push("These headers were not sent to this page, because it is on another site than the one you gave them for: ${std.text.join(kept, ", ")}."); api.Scraped.Page(p) }
+        other => other,
+    }
+    Landing { got: told, links, title, moved }
+}
+
+priv fn scrape_from(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bool, mut away: bool) -> Landing needs { Converter, Web } {
     let how = conversion_of(spec, want_links) catch { b => return Landing { got: .Failed(selector_fault(b)) } }
     let deadline = deadline_in(spec.timeout_ms)
     let at = url.clone()
     let refreshes: u64 = 0
     loop {
-        let r = fetch_page(at, ms_until(deadline), follow, spec.headers) catch { e => { let f = fault_of(e); return Landing { got: .Failed(f) } } }
+        let r = fetch_page(at, ms_until(deadline), follow, spec.headers, mut away) catch { e => { let f = fault_of(e); return Landing { got: .Failed(f) } } }
         if r.url.len() > 0 { at = r.url.clone() }
         let status = r.status
         if !follow && status >= 300 && status < 400 {
@@ -199,6 +213,7 @@ pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bo
             if next.len() > 0 {
                 if !follow { return Landing { got: .Failed(api.Fault { code: "REDIRECT", error: "" }), moved: next } }
                 refreshes += 1
+                if !api.is_same_site(at, next) { away = true }
                 at = next
                 continue
             }
@@ -292,7 +307,7 @@ priv fn worth_another_try(code: str) -> bool { code != "BLOCKED_TARGET" && code 
 
 /// Scrapes `url` here, and through Firecrawl cloud when this machine was refused and `cloud` is on.
 pub fn scrape_page(url: str, spec: api.ScrapeSpec, cloud: CloudCfg) -> api.Scraped needs { Converter, Web, Uplink, http.HostLookup } {
-    let l = scrape_local(url, spec, true, false)
+    let l = scrape_local(url, spec, true, false, true)
     let blocked = match l.got {
         .Page(p) => p.blocked,
         .Failed(f) => worth_another_try(f.code),

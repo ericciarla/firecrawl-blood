@@ -87,6 +87,7 @@ jobs:
           # Not tried on Windows yet.
           if [[ $RUNNER_OS != Windows ]]; then
             $python tests/tls12_hostile.py "$FCB"
+            $python tests/headers_hostile.py "$FCB"
             $python tests/api_live.py "$FCB"
             $python tests/cloud_hostile.py "$FCB"
             $python tests/mcp_hostile.py "$FCB"

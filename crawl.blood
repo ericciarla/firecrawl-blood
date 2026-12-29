@@ -32,11 +32,11 @@ priv fn sitemap_text(mut r: http.ClientResponse) -> str {
 /// Scrapes a page. When the site has none at an address that ends in a slash, the same without it
 /// may be one.
 priv fn scrape_stop(t: api.Task, spec: api.ScrapeSpec) -> Landing needs { Converter, Web } {
-    let l = scrape_local(t.url, spec, t.follow, t.want_links)
+    let l = scrape_local(t.url, spec, t.follow, t.want_links, t.named)
     let status = match l.got { .Page(p) => p.status, _ => 0u16 }
     let bare = api.canonical(t.url)
     if status != 404 || bare == t.url || t.url.contains("#") { return l }
-    let other = scrape_local(bare, spec, t.follow, t.want_links)
+    let other = scrape_local(bare, spec, t.follow, t.want_links, t.named)
     let found = match other.got { .Page(p) => p.status < 400, _ => false }
     if found { other } else { l }
 }
