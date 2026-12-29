@@ -14,7 +14,7 @@ fcb now does most of what Firecrawl Local does: the whole local part of the Fire
 - Word, PowerPoint, Excel, OpenDocument, RTF and EPUB files are read as Markdown, on this machine.
 - Much more metadata: every meta tag, the language, icon, author and canonical address, headings and JSON-LD.
 - `crawl --include` and `--exclude` filter addresses with regular expressions, and `--delay` sets the seconds between pages.
-- `--tls12` reads sites that can't do TLS 1.3 over TLS 1.2. It is off by default, because the client for it is hand-written and has not been audited.
+- `--tls12` reads sites that can't do TLS 1.3 over TLS 1.2. It is off by default, because the client for it is hand-written and has not been audited. Cloud calls stay on TLS 1.3. The code is new, and [@popisec22](https://github.com/popisec22)'s [#8](https://github.com/kllymx/firecrawl-blood/pull/8) shaped what it had to do: stay behind a flag, keep the Cloud on TLS 1.3, use connections again, and cope with sites where only some servers know TLS 1.3.
 - `SSL_CERT_FILE` names a file of certificates to trust instead of the system's, such as a company proxy's.
 - An option or a format that fcb can't honour is named in a warning. Before, it was ignored without a word.
 
