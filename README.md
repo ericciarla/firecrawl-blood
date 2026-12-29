@@ -12,7 +12,7 @@
 
 Couldn't wait.
 
-I rewrote [Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/main/apps/local) in [Blood](https://blood-lang.org/): `scrape`, `crawl`, `map`, the Firecrawl API with `serve`, and tools for AI agents with `mcp`. The result is `fcb`, an 8.7 MB binary on Apple Silicon. Naturally, I used it to scrape Blood.
+I rewrote [Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/main/apps/local) in [Blood](https://blood-lang.org/): `scrape`, `crawl`, `map`, the Firecrawl API with `serve`, and tools for AI agents with `mcp`. The result is `fcb`, an 8.8 MB binary on Apple Silicon. Naturally, I used it to scrape Blood.
 
 ```sh
 FIRECRAWL_CLOUD=off ./fcb scrape https://blood-lang.org --markdown
@@ -42,7 +42,7 @@ This compares two implementations, not two languages. `fcb` doesn't render JavaS
 
 Blood is pre-alpha and its TLS stack is unaudited. Use public pages only. **Cloud fallback is on by default.** `scrape` and `serve` may send the full URL to Firecrawl Cloud on retry. The examples below turn it off. Read the [safety notes](GUIDE.md#safety) before using it.
 
-Download the file for your platform and `SHA256SUMS` from [the v0.4.0 release](https://github.com/kllymx/firecrawl-blood/releases/tag/v0.4.0). [What changed](CHANGELOG.md). No Blood compiler or API key is needed for the local demo.
+Download the file for your platform and `SHA256SUMS` from [the v0.4.1 release](https://github.com/kllymx/firecrawl-blood/releases/tag/v0.4.1). [What changed](CHANGELOG.md). No Blood compiler or API key is needed for the local demo.
 
 | Platform | File | Needs |
 |---|---|---|
@@ -81,7 +81,7 @@ export FIRECRAWL_CLOUD=off
 ./fcb scrape https://blood-lang.org --markdown
 ```
 
-You should see `fcb 0.4.0` followed by the Blood homepage as Markdown. The executable stays in this directory and does not replace `firecrawl-local`.
+You should see `fcb 0.4.1` followed by the Blood homepage as Markdown. The executable stays in this directory and does not replace `firecrawl-local`.
 
 There is no Windows or Intel Mac download. fcb does [build and run on Windows](GUIDE.md#windows), on x64 and ARM64.
 
