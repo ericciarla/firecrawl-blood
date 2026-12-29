@@ -127,7 +127,7 @@ priv fn form_story(mut st: Story, mut b: Budget) {
 /// Counts what tells a page of text from a picture of one.
 @overflow(wrap)
 priv fn page_facts(page: Page) -> Facts {
-    let f = Facts { width: page.width.to_f32(), height: page.height.to_f32(), scan: page.scan, shapes: page.shapes, painted: page.painted || page.pictures.len() > 0, broken: page.broken }
+    let f = Facts { width: page.width.to_f32(), height: page.height.to_f32(), scan: page.scan, shapes: page.shapes, drawn: letters_drawn(page.hand), pictured: words_pictured(page.pictures), painted: page.painted || page.pictures.len() > 0, broken: page.broken }
     for x in page.chars {
         let c = x.c
         if c == 32 { continue }
@@ -165,6 +165,7 @@ priv fn can_be_read(text: [u8]) -> bool {
 @overflow(wrap)
 priv fn judge_pages(mut st: Story, mut doc: fcb.doc.Document, mut notes: Vec<str>) {
     let pictures: Vec<u64> = []
+    let drawn: Vec<u64> = []
     let garbled: Vec<u64> = []
     let holes: u64 = 0
     for i in 0..st.pages.len() {
@@ -174,8 +175,10 @@ priv fn judge_pages(mut st: Story, mut doc: fcb.doc.Document, mut notes: Vec<str
         let common = false
         if f.scan != 0 { for j in larger(i, 3) - 3..lesser(i + 4, st.pages.len()) { if j != i && st.pages[j].scan == f.scan { common = true } } }
         let scanned = all < 10 && f.cover > 0.3 || all < 100 && f.cover > 0.8 && !common
-        if scanned || all < 10 && f.shapes > 150 { pictures.push(i + 1); continue }
+        if scanned || all < 10 && f.shapes > 150 || all < 100 && f.pictured >= 20 { pictures.push(i + 1); continue }
         if all >= 20 && f.letters.to_u64() * 100 < all.to_u64() * 35 && (f.unknown + f.odd) >= 20 { garbled.push(i + 1); continue }
+        // A QR code looks like 30 letters. The page may still have a header that is real text.
+        if all < 100 && f.drawn >= 50 && f.drawn >= 5 * all { drawn.push(i + 1) }
         if f.unknown > 2 { holes += 1 }
     }
     // Lines in another font, such as a stamp of the court on each page, can be read all the same.
@@ -189,14 +192,28 @@ priv fn judge_pages(mut st: Story, mut doc: fcb.doc.Document, mut notes: Vec<str
     if pictures.len() == 1 { notes.push(if total == 1 { "This PDF is a picture without text, so its text is missing." } else { "Page ${pictures[0]} is a picture without text, so its text is missing." }) }
     else if pictures.len() == total { notes.push("All $total pages are pictures without text, so their text is missing.") }
     else if pictures.len() > 1 { notes.push("${pictures.len()} of $total pages are pictures without text, so their text is missing.") }
+    if drawn.len() > 0 { notes.push("Words on ${pages_named(drawn, total)} are drawn as lines, so they are missing.") }
     if garbled.len() == 1 { notes.push("The fonts on page ${garbled[0]} do not say which letters they show, so ${if kept { "most of " } else { "" }}its text is missing.") }
     else if garbled.len() > 1 { notes.push("The fonts on ${garbled.len()} of $total pages do not say which letters they show, so ${if kept { "most of " } else { "" }}the text of those pages is missing.") }
     if holes == 1 { notes.push("Some letters on one page are missing, because its fonts do not say what they are.") }
     else if holes > 1 { notes.push("Some letters on $holes pages are missing, because their fonts do not say what they are.") }
     if st.scattered > 0 { notes.push("Text that runs in many directions is missing from ${st.scattered} page(s).") }
+    for p in drawn { pictures.push(p) }
     for p in garbled { pictures.push(p) }
     pictures.sort_by { x, y => x.cmp(y) }
     doc.needs_ocr = move pictures
+}
+
+/// Pages by their numbers, or how many they are when that is a long list.
+priv fn pages_named(pages: Vec<u64>, total: u64) -> str {
+    let n = pages.len()
+    if n > 10 { return "$n of $total pages, the first of them page ${pages[0]}," }
+    let out = if n == 1 { "page " } else { "pages " }
+    for i in 0..n {
+        if i > 0 { out.push(if i + 1 == n { " and " } else { ", " }) }
+        out.push("${pages[i]}")
+    }
+    out
 }
 
 /// Says why a PDF without any text has none, and lists the pages on which something shows. When not all of it

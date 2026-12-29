@@ -118,6 +118,9 @@ priv struct Facts {
     scan: u32 = 0
     /// Shapes with curves.
     shapes: u32 = 0
+    /// Letters among all the shapes, and pictures of words.
+    drawn: u32 = 0
+    pictured: u32 = 0
     /// Whether anything on it shows, or may show.
     painted: bool = false
     /// Whether what it draws cannot be unpacked.

@@ -1,0 +1,69 @@
+namespace fcb.pdf
+
+/// The strokes of a few letters, as points on a grid 4 wide and 6 high; a stroke ends at a space.
+priv fn strokes_of(c: u8) -> str {
+    match c {
+        'A' => "0026 2640 1333", 'E' => "46060040 0333", 'H' => "0006 4046 0343", 'I' => "2026", 'L' => "060040", 'N' => "00064046",
+        'O' => "0006464000", 'R' => "0006464303 2340", 'S' => "460603434000", 'T' => "0646 2620", _ => "",
+    }
+}
+
+/// Words drawn as lines: `size` is a sixth of how high the letters are.
+priv fn drawn_words(text: str, x: u64, y: u64, size: u64) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        for stroke in strokes_of(text.byte(i)).split(" ") {
+            for j in 0..stroke.len() / 2 {
+                let px = x + i * 6 * size + (stroke.byte(2 * j) - '0').to_u64() * size
+                let py = y + (stroke.byte(2 * j + 1) - '0').to_u64() * size
+                out.push("$px $py ${if j == 0 { "m" } else { "l" }} ")
+            }
+        }
+        out.push("S\n")
+    }
+    out
+}
+
+priv const LINE: str = "THE STONE HAS NO HAIR ON ITS SHORE"
+
+priv fn drawn_page() -> str { let c = ""; for i in 0u64..4 { c.push(drawn_words(LINE, 72, 700 - 20 * i, 2)) }; c }
+
+test "a page whose words are drawn as lines is named, and the text of the others stays" {
+    let one = read_whole(pages_with([some_text(72, 700, 3), drawn_page(), some_text(72, 700, 3)], [], "", ""))
+    assert one.warning == "Words on page 2 are drawn as lines, so they are missing."
+    assert one.needs_ocr == [2]
+    assert one.markdown.starts_with("Some words that fill a line")
+    let more = read_whole(pages_with([drawn_page(), some_text(72, 700, 3), drawn_page(), "${drawn_page()}${put("F", 10, 300, 40, "Page 4")}"], [], "", ""))
+    assert more.warning == "Words on pages 1, 3 and 4 are drawn as lines, so they are missing."
+    assert more.needs_ocr == [1, 3, 4]
+    let many: Vec<str> = [some_text(72, 700, 3)]
+    for _ in 0..11 { many.push(drawn_page()) }
+    assert read_whole(pages_with(many, [], "", "")).warning == "Words on 11 of 12 pages, the first of them page 2, are drawn as lines, so they are missing."
+}
+
+test "charts, tables, drawings, codes and grounds without text give no warning" {
+    let bars = rule_of(72, 300, 540, 300)
+    for i in 0u64..60 { bars.push("${72 + 7 * i} 300 6 ${10 + i * 37 % 50} re f\n") }
+    let corners = ""
+    for i in 0u64..60 { let x = 72 + 7 * i; let y = 310 + i * 37 % 45; corners.push("$x 300 m $x $y l ${x + 6} $y l ${x + 6} 300 l h f\n") }
+    let scale = rule_of(72, 300, 540, 300)
+    for i in 0u64..90 { scale.push(rule_of(72 + 5 * i, 300, 72 + 5 * i, if i % 10 == 0 { 312 } else { 306 })) }
+    let table = ""
+    for i in 0u64..30 { table.push(rule_of(72, 100 + 20 * i, 540, 100 + 20 * i)); if i < 14 { table.push(rule_of(72 + 36 * i, 100, 72 + 36 * i, 680)) } }
+    let boxes = ""
+    for i in 0u64..200 { boxes.push("${72 + 20 * (i % 20)} ${300 + 20 * (i / 20)} 12 12 re S\n") }
+    let curve = "72 300 m\n"
+    for i in 0u64..400 { curve.push("${72 + i} ${300 + i * i % 97} l\n") }
+    curve.push("S\n")
+    let hatch = ""
+    for i in 0u64..300 { let x = 72 + 8 * (i % 50); let y = 300 + 8 * (i / 50); hatch.push(rule_of(x, y, x + 6, y + 6)) }
+    let code = ""
+    for i in 0u64..625 { if i * i % 7 < 3 { code.push("${72 + 3 * (i % 25)} ${300 + 3 * (i / 25)} 3 3 re f\n") } }
+    let marks = "1 0.5 0 rg 0 0 612 792 re f\n${rule_of(10, 20, 30, 20)}${rule_of(20, 10, 20, 30)}${rule_of(580, 20, 600, 20)}"
+    let logo = drawn_words("STONE", 250, 400, 4)
+    for (name, c) in [("bars", bars), ("corners", corners), ("scale", scale), ("table", table), ("boxes", boxes), ("curve", curve), ("hatch", hatch), ("code", code), ("marks", marks), ("logo", logo), ("blank", "")] {
+        let doc = read_whole(pages_with([some_text(72, 700, 3), c.clone()], [], "", ""))
+        assert "$name: ${doc.warning}" == "$name: "
+        assert doc.needs_ocr.len() == 0
+    }
+}

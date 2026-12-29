@@ -1,0 +1,110 @@
+/// Finds words that are no text: letters drawn one by one along a line, and lines of words kept as small pictures.
+namespace fcb.pdf
+
+/// A shape on the page, and how many lines and curves it is made of.
+@derive(Copy)
+priv struct Shape { x0: f32, y0: f32, x1: f32, y1: f32, steps: u32 }
+
+/// Follows the shapes of a page in the order they are drawn, joins them to letters and the letters to rows.
+@derive(Copy)
+priv struct Hand {
+    /// The letter being drawn; without steps there is none.
+    letter: Shape = Shape { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, steps: 0 }
+    /// The row so far: its letters, the height of the tallest, where the last one ends, and the steps of all.
+    count: u32 = 0
+    size: f32 = 0.0
+    end: f32 = 0.0
+    steps: u32 = 0
+    /// Lines on which its letters stand, and how many stand on each.
+    bases: [f32; 3] = [0.0; 3]
+    on: [u32; 3] = [0; 3]
+    /// The different numbers of steps its letters have, up to eight of them.
+    forms: [u32; 8] = [0; 8]
+    kinds: u32 = 0
+    /// The letters of all rows that look like words.
+    words: u32 = 0
+}
+
+/// What is wider or higher than this is no letter of a text.
+priv const LARGEST_LETTER: f32 = 60.0
+
+@overflow(wrap)
+priv fn draw_shape(mut h: Hand, s: Shape) {
+    let wide = s.x1 - s.x0
+    let high = s.y1 - s.y0
+    if wide > LARGEST_LETTER || high > LARGEST_LETTER || wide < 0.7 && high < 0.7 { return }
+    let l = h.letter
+    if l.steps > 0 {
+        // The strokes of a letter stand over each other.
+        let u = Shape { x0: f32_min(l.x0, s.x0), y0: f32_min(l.y0, s.y0), x1: f32_max(l.x1, s.x1), y1: f32_max(l.y1, s.y1), steps: l.steps.saturating_add(s.steps) }
+        let most = if h.count > 0 { 1.5 * h.size } else { LARGEST_LETTER }
+        if s.x0 < l.x1 && s.x1 > l.x0 && u.y1 - u.y0 <= most && u.x1 - u.x0 <= 1.6 * f32_max(u.y1 - u.y0, h.size) { h.letter = u; return }
+        end_letter(mut h)
+    }
+    h.letter = s
+}
+
+/// Puts the letter that is done at the end of the row, or starts the next row with it.
+@overflow(wrap)
+priv fn end_letter(mut h: Hand) {
+    let l = h.letter
+    let high = l.y1 - l.y0
+    if h.count > 0 {
+        let size = f32_max(h.size, high)
+        let gap = l.x0 - h.end
+        let level = for i in 0..3 { if h.on[i] > 0 && off(h.bases[i], l.y1) <= 0.5 * size { break true } } else { false }
+        if !level || gap < -0.3 * size || gap > 1.2 * size || h.count > 1 && high > 1.6 * h.size { end_row(mut h) }
+    }
+    h.size = f32_max(h.size, high)
+    h.end = l.x1
+    h.count += 1
+    h.steps = h.steps.saturating_add(l.steps)
+    for i in 0..3 {
+        if h.on[i] == 0 { h.bases[i] = l.y1 }
+        if off(h.bases[i], l.y1) <= 0.08 * h.size { h.on[i] += 1; break }
+    }
+    let known = for i in 0..h.kinds.to_u64() { if h.forms[i] == l.steps { break true } } else { false }
+    if !known && h.kinds < 8 { h.forms[h.kinds.to_u64()] = l.steps; h.kinds += 1 }
+    h.letter.steps = 0
+}
+
+/// Counts the row that is done if it looks like words. Bars, ticks and boxes in a row are all made the same way,
+/// and letters are not; most letters stand on one line.
+@overflow(wrap)
+priv fn end_row(mut h: Hand) {
+    let level = larger32(larger32(h.on[0], h.on[1]), h.on[2])
+    let varied = h.kinds >= 3 && (h.count > 12 || h.kinds * 4 >= h.count)
+    if h.count >= 4 && varied && level * 2 >= h.count && h.steps >= 2 * h.count && h.size >= 2.0 { h.words = h.words.saturating_add(h.count) }
+    h = Hand { letter: h.letter, words: h.words }
+}
+
+@inline priv fn larger32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+/// How many letters the shapes drawn so far make up.
+priv fn letters_drawn(h: Hand) -> u32 {
+    let all = h
+    if all.letter.steps > 0 { end_letter(mut all) }
+    end_row(mut all)
+    all.words
+}
+
+/// How many pictures are as high as a line of text and stand on one line with the picture before or after them,
+/// which is as high and not as wide. Some programs keep each word, or a few, as such a picture.
+@overflow(wrap)
+priv fn words_pictured(pictures: Vec<Box>) -> u32 {
+    let n: u32 = 0
+    for i in 0..pictures.len() {
+        let a = pictures[i]
+        let high = high_of(a)
+        if high < 4.0 || high > 40.0 { continue }
+        for j in larger(i, 1) - 1..lesser(i + 2, pictures.len()) {
+            let b = pictures[j]
+            let gap = fmax(a.x0, b.x0) - fmin(a.x1, b.x1)
+            let level = apart(a.y0, b.y0) < 1.0 && apart(a.y1, b.y1) < 1.0
+            if level && apart(wide_of(a), wide_of(b)) > 1.0 && gap < high && gap > 0.0 - high { n += 1; break }
+        }
+    }
+    n
+}
+
+@inline priv fn apart(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
