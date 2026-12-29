@@ -227,6 +227,12 @@ pub fn Jobs.landed(mut j: Jobs, id: str, task: Task, move got: Landed, move doc:
     true
 }
 
+/// The site put `task` off for `wait_ms`: `Crawl.put_off` of job `id`.
+pub fn Jobs.put_off(mut j: Jobs, id: str, task: Task, wait_ms: u64, now_ms: u64) -> bool {
+    let at = j.find(id) ?? return false
+    j.jobs[at].crawl.put_off(task, wait_ms, now_ms)
+}
+
 /// Drops finished jobs, oldest first, and stops job `id` when that is not enough.
 priv fn Jobs.make_room(mut j: Jobs, id: str) {
     let i: u64 = 0

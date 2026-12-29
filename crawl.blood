@@ -5,8 +5,9 @@ namespace fcb
 priv fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
 
 /// A sitemap. One on another site, such as a CDN, is read only over https and never from a private
-/// address, so that a stranger's robots.txt cannot poke at this network.
-priv fn fetch_sitemap(url: str, domain: str, timeout_ms: u64) -> str needs { Web, http.HostLookup } {
+/// address, so that a stranger's robots.txt cannot poke at this network. `pause` is how long the site
+/// asks to be left alone first.
+priv fn fetch_sitemap(url: str, domain: str, timeout_ms: u64, mut pause: u64) -> str needs { Web, http.HostLookup } {
     let deadline = deadline_in(timeout_ms)
     let at = url.clone()
     for _ in 0..(HOPS_MAX + 1) {
@@ -15,6 +16,7 @@ priv fn fetch_sitemap(url: str, domain: str, timeout_ms: u64) -> str needs { Web
         if api.site_domain(api.bare_host(u.host)) != domain && (u.scheme != "https" || is_private_url(at)) { return "" }
         let r = Web.send(request(at, std.num.max(ms_until(deadline), 1)), false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return "" }
         if r.is_ok() { return sitemap_text(mut r) }
+        pause = pause_asked(r)
         if r.status < 300 || r.status >= 400 { return "" }
         at = (std.url.resolve(at, r.header("Location") ?? "") catch { std.Malformed { .. } => return "" }).href()
     }
@@ -38,30 +40,37 @@ priv fn scrape_stop(t: api.Task, spec: api.ScrapeSpec) -> Landing needs { Conver
     if status != 404 || bare == t.url || t.url.contains("#") { return l }
     let other = scrape_local(bare, spec, t.follow, t.want_links, t.named)
     let found = match other.got { .Page(p) => p.status < 400, _ => false }
-    if found { other } else { l }
+    if found || other.pause_ms > 0 { other } else { l }
 }
 
 /// Fetches what one task of a crawl, a batch or a map asks for. With `strict`, a page that is not
-/// there is an error; otherwise it is what the site answered.
-pub fn run_task(t: api.Task, spec: api.ScrapeSpec, strict: bool) -> (api.Landed, Option<Landing>) needs { Converter, Web, http.HostLookup } {
+/// there is an error; otherwise it is what the site answered. Last comes how long the site asks to be
+/// left alone, in ms, for `Crawl.put_off`.
+pub fn run_task(t: api.Task, spec: api.ScrapeSpec, strict: bool) -> (api.Landed, Option<Landing>, u64) needs { Converter, Web, http.HostLookup } {
     match t.purpose {
         .Robots => {
-            let r = fetch(t.url, t.timeout_ms) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return (.Robots(api.Robots {}), .None) }
-            (.Robots(if r.is_ok() { api.parse_robots(body_text(mut r) ?? "") } else { api.Robots {} }), .None)
+            let r = fetch(t.url, t.timeout_ms) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return (.Robots(api.Robots {}), .None, 0) }
+            let pause = pause_asked(r)
+            (.Robots(if r.is_ok() { api.parse_robots(body_text(mut r) ?? "") } else { api.Robots {} }), .None, pause)
         }
-        .Sitemap => (.Sitemap(api.read_sitemap(fetch_sitemap(t.url, t.site, t.timeout_ms))), .None),
+        .Sitemap => {
+            let pause: u64 = 0
+            let text = fetch_sitemap(t.url, t.site, t.timeout_ms, mut pause)
+            (.Sitemap(api.read_sitemap(text)), .None, pause)
+        }
         .Page => {
             let l = scrape_stop(t, spec)
-            if l.moved.len() > 0 { return (.Moved { to: l.moved }, .None) }
+            if l.moved.len() > 0 { return (.Moved { to: l.moved }, .None, 0) }
+            let pause = l.pause_ms
             let fault = match l.got {
                 .Page(p) => if strict && p.status >= 400 { api.Fault { code: "HTTP_ERROR", error: "HTTP ${p.status}" } } else { api.Fault { code: "", error: "" } },
                 .Failed(f) => api.Fault { code: f.code.clone(), error: f.error.clone() },
                 .Document { .. } => api.Fault { code: "", error: "" },
             }
-            if fault.code.len() > 0 { return (.Failed(fault), .None) }
+            if fault.code.len() > 0 { return (.Failed(fault), .None, pause) }
             let url = match l.got { .Page(p) => p.url.clone(), _ => t.url.clone() }
             let links = std.mem.take(mut l.links)
-            (.Page { url, links }, .Some(l))
+            (.Page { url, links }, .Some(l), pause)
         }
     }
 }
@@ -92,16 +101,16 @@ priv struct Run {
 /// Hands out what the crawl wants done, and closes the channel once that is nothing any more.
 priv fn pump(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>) needs { std.sys.Clock, std.sys.Stdio } {
     loop {
-        let (step, slow) = m.with { mut r =>
+        let (step, slow, told) = m.with { mut r =>
             let step = r.crawl.next(now_ms())
             let slow = if r.told { 0 } else { r.crawl.site_delay_ms() }
             if slow > 0 { r.told = true }
-            (step, slow)
+            (step, slow, std.mem.take(mut r.crawl.told))
         }
+        for line in told { std.sys.Stdio.eprintln(one_line(line)) }
         if slow > 0 { std.sys.Stdio.eprintln("This site's robots.txt asks for ${if slow % 1000 == 0 { "${slow / 1000}" } else { "${slow.to_f64() / 1000.0}" }} s between pages, so they are fetched one at a time. --delay SECONDS sets another pace.") }
         match step {
             .Fetch(t) => { let _ = ch.try_send(t) }
-            // Between two pages of a crawl with a delay nothing else is running.
             .Wait { ms } => std.sys.Clock.sleep(std.time.millis(ms.to_i64())),
             .Busy => break,
             .Done => { ch.close(); break }
@@ -119,7 +128,8 @@ priv fn page_made(t: api.Task, spec: api.ScrapeSpec, move l: Landing, as_json: b
 priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spec: api.ScrapeSpec, strict: bool, as_json: bool) needs { Converter, Web, http.HostLookup, std.sys.Clock, std.sys.Stdio } {
     loop {
         let t = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
-        let (landed, page) = run_task(t, spec, strict)
+        let (landed, page, pause) = run_task(t, spec, strict)
+        if pause > 0 && m.with({ mut r => r.crawl.put_off(t, pause, now_ms()) }) { pump(m, ch); continue }
         let made: Vec<CrawlPage> = []
         if move page is .Some(l) { made.push(page_made(t, spec, move l, as_json)) }
         m.with { mut r => if r.crawl.landed(t, landed, now_ms()) { r.pages.append_move(std.mem.take(mut made)) } }
@@ -147,11 +157,18 @@ pub fn run_crawl(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOut
 }
 
 /// Runs a map: its steps come one after another. Adds to `warnings` why its page could not be read.
-pub fn run_map(move crawl: api.Crawl, search: str, mut warnings: Vec<str>) -> Vec<str> needs { Converter, Web, http.HostLookup } {
+pub fn run_map(move crawl: api.Crawl, search: str, mut warnings: Vec<str>) -> Vec<str> needs { Converter, Web, http.HostLookup, std.sys.Clock, std.sys.Stdio } {
     let spec = api.ScrapeSpec {}
-    while crawl.next(now_ms()) is .Fetch(t) {
-        let (landed, _) = run_task(t, spec, true)
-        let _ = crawl.landed(t, landed, now_ms())
+    loop {
+        match crawl.next(now_ms()) {
+            .Fetch(t) => {
+                let (landed, _, pause) = run_task(t, spec, true)
+                if pause == 0 || !crawl.put_off(t, pause, now_ms()) { let _ = crawl.landed(t, landed, now_ms()) }
+                for line in std.mem.take(mut crawl.told) { std.sys.Stdio.eprintln(one_line(line)) }
+            }
+            .Wait { ms } => std.sys.Clock.sleep(std.time.millis(ms.to_i64())),
+            .Busy | .Done => break,
+        }
     }
     for e in crawl.errors { warnings.push("${e.url} could not be read, so its links are missing: ${e.error}") }
     let links = crawl.links(search)

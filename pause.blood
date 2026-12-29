@@ -1,0 +1,44 @@
+/// Retry-After: how long a site asks to be left alone.
+namespace fcb
+
+/// The wait that a 429 or a 503 asks for, in milliseconds, and 0 when it asks for none. A date counts
+/// from the reply's own Date, so that it does not matter whether the clocks agree.
+pub fn pause_asked(r: http.ClientResponse) -> u64 {
+    if r.status != 429 && r.status != 503 { return 0 }
+    let v = (r.header("Retry-After") ?? "").trim()
+    if v.len() == 0 { return 0 }
+    let seconds = std.num.parse_u64(v) catch {
+        std.Overflow { .. } => std.u64.MAX,
+        std.Malformed { .. } => {
+            let until = seconds_of(v) ?? return 0
+            until.saturating_sub(seconds_of(r.header("Date") ?? "") ?? return 0)
+        }
+    }
+    // "0" is an answer too.
+    std.num.max(seconds.saturating_mul(1000), 1)
+}
+
+priv const MONTHS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+
+/// Seconds since 1970 of a date as HTTP writes it: "Sun, 06 Nov 1994 08:49:37 GMT".
+priv fn seconds_of(date: str) -> Option<u64> {
+    let t = date[((date.find(",") ?? return .None) + 1)..].trim()
+    let parts: Vec<str> = [p.clone() for p in t.split(" ") if p.len() > 0]
+    if parts.len() != 5 || parts[1].len() != 3 { return .None }
+    let clock = parts[3].split(":")
+    if clock.len() != 3 { return .None }
+    let month = (MONTHS.find(std.text.ascii_lower_str(parts[1])) ?? return .None)
+    let day = number_in(parts[0], 1, 31) ?? return .None
+    let year = number_in(parts[2], 1970, 9999) ?? return .None
+    let hour = number_in(clock[0], 0, 23) ?? return .None
+    let minute = number_in(clock[1], 0, 59) ?? return .None
+    let second = number_in(clock[2], 0, 60) ?? return .None
+    if month % 3 != 0 { return .None }
+    let on = std.time.date(year.to_i32(), std.time.Month((month / 3 + 1).to_u8()), std.time.Day(day.to_u8())) catch { std.Malformed { .. } => return .None }
+    .Some(std.time.days_from_civil(on).to_u64() * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+priv fn number_in(text: str, least: u64, most: u64) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { std.Overflow { .. } | std.Malformed { .. } => return .None }
+    if n < least || n > most { .None } else { .Some(n) }
+}

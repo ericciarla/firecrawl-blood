@@ -88,7 +88,7 @@ pub fn is_same_site(named: str, url: str) -> bool {
 
 pub enum Step {
     Fetch(Task)
-    /// A crawl delay: ask again in `ms`.
+    /// A crawl delay, or a pause the site asked for: ask again in `ms`.
     Wait { ms: u64 }
     /// Everything there is to do is being done: ask again after the next `landed`.
     Busy
@@ -130,6 +130,9 @@ priv struct Stop {
     depth: u64 = 0
     /// Redirects in a row that led here.
     hops: u64 = 0
+    /// How often the site put it off, and whether it did so for longer than this job waits.
+    put_off: u64 = 0
+    refused: bool = false
 }
 
 pub struct Crawl {
@@ -159,6 +162,14 @@ pub struct Crawl {
     /// Links in their canonical form.
     visited: std.SecureMap<str, bool>
     next_at_ms: u64 = 0
+    /// What the site put off: pages by their index, and a sitemap.
+    again: Vec<u64> = []
+    sitemap_again: str = ""
+    /// Until when nothing is fetched, how long that was for in all, and how many answers in a row
+    /// asked for more than there is.
+    paused_until_ms: u64 = 0
+    paused_ms: u64 = 0
+    refusals: u64 = 0
     /// What a person who waits for this job should hear. The host takes the lines out.
     pub told: Vec<str> = []
     /// A map's links, in the order found.
@@ -175,6 +186,12 @@ priv const SITEMAPS_QUEUED: u64 = 1000
 priv const SEARCH_MS: u64 = 10_000
 /// The most addresses that one sitemap may hold, by their protocol. A search looks at no more of one.
 priv const SITEMAP_URLS: u64 = 50_000
+/// The most that all pauses for Retry-After may come to.
+priv const PAUSES_MS: u64 = 30_000
+/// How often one page may be put off.
+priv const PUT_OFF_MAX: u64 = 5
+/// After so many answers in a row that ask for a longer pause, the site is left alone.
+priv const REFUSALS_MAX: u64 = 3
 priv const ROBOTS_TIMEOUT_MS: u64 = 10_000
 priv const SITEMAP_TIMEOUT_MS: u64 = 15_000
 
@@ -240,7 +257,7 @@ pub fn Crawl.page_spec(c: Crawl) -> ScrapeSpec { c.spec.page.clone() }
 
 /// Pages known so far that fit in the limit, and those already here.
 pub fn Crawl.counts(c: Crawl) -> (u64, u64) {
-    let waiting = c.active + (c.stops.len() - c.sent)
+    let waiting = c.active + c.again.len() + (c.stops.len() - c.sent)
     let total = std.num.min(c.kept.saturating_add(waiting), std.num.max(c.spec.limit, c.kept))
     (if c.stage == Stage.Done { c.kept } else { total }, c.kept)
 }
@@ -272,8 +289,8 @@ priv fn Crawl.start_sitemaps(mut c: Crawl) {
 
 /// Everything but the pages is fetched one at a time.
 priv fn Crawl.next_sitemap(mut c: Crawl, now_ms: u64) -> Option<Task> {
-    if c.listed.len() >= c.listed_cap { return .None }
-    let url = ""
+    if c.listed.len() >= c.listed_cap || c.refusals >= REFUSALS_MAX { return .None }
+    let url = std.mem.take(mut c.sitemap_again)
     while url.len() == 0 && c.sitemap_at < c.sitemaps.len() {
         if c.sitemaps_read.len() >= SITEMAPS_MAX { c.cut_short = true; return .None }
         let u = c.sitemaps[c.sitemap_at].clone()
@@ -330,11 +347,13 @@ priv fn Crawl.offer(mut c: Crawl, link: str, depth: u64) {
 pub fn Crawl.next(mut c: Crawl, now_ms: u64) -> Step {
     if c.stage == Stage.Robots {
         if c.active > 0 { return .Busy }
+        if c.paused_until_ms > now_ms { return .Wait { ms: c.paused_until_ms - now_ms } }
         c.active = 1
         return .Fetch(Task { url: "${c.origin()}/robots.txt", purpose: .Robots, timeout_ms: ROBOTS_TIMEOUT_MS, follow: true, site: c.scope.domain.clone() })
     }
     if c.stage == Stage.Sitemaps {
         if c.active > 0 { return .Busy }
+        if c.paused_until_ms > now_ms { return .Wait { ms: c.paused_until_ms - now_ms } }
         if c.next_sitemap(now_ms) is .Some(t) {
             c.active = 1
             return .Fetch(t)
@@ -342,11 +361,11 @@ pub fn Crawl.next(mut c: Crawl, now_ms: u64) -> Step {
         c.start_pages()
     }
     if c.stage == Stage.Done { return .Done }
-    if c.sent < c.stops.len() && c.kept + c.active < c.spec.limit {
+    if (c.again.len() > 0 || c.sent < c.stops.len()) && c.kept + c.active < c.spec.limit {
         if c.active >= c.width() { return .Busy }
-        if c.next_at_ms > now_ms { return .Wait { ms: c.next_at_ms - now_ms } }
-        let i = c.sent
-        c.sent += 1
+        let at_ms = std.num.max(c.next_at_ms, c.paused_until_ms)
+        if at_ms > now_ms { return .Wait { ms: at_ms - now_ms } }
+        let i = c.again.remove(0) catch { NotFound { .. } => { c.sent += 1; c.sent - 1 } }
         c.active += 1
         let links = match c.kind {
             .Crawl => c.stops[i].depth < c.spec.max_depth && c.spec.sitemap != SitemapUse.Only,
@@ -380,7 +399,8 @@ pub fn Crawl.landed(mut c: Crawl, task: Task, move got: Landed, now_ms: u64) -> 
     let delay = c.delay_ms()
     if delay > 0 { c.next_at_ms = now_ms.saturating_add(delay) }
     let stop = c.stops[task.index].clone()
-    match move got {
+    if !stop.refused { c.refusals = 0 }
+    let counts = match move got {
         .Page { url, links } => {
             c.kept += 1
             if c.kind == Kind.Map {
@@ -392,14 +412,58 @@ pub fn Crawl.landed(mut c: Crawl, task: Task, move got: Landed, now_ms: u64) -> 
             true
         }
         .Moved { to } => { c.moved(stop, to, now_ms); false }
-        .Failed(f) => { c.errors.push(PageFault { url: stop.url, code: f.code, error: f.error, at_ms: now_ms }); false }
+        .Failed(f) => { c.errors.push(PageFault { url: stop.url.clone(), code: f.code, error: f.error, at_ms: now_ms }); false }
         .Robots(_) | .Sitemap(_) => false,
     }
+    if stop.refused && c.refusals >= REFUSALS_MAX { c.give_up(now_ms) }
+    counts
+}
+
+/// For a task that the site answered with "come back in `wait_ms`". Answers whether the job does: it
+/// then fetches nothing until that is over, and asks for the same thing again. If it does not, hand in
+/// what came with `landed`. Pages of a batch are on many sites, and one does not hold up the others.
+pub fn Crawl.put_off(mut c: Crawl, task: Task, wait_ms: u64, now_ms: u64) -> bool {
+    if c.stage == Stage.Done || c.active == 0 || c.kind == Kind.Batch { return false }
+    let page = task.purpose == Purpose.Page
+    if page && (task.index >= c.stops.len() || site_domain(host_key(task.url)) != c.scope.domain) { return false }
+    if page && c.stops[task.index].put_off >= PUT_OFF_MAX { return false }
+    // Pages that were fetched side by side share one pause.
+    let until = now_ms.saturating_add(std.num.max(wait_ms, 1000))
+    let more = until.saturating_sub(std.num.max(c.paused_until_ms, now_ms))
+    if c.paused_ms.saturating_add(more) > PAUSES_MS {
+        c.refusals += 1
+        if page { c.stops[task.index].refused = true } else { c.told.push("${clip(task.url)} asks for a longer pause than fcb makes (${PAUSES_MS / 1000} s in all), so it was not read.") }
+        return false
+    }
+    c.paused_ms += more
+    c.paused_until_ms = std.num.max(c.paused_until_ms, until)
+    if more >= 1000 { c.told.push("The site asks for a pause, so nothing is fetched for ${(until - now_ms + 999) / 1000} s.") }
+    c.active -= 1
+    match task.purpose {
+        .Robots => {}
+        .Sitemap => c.sitemap_again = task.url.clone(),
+        .Page => {
+            c.next_at_ms = now_ms.saturating_add(c.delay_ms())
+            c.stops[task.index].put_off += 1
+            c.again.push(task.index)
+        }
+    }
+    true
+}
+
+/// Leaves the site alone: what was not fetched yet is an error.
+priv fn Crawl.give_up(mut c: Crawl, now_ms: u64) {
+    let left = std.mem.take(mut c.again)
+    while c.sent < c.stops.len() { left.push(c.sent); c.sent += 1 }
+    if left.len() == 0 { return }
+    for i in left { let url = c.stops[i].url.clone(); c.miss(url, "HTTP_ERROR", "not fetched, because the site asks for a longer pause than fcb makes", now_ms) }
+    c.told.push("The site asks for a longer pause than fcb makes (${PAUSES_MS / 1000} s in all), so ${left.len()} more page(s) were not fetched.")
 }
 
 /// With a search or patterns, an address that they drop does not count towards the limit. What is read
 /// beyond the point where it would have counted is for the search alone, which has a limit of its own.
 priv fn Crawl.read(mut c: Crawl, s: Sitemap, now_ms: u64) {
+    if s.urls.len() > 0 { c.refusals = 0 }
     let choosy = c.is_choosy()
     let most = if choosy { std.num.max(SITEMAP_URLS, c.listed_cap) } else { s.urls.len() }
     if s.urls.len() > most { c.cut_short = true }

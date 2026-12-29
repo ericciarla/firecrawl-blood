@@ -122,7 +122,7 @@ priv fn cmd_scrape(a: Args) -> u8 needs { Converter, Web, Uplink, http.HostLooku
     if failed { 1 } else { 0 }
 }
 
-priv fn cmd_map(a: Args) -> u8 needs { Converter, Web, http.HostLookup, std.sys.Stdio, std.sys.Random } {
+priv fn cmd_map(a: Args) -> u8 needs { Converter, Web, http.HostLookup, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let o = a.site_options()
     o.text("url", a.targets[0])
     match move call_of(api_config(), "/v2/map", o) {

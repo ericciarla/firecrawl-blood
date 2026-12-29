@@ -91,7 +91,8 @@ priv fn origin_of(url: str) -> str {
 }
 
 /// GET of a page to convert, markdown welcome. A site that refuses with a 4xx is asked once more
-/// for HTML alone, unless it said to slow down; if that is refused too, the first reply stands.
+/// for HTML alone, unless it said to slow down; if that is refused too, the first reply stands,
+/// except when the second asks for a pause.
 /// `away` says that `url` is not on the site the headers are for, and afterwards that the reply isn't.
 pub fn fetch_page(url: str, timeout_ms: u64, follow: bool, headers: Vec<(str, str)>, mut away: bool) -> http.ClientResponse needs { Web } fails { http.ClientError } {
     let deadline = deadline_in(timeout_ms)
@@ -102,7 +103,7 @@ pub fn fetch_page(url: str, timeout_ms: u64, follow: bool, headers: Vec<(str, st
     let left = ms_until(deadline)
     if left == 0 { return r }
     let html = send_until(request_for(url, left, ACCEPT_HTML, mine), deadline, follow, mut away) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return r }
-    if html.status < 400 { html } else { r }
+    if html.status < 400 || pause_asked(html) > 0 { html } else { r }
 }
 
 priv fn gunzip(b: Vec<u8>) -> Option<Vec<u8>> {
