@@ -1,7 +1,7 @@
 namespace fcb.mcp
 
 priv fn world(claude: str) -> std.sys.EnvMap {
-    std.sys.EnvMap.from([("HOME", "/h"), ("PATH", "/usr/bin:/opt/bin"), ("CLAUDE_CONFIG_DIR", claude.clone())]) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    std.sys.EnvMap.from([("HOME", "/h"), ("USERPROFILE", "/h"), ("PATH", "/usr/bin:/opt/bin"), ("CLAUDE_CONFIG_DIR", claude.clone())]) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
 }
 
 priv fn put_file(path: str, s: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -53,7 +53,7 @@ test "init says what it cannot do" {
 }
 
 test "init never writes a key, and says which tools may not get it" {
-    let env = std.sys.EnvMap.from([("HOME", "/h"), ("FIRECRAWL_API_KEY", "fc-secret"), ("FIRECRAWL_CLOUD", "off")])?
+    let env = std.sys.EnvMap.from([("HOME", "/h"), ("USERPROFILE", "/h"), ("FIRECRAWL_API_KEY", "fc-secret"), ("FIRECRAWL_CLOUD", "off")])?
     provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
         let names = ["claude-code", "claude-desktop", "cursor", "windsurf", "gemini", "codex"]
         for n in names { assert init("1", "/fcb", ["--agent", n.clone()]) == 0 }
