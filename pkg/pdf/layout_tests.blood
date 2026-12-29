@@ -337,6 +337,16 @@ test "a numbered paragraph with an indented first line stays whole" {
     assert out.contains("public.\n") && out.contains("2. The master of the vessel")
 }
 
+test "a paragraph whose title is set in small capitals stays whole" {
+    let text = ""
+    for (head, y) in [("REIMBURSEMENTS FROM HARBOUR FUNDS", 700u64), ("TEMPORARY EXEMPTIONS OF VESSELS", 660)] {
+        text.push("BT /F 14 Tf 72 $y Td (\\(2\\) ) Tj /F 9.8 Tf ($head) Tj /F 14 Tf (. The fee made by) Tj ET\n")
+        text.push(put("F", 14, 72, y - 15, "section four shall apply to every vessel that enters the harbour"))
+    }
+    let out = text_from(text)
+    assert out.contains("The fee made by section four shall apply") && !out.contains("The fee made by\n")
+}
+
 test "small raised figures belong to the line they rise from" {
     let menu = ""
     for (name, whole, cents, y) in [("Herring", "3", "29", 700u64), ("Smoked eel", "7", "85", 688), ("Rye bread", "2", "49", 676), ("Apple cake", "4", "69", 664)] {

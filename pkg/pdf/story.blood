@@ -590,7 +590,9 @@ priv fn relation(st: Story, start: u64, i: u64) -> u8 {
     if gap <= 0.2 * size || p.x1 < n.x0 || n.x1 < p.x0 { return NEW_BLOCK }
     // Small capitals at the start of a paragraph may fill its first line.
     let capitals = p.size < n.size && p.size > 0.65 * n.size && p.big > 6 && p.small * 6 < p.big && !ends_sentence(p.last) && gap < 1.4 * n.size && p.x1 > st.flows[p.flow.to_u64()].x1 - 1.5 * size
-    if off(p.size, n.size) > 0.12 * size && p.chars > 3 && n.chars > 3 && !capitals { return NEW_BLOCK }
+    // A line that begins with a title in small capitals counts as small, though its text goes on in the size of the next line.
+    let titled = p.size < n.size && p.size > 0.65 * n.size && p.small > 0 && is_small(n.lead) && !ends_sentence(p.last) && gap < 1.4 * n.size
+    if off(p.size, n.size) > 0.12 * size && p.chars > 3 && n.chars > 3 && !capitals && !titled { return NEW_BLOCK }
     if p.heading != n.heading { return NEW_BLOCK }
     let leading = leading_at(st, i)
     if n.heading != 0 && gap < 2.6 * size { return GOES_ON }
