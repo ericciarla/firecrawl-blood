@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+**Added**
+
+- `crawl --out` saves each page soon after it came, instead of all of them at the end, and `--resume` goes on with a crawl that was stopped. It fetches only what is missing, tries failed pages again, and can extend a crawl with a higher `--limit`. The [guide](GUIDE.md#use) has the details. ([@popisec22](https://github.com/popisec22) proposed this with [#18](https://github.com/kllymx/firecrawl-blood/pull/18))
+
+**Changed**
+
+- A crawl into a folder leaves a hidden file there, such as `.fcb-crawl-docs.firecrawl.dev.jsonl`, for `--resume`.
+- `crawl --out` ends when a page can't be written, for instance because the disk is full, or at once when the folder can't be made. Before, it fetched every page first.
+- A crawl into a folder needs less memory, because it doesn't keep the pages.
+
 ## 0.4.1
 
 Crawls and maps cope better with large and busy sites, and fcb can trust certificates of your own next to the system's. Three pull requests by [@popisec22](https://github.com/popisec22) are behind most of this: [#15](https://github.com/kllymx/firecrawl-blood/pull/15), [#16](https://github.com/kllymx/firecrawl-blood/pull/16) and [#17](https://github.com/kllymx/firecrawl-blood/pull/17). Thank you!

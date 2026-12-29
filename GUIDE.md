@@ -16,6 +16,7 @@ export FIRECRAWL_CLOUD=off
 ./fcb scrape https://example.com --header 'Accept-Language: de' --timeout 10000
 
 ./fcb crawl https://docs.firecrawl.dev/ --limit 100 --out docs   # one Markdown file per page, an index on stdout
+./fcb crawl https://docs.firecrawl.dev/ --limit 100 --out docs --resume   # goes on where that one stopped
 ./fcb crawl https://docs.firecrawl.dev/ --include '^/api-reference/' --exclude '/v1/'
 ./fcb crawl https://example.com --max-depth 2 --entire-domain --delay 0.5
 ./fcb map https://docs.firecrawl.dev/ --search scrape --limit 50  # {"success":true,"links":[...]}
@@ -32,6 +33,10 @@ export FIRECRAWL_CLOUD=off
 **Office files** come back as Markdown too: DOCX, PPTX, XLSX, XLSB, DOC, PPT, XLS, ODT, ODS, ODP, RTF and EPUB. For these and for PDFs it doesn't matter what type the site gives them. AI agents can also read files on this machine, through `fcb mcp`. A document may unpack to 128 MiB and become 32 MiB of Markdown. Beyond that it is cut short with a warning, or refused. So is one that is damaged or needs a password. fcb converts as many at once as the machine has cores, and the others wait their turn within their `--timeout`.
 
 **Crawls** follow links from the first page, below its path unless you say `--entire-domain`, and read the site's sitemaps, unless you say `--no-sitemap`. `--concurrency` (8, at most 64) pages are fetched side by side. `--include` and `--exclude` are regular expressions for the path, can be repeated, and need no `^` to match in the middle. Look-around and back-references (`(?=x)`, `\1`) aren't supported. The first page is always read. Links that end in `.pdf`, `.docx`, `.zip` and other endings of files are not followed, as in Local. Scrape those by their address. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses, and lists the pages that failed. Without it, you get one JSON document with every page.
+
+**A crawl that was stopped.** With `--out`, each page is saved soon after it came, so what a crawl had is there however it ended. The same command with `--resume` fetches the rest: pages that are in the folder stay as they are, those that failed or whose file is gone are tried again, and the sitemaps are read again. It needs the same address and the same options that choose pages or parts of them, such as `--include`, `--max-depth` or `--full-page`; with others it stops and says which. `--limit`, `--concurrency`, `--delay` and `--timeout` may change, so a higher `--limit` also extends a crawl that is complete. Give each `--header` again, because fcb doesn't write them down. Without `--resume` a crawl starts over.
+
+What a crawl knows is in a hidden file in the folder, such as `.fcb-crawl-docs.firecrawl.dev.jsonl`. It stays there when the crawl is complete. Delete it if you won't go on with that crawl. While a crawl runs, a page may still get another number, because the numbers follow the order in which pages were found and leave out those that failed. The numbers are final when it ends, or change once more when `--resume` finds a page that had failed. A crawl that can't write a page, for instance because the disk is full, ends there with an error. Two crawls of one site can't share a folder at the same time: the second one saves its pages at its end, with a warning. Crawls of different sites can.
 
 **A site's own pace.** robots.txt is obeyed unless you pass `--ignore-robots`. If it asks for a pause between pages, fcb keeps it, fetches one page at a time and says so. `--delay SECONDS` sets another pause.
 
@@ -177,7 +182,7 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 
 | File | What it does |
 |---|---|
-| `main.blood`, `args.blood` | The commands and their flags, and `crawl --out` files |
+| `main.blood`, `args.blood` | The commands and their flags |
 | `fetch.blood` | Request headers, redirects, gzip, certificate roots, the metadata-address guard |
 | `roots_extra.blood` | The certificates that `--ca-file` and `FCB_CA_FILE` add |
 | `scrape.blood` | One page: fetch, block detection, Cloud fallback |
@@ -185,6 +190,7 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 | `html.blood`, `markdown.blood`, `tables.blood`, `code.blood`, `formula.blood`, `escape.blood`, `links.blood`, `edges.blood` | The tree as Markdown |
 | `head.blood` | Metadata |
 | `crawl.blood`, `pause.blood` | Runs the crawls and maps that `pkg/api` plans. What a site's `Retry-After` asks for |
+| `folder.blood` | The files of `crawl --out`, and the journal that `--resume` goes on from |
 | `serve.blood` | The server |
 | `cloud.blood`, `private.blood`, `login.blood` | Firecrawl Cloud, what must not go there, and signing in |
 | `mcp_host.blood` | `fcb mcp` and `fcb init`: what the MCP package needs from the program |
@@ -196,5 +202,5 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 | `pkg/pdf` | PDFs to Markdown. `pkg/pdftool` has its fuzzer, and `tools/mktables.py` there generates `tables.blood` |
 | `pkg/office` | Office files to Markdown. `pkg/officetool` has its fuzzer |
 | `pkg/charset` | Text from bytes in any charset a page declares, with the WHATWG tables, generated by `tools/mkcharsets.py` |
-| `tests/` | Sites, addresses and callers that misbehave, on loopback: `python3 tests/crawl_hostile.py ./fcb`. `ca_file.py` is about certificates. `fuzz.py` makes up broken pages, API requests and MCP messages |
+| `tests/` | Sites, addresses and callers that misbehave, on loopback: `python3 tests/crawl_hostile.py ./fcb`. `crawl_resume.py` kills crawls and goes on with them. `ca_file.py` is about certificates. `fuzz.py` makes up broken pages, API requests and MCP messages |
 | `*_tests.blood` | Unit tests |
