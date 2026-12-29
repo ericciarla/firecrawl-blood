@@ -29,6 +29,63 @@ test "a PDF is read on this machine, and says which text it lacks" {
     }
 }
 
+/// A PDF with a page for each of `pages`: its text, or a picture where that is empty.
+priv fn pdf_of(pages: [str]) -> Vec<u8> {
+    let kids = ""
+    let rest = ""
+    for i in 0..pages.len() {
+        let drawn = if pages[i].len() > 0 { "BT /F 12 Tf 20 100 Td (${pages[i]}) Tj ET" } else { "q 200 0 0 200 0 0 cm /I Do Q" }
+        kids.push("${10 + i * 2} 0 R ")
+        rest.push("${10 + i * 2} 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents ${11 + i * 2} 0 R/Resources<</Font<</F 5 0 R>>/XObject<</I 6 0 R>>>>>>endobj\n${11 + i * 2} 0 obj<</Length ${drawn.len()}>>stream\n$drawn\nendstream endobj\n")
+    }
+    std.bytes.of_str("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count ${pages.len()}/Kids[$kids]>>endobj\n5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n6 0 obj<</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8/Length 1>>stream\nA\nendstream endobj\n$rest")
+}
+
+/// Scrapes a PDF from `url` with a cloud that answers `status` and `answer`.
+priv fn scrape_pdf(pages: [str], url: str, cloud: CloudCfg, status: u16, answer: str) -> ScrapedPage {
+    let asked: http.StubRoute = http.StubRoute { matcher: .Exact { path: "/v2/scrape" }, reply: .Ok { status, body: std.bytes.of_str(answer) } }
+    provide { Names, http.Client.Stub(http.ClientStubConfig { routes: [asked], default_reply: .Some(.Ok { status: 200, body: pdf_of(pages) }) }), Direct } { scrape_url(url, true, 1000, cloud) }
+}
+
+priv const READ_THERE: str = "{\"data\":{\"markdown\":\"from the cloud\",\"metadata\":{\"statusCode\":200}}}"
+priv const SCANNED: str = "All 2 pages are pictures without text, so their text is missing."
+
+test "a scan goes to the cloud when no page has text" {
+    for pages in [["", ""], ["", " "]] {
+        let s = scrape_pdf(pages, "https://example.com/scan.pdf", CloudCfg {}, 200, READ_THERE)
+        assert s.markdown == "from the cloud" && s.data_json.contains("\"source\":\"firecrawl-cloud\"") && s.warning == ""
+    }
+}
+
+test "a scan that the cloud cannot read either comes back empty, with both reasons" {
+    for (status, answer, why) in [
+        (500u16, "{\"error\":\"Out of order\"}", "Firecrawl cloud did not read it either: Firecrawl cloud returned 500: Out of order"),
+        (200, "{\"data\":{\"markdown\":\" \"}}", "Firecrawl cloud found no text in it either."),
+        (200, "{\"data\":{\"markdown\":\"Sign in\",\"metadata\":{\"statusCode\":403}}}", "Firecrawl cloud did not get this file: the site answered it with status 403."),
+    ] {
+        let s = scrape_pdf(["", ""], "https://example.com/scan.pdf", CloudCfg {}, status, answer)
+        assert s.error == "" && s.markdown == "" && s.data_json.contains("\"markdown\":\"\"") && s.data_json.contains("\"source\":\"local\"")
+        assert s.warning == "$SCANNED $why"
+    }
+}
+
+test "a scan stays here when the cloud is off, and when its address is private" {
+    for (url, cloud) in [
+        ("https://example.com/scan.pdf", CloudCfg { on: false }), ("https://example.com/scan.pdf", CloudCfg { on: false, search: false }),
+        ("http://127.0.0.1:3000/scan.pdf", CloudCfg {}), ("https://wiki.example.com/scan.pdf", CloudCfg {}),
+    ] {
+        let s = scrape_pdf(["", ""], url, cloud, 200, READ_THERE)
+        assert s.error == "" && s.markdown == "" && s.data_json.contains("\"statusCode\":200") && s.warning == SCANNED
+    }
+}
+
+test "a PDF with some scanned pages keeps what was read here" {
+    for (pages, warning) in [(["One two three four.", "", ""], "2 of 3 pages are pictures without text, so their text is missing."), (["", "One two three four.", "Five six seven eight."], "Page 1 is a picture without text, so its text is missing."), (["One", "two", "three"], "")] {
+        let s = scrape_pdf(pages, "https://example.com/half.pdf", CloudCfg {}, 200, READ_THERE)
+        assert !s.data_json.contains("from the cloud") && s.markdown.len() > 0 && s.warning == warning
+    }
+}
+
 test "documents over the limit wait their turn, until their deadline" {
     let file: [u8] = "{\\rtf1 One}"
     provide { std.sys.Host, GlibcHeap, std.tasks.PoolTasks, InTurn(2) } {

@@ -53,6 +53,7 @@ priv fn scrape_document(kind: doc.Kind, move body: Vec<u8>, at: str, status: u16
             if kind == doc.Kind.Pdf && d.pages > 0 { p.metadata.number("numPages", d.pages) }
             if d.needs_ocr.len() > 0 && d.warning.len() == 0 { p.warnings.push("${d.needs_ocr.len()} page(s) of this PDF are scanned images; the local engine has no OCR, so their text is missing.") }
             if d.warning.len() > 0 { p.warnings.push(d.warning) }
+            p.unread = d.needs_ocr.len() > 0 && (d.needs_ocr.len() >= d.pages || d.markdown.trim().len() == 0)
             if spec.wants("markdown") { p.markdown = .Some(d.markdown) }
             .Page(p)
         }

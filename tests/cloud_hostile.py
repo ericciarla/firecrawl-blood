@@ -24,7 +24,10 @@ class Cloud(http.server.BaseHTTPRequestHandler):
 class Site(http.server.BaseHTTPRequestHandler):
     seen = []
     def log_message(self, *a): pass
-    def do_GET(self): Site.seen.append((self.path, self.headers["User-Agent"])); self.send_response(200 if self.path == "/ok" else 403); self.send_header("Content-Type", "text/html"); self.end_headers(); self.wfile.write(b"<p>Sign in</p>")
+    def do_GET(self):
+        if self.path == "/scan.pdf": self.send_response(200); self.send_header("Content-Type", "application/pdf"); self.end_headers(); self.wfile.write(SCAN); return
+        Site.seen.append((self.path, self.headers["User-Agent"])); self.send_response(200 if self.path == "/ok" else 403); self.send_header("Content-Type", "text/html"); self.end_headers(); self.wfile.write(b"<p>Sign in</p>")
+SCAN = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R/Resources<</XObject<</I 5 0 R>>>>>>endobj\n4 0 obj<</Length 26>>stream\nq 200 0 0 200 0 0 cm /I Do\nendstream endobj\n5 0 obj<</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8/Length 1>>stream\nA\nendstream endobj\n"
 def up(h): s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h); s.daemon_threads = True; threading.Thread(target=s.serve_forever, daemon=True).start(); return s.server_address[1]
 CLOUD, SITE = up(Cloud), up(Site); BASE = {"FIRECRAWL_API_URL": f"http://127.0.0.1:{CLOUD}", "FIRECRAWL_WEB_URL": f"http://127.0.0.1:{CLOUD}/"}
 def fcb(*args, **env): Cloud.log.clear(); r = subprocess.run([FCB, *args], env=CLEAN | BASE | env, capture_output=True, text=True, timeout=60, encoding="utf-8"); return r.returncode, r.stdout, r.stderr
@@ -100,6 +103,7 @@ with Serve(FIRECRAWL_API_KEY="fc-own") as s: s.ask("POST", "/v2/agent", {}, Auth
 for mode, want in (("off", [501, 501]), ("search", [501, 200])):
     with Serve(FIRECRAWL_CLOUD=mode) as s: got = [s.ask("POST", p, {})[0] for p in ("/v2/agent", "/v2/search")]; check(f"serve: FIRECRAWL_CLOUD={mode}", got == want, got)
 with Serve("--allow-private") as s: got = [s.ask("POST", "/v2/scrape", {"url": f"http://{h}:{SITE}/"}) for h in ("127.0.0.1", "localhost")]; check("serve: a refused page on this machine is not asked of the Cloud", all(a[0] == 200 and b'"blocked":true' in a[2] for a in got) and not Cloud.log, got)
+with Serve("--allow-private") as s: a = s.ask("POST", "/v2/scrape", {"url": f"http://localhost:{SITE}/scan.pdf"}); check("serve: a scan on this machine is not asked of the Cloud", a[0] == 200 and J(a[2])["data"]["markdown"] == "" and "picture without text" in J(a[2])["data"]["warning"] and not Cloud.log, a)
 fcb("scrape", f"http://localhost:{SITE}/"); n = len(Cloud.log); got = [fcb(*a, FIRECRAWL_API_KEY="k")[0] for a in (["search", P], ["search", "see localhost:3000/x"], ["find-tools", P], ["data", "p", "c", "--options", json.dumps({"url": P})])]; check("commands: private addresses stay here", got == [1] * 4 and n == 0 and not Cloud.log, (got, n, Cloud.log))
 
 # Who may call, and as whom fcb calls.

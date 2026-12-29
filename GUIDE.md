@@ -27,7 +27,9 @@ export FIRECRAWL_CLOUD=off
 
 **Pages.** By default a scrape leaves out navigation, headers, footers, cookie banners and the like. `--full-page` keeps them. `--include-tags` and `--exclude-tags` take CSS selectors: the first keeps only what they match, the second drops it. `html` is the cleaned page, `rawHtml` the page as it came, and `rawBase64` its bytes, for files of any type. The metadata has the title, description, language, icon, author, canonical address, headings, JSON-LD and every meta tag of the page, under Firecrawl's names.
 
-**Office files** come back as Markdown like pages do: DOCX, PPTX, XLSX, XLSB, DOC, PPT, XLS, ODT, ODS, ODP, RTF and EPUB, whatever type the site gives them. AI agents can also read files on this machine, through `fcb mcp`. A document may unpack to 128 MiB and become 32 MiB of Markdown. Beyond that it is cut short with a warning, or refused. So is one that is damaged or needs a password. fcb converts as many at once as the machine has cores, and the others wait their turn within their `--timeout`.
+**PDFs** come back as Markdown with their headings, lists, tables, links and columns in reading order. fcb has no OCR, so it can't read a scan. When no page has text, `scrape` and `serve` ask [Firecrawl Cloud](#firecrawl-cloud) for the file, unless the Cloud is off or the address is private. Local doesn't do that. If the Cloud can't read it either, you get empty Markdown and a warning. When only some pages are scans, the rest is read here, nothing is sent, and the warning says which text is missing. A PDF that opens without a password is read, whatever its owner has locked.
+
+**Office files** come back as Markdown too: DOCX, PPTX, XLSX, XLSB, DOC, PPT, XLS, ODT, ODS, ODP, RTF and EPUB. For these and for PDFs it doesn't matter what type the site gives them. AI agents can also read files on this machine, through `fcb mcp`. A document may unpack to 128 MiB and become 32 MiB of Markdown. Beyond that it is cut short with a warning, or refused. So is one that is damaged or needs a password. fcb converts as many at once as the machine has cores, and the others wait their turn within their `--timeout`.
 
 **Crawls** follow links from the first page, below its path unless you say `--entire-domain`, and read the sitemap. `--concurrency` (8, at most 64) pages are fetched side by side. `--include` and `--exclude` are regular expressions for the path, can be repeated, and need no `^` to match in the middle. Look-around and back-references (`(?=x)`, `\1`) aren't supported. The first page is always read. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses, and lists the pages that failed. Without it, you get one JSON document with every page.
 
@@ -92,7 +94,7 @@ An answer has at most 40,000 characters, because agents cut longer ones or put t
 
 Some things need Firecrawl's service. fcb uses it like Local does:
 
-- **A page this machine can't get** is retried there by `scrape` and `serve`: after a connection failure, a bot check, or a file that fcb can't read. The result says `"source": "firecrawl-cloud"`. `crawl` and `map` never do that.
+- **A page this machine can't get** is retried there by `scrape` and `serve`: after a connection failure, a bot check, a file that fcb can't read, or a PDF with no text on any page. The result says `"source": "firecrawl-cloud"`. With an account, Firecrawl charges [a credit for each page of a PDF](https://docs.firecrawl.dev/features/scrape). `crawl`, batch scrapes and `map` never ask the Cloud.
 - **Commands that run there:** `fcb search "query"`, `fcb find-tools "query"` for its catalogue of data providers, and `fcb data PROVIDER CAPABILITY --options '{...}'` to ask one.
 - **The rest of the API**, such as `/v2/search` and `/v2/parse`, is passed on by `serve`.
 
@@ -126,7 +128,9 @@ A retry sends the full address (with its query), the formats and tags you asked 
 
 - **TLS 1.3 only, unless you pass `--tls12`.** With it, `scrape`, `crawl`, `map`, `serve` and `mcp` read sites that refuse TLS 1.3 over TLS 1.2, with the ciphers that are still considered safe (ECDHE with AES-GCM or ChaCha20). **It is off by default because fcb's TLS 1.2 client is hand-written and has not been audited.** Once it is on, somebody on your network can make any site look as if it refused TLS 1.3, and so have fcb use that client. What goes to Firecrawl Cloud, your API key included, never does. Without the flag, and for anything older than TLS 1.2, the Cloud may help for `scrape` and `serve`.
 - **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
-- **No JavaScript rendering or PDFs locally.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
+- **No JavaScript rendering.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
+- **PDFs are read by their layout, which can go wrong.** Tables without drawn lines are the weakest part: cells can end up glued together or in the wrong column. Formulas come out line by line, not as LaTeX. Some headings are missed, and some lines become headings that aren't. Text in fonts that don't say which letters they show is left out, with a warning.
+- **A document made to be slow can hold a core until its `--timeout`.** Other documents wait meanwhile, but pages don't.
 - **Old and locked Office files are refused:** Word before 6, PowerPoint before 97, Excel before 5, and anything that needs a password. In PPT files numbered lists come out as bullets.
 - **Charsets come from what the page declares:** a byte-order mark, the `Content-Type` header, or a `<meta>` tag near the top, as in browsers. A page that declares nothing is read as UTF-8, with no guessing. `fcb file` reads UTF-8 only.
 - **The HTML reader builds a small tree of its own, not the one the WHATWG standard describes.** That is a large part of why it is fast. On badly broken pages it may see something else than a browser does.
@@ -183,6 +187,7 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 | `pkg/mcp` | The MCP server and `init`. `tools.blood` is generated by `tools/mktools.mjs` from firecrawl-mcp |
 | `pkg/tls12` | A TLS 1.2 client without I/O. `older.blood` sends pages over it |
 | `pkg/doc` | What a file is, and what a converter for one gives back |
+| `pkg/pdf` | PDFs to Markdown. `pkg/pdftool` has its fuzzer, and `tools/mktables.py` there generates `tables.blood` |
 | `pkg/office` | Office files to Markdown. `pkg/officetool` has its fuzzer |
 | `pkg/charset` | Text from bytes in any charset a page declares, with the WHATWG tables, generated by `tools/mkcharsets.py` |
 | `tests/` | Sites, addresses and callers that misbehave, on loopback: `python3 tests/crawl_hostile.py ./fcb`. `fuzz.py` makes up broken pages, API requests and MCP messages |

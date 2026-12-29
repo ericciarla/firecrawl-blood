@@ -305,24 +305,38 @@ priv fn document_json(url: str, spec: api.ScrapeSpec, got: api.Scraped) -> str {
 /// Whether Firecrawl cloud may do better with what went wrong here.
 priv fn worth_another_try(code: str) -> bool { code != "BLOCKED_TARGET" && code != "BAD_REQUEST" }
 
-/// Scrapes `url` here, and through Firecrawl cloud when this machine was refused and `cloud` is on.
+/// Why what the cloud made of a file that has no text here is no better, if it isn't.
+priv fn no_better(json: str, spec: api.ScrapeSpec) -> str {
+    let v = std.json.Value.parse(json) catch { std.json.Bad { .. } => return "Firecrawl cloud's answer is damaged." }
+    let status = if v.get_view("metadata") is .Some(m) && m.get_view("statusCode") is .Some(s) { s.as_u64() ?? 200 } else { 200 }
+    if status >= 400 { return "Firecrawl cloud did not get this file: the site answered it with status $status." }
+    if spec.wants("markdown") && text_at(v, "markdown").trim().len() == 0 { return "Firecrawl cloud found no text in it either." }
+    ""
+}
+
+/// Scrapes `url` here, and through Firecrawl cloud when `cloud` is on and this machine was refused or
+/// could read no page of a scan.
 pub fn scrape_page(url: str, spec: api.ScrapeSpec, cloud: CloudCfg) -> api.Scraped needs { Converter, Web, Uplink, http.HostLookup } {
     let l = scrape_local(url, spec, true, false, true)
-    let blocked = match l.got {
-        .Page(p) => p.blocked,
-        .Failed(f) => worth_another_try(f.code),
-        .Document { .. } => false,
+    let (retry, scan) = match l.got {
+        .Page(p) => (p.blocked || p.unread, p.unread),
+        .Failed(f) => (worth_another_try(f.code), false),
+        .Document { .. } => (false, false),
     }
-    if !blocked || is_private_url(url) { return made_here(move l.got, "") }
+    if !retry || is_private_url(url) { return made_here(move l.got, "") }
     let refusal = ""
     if cloud.on {
         match cloud_scrape(url, spec, cloud) {
-            .Failed(f) => refusal = "Firecrawl cloud did not fetch it either: ${f.error}",
-            done => return done,
+            .Failed(f) => refusal = "Firecrawl cloud did not ${if scan { "read" } else { "fetch" }} it either: ${f.error}",
+            .Document { json } => {
+                refusal = if scan { no_better(json, spec) } else { "" }
+                if refusal.len() == 0 { return .Document { json } }
+            },
+            .Page(p) => return .Page(p),
         }
     }
     match move l.got {
-        .Page(p) => made_here(.Page(p), if cloud.on { refusal } else { "Firecrawl cloud can fetch pages like this when FIRECRAWL_CLOUD is auto." }),
+        .Page(p) => made_here(.Page(p), if cloud.on || scan { refusal } else { "Firecrawl cloud can fetch pages like this when FIRECRAWL_CLOUD is auto." }),
         .Failed(f) => .Failed(api.Fault { code: f.code, error: if refusal.len() > 0 { "${f.error} $refusal" } else { f.error } }),
         other => other,
     }
