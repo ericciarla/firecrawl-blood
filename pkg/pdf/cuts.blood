@@ -1,0 +1,145 @@
+/// Tables whose level lines were drawn cell by cell: where one stretch of a line ends and the next
+/// begins is the edge of a column, though no upright line shows it.
+namespace fcb.pdf
+
+/// Where a line was put together from two stretches.
+@derive(Copy)
+priv struct Cut { at: f32, x: f32 }
+
+/// The places at which a line was put together, from left to right.
+@overflow(wrap)
+priv fn cuts_on(cuts: Vec<Cut>, s: Seg) -> Vec<f32> {
+    let xs: Vec<f32> = []
+    for c in cuts { if off(c.at, s.at) < 1.5 && c.x > s.lo + 6.0 && c.x < s.hi - 6.0 && xs.len() < 200 { xs.push(c.x) } }
+    if xs.len() == 0 { return xs }
+    places(xs)
+}
+
+/// Whether a word stands across `x` between two heights.
+@overflow(wrap)
+priv fn is_crossed(l: Layout, x: f32, y0: f32, y1: f32) -> bool {
+    for p in l.pieces {
+        let y = p.base - 0.3 * p.size
+        if y < y0 || y > y1 || p.x0 > x || p.x1 < x { continue }
+        let w = p.first.to_u64()
+        while w < p.end.to_u64() {
+            let e = w + 1
+            while e < p.end.to_u64() && l.words[e].glued { e += 1 }
+            if l.words[w].x0 < x - 1.0 && l.words[e - 1].x1 > x + 1.0 { return true }
+            w = e
+        }
+    }
+    false
+}
+
+/// The reach from top to bottom of the line of text nearest to `at`, no further away than `most`,
+/// when it has words in two columns and none across their edges.
+@overflow(wrap)
+priv fn row_beside(l: Layout, s: Seg, xs: Vec<f32>, most: f32, above: bool) -> Option<f32> {
+    let best: f32 = 1.0e9
+    let base: f32 = 0.0
+    for p in l.pieces {
+        if p.x0 < s.lo - 4.0 || p.x1 > s.hi + 4.0 { continue }
+        let d = if above { s.at - p.base } else { p.base - s.at }
+        if d > 0.0 && d < best { best = d; base = p.base }
+    }
+    if best > most { return .None }
+    let count: u64 = 0
+    let far = s.at
+    let seen: Vec<bool> = Vec.filled(xs.len() + 1, false)
+    for p in l.pieces {
+        if off(p.base, base) > 0.4 * p.size { continue }
+        if p.x0 < s.lo - 4.0 || p.x1 > s.hi + 4.0 { return .None }
+        for w in p.first.to_u64()..p.end.to_u64() {
+            let x = (l.words[w].x0 + l.words[w].x1) / 2.0
+            let c: u64 = 0
+            while c < xs.len() && x > xs[c] { c += 1 }
+            if !seen[c] { seen[c] = true; count += 1 }
+        }
+        far = if above { f32_min(far, p.y0) } else { f32_max(far, p.y1) }
+    }
+    if count < 2 { return .None }
+    for x in xs { if is_crossed(l, x, f32_min(far, s.at), f32_max(far, s.at)) { return .None } }
+    .Some(if above { far - 1.0 } else { far + 1.0 })
+}
+
+/// How many lines of text stand between two lines of a table.
+@overflow(wrap)
+priv fn lines_between(l: Layout, a: Seg, z: Seg) -> u64 {
+    let bases: Vec<f32> = []
+    for p in l.pieces { if p.base > a.at && p.base < z.at && p.x0 > a.lo - 4.0 && p.x1 < a.hi + 4.0 { bases.push(p.base) } }
+    if bases.len() == 0 { return 0 }
+    places(bases).len()
+}
+
+/// Whether no lines but its own meet the box that the lines of a table make.
+@overflow(wrap)
+priv fn is_apart(lines: Lines, set: Vec<Seg>) -> bool {
+    let y0 = set[0].at
+    let y1 = set[set.len() - 1].at
+    let x0 = set[0].lo - TOUCH
+    let x1 = set[0].hi + TOUCH
+    for u in lines.upright {
+        if u.at < x0 || u.at > x1 || u.hi < y0 - TOUCH || u.lo > y1 + TOUCH { continue }
+        // Its own left and right edge may be drawn.
+        if u.lo < y0 - TOUCH || u.hi > y1 + TOUCH || u.at > x0 + 2.0 * TOUCH && u.at < x1 - 2.0 * TOUCH { return false }
+    }
+    for u in lines.level { if u.at > y0 - TOUCH && u.at < y1 + TOUCH && u.hi > x0 && u.lo < x1 && (u.lo < x0 - 1.0 || u.hi > x1 + 1.0) { return false } }
+    true
+}
+
+/// The tables that lines drawn cell by cell make, or only those that `is_apart`. Their words
+/// leave `l.pieces`.
+@overflow(wrap)
+priv fn find_cut(mut l: Layout, lines: Lines, fonts: Vec<Font>, alone: bool, mut b: Budget) -> Vec<Grid> {
+    let out: Vec<Grid> = []
+    if lines.cuts.len() < 2 || lines.level.len() > 5_000 || !spend(mut b, lines.level.len() * (lines.cuts.len() + 12)) { return out }
+    let bars = lines.level.clone()
+    bars.sort_by { x, y => order(x.at, y.at) }
+    let used: Vec<bool> = Vec.filled(bars.len(), false)
+    for i in 0..bars.len() {
+        if used[i] || bars[i].hi - bars[i].lo < 60.0 { continue }
+        let own = cuts_on(lines.cuts, bars[i])
+        if own.len() == 0 { continue }
+        let set: Vec<Seg> = [bars[i]]
+        // Lines further down that reach as far and are cut in the same places.
+        for j in i + 1..bars.len() {
+            if used[j] || off(bars[j].lo, bars[i].lo) > 4.0 || off(bars[j].hi, bars[i].hi) > 4.0 { continue }
+            if !spend(mut b, l.pieces.len() + lines.cuts.len()) { return out }
+            let more = cuts_on(lines.cuts, bars[j])
+            let same: u64 = 0
+            for x in more { if is_near(own, x) { same += 1 } }
+            if same == 0 || same * 2 < lesser(own.len(), more.len()) { break }
+            let last = set[set.len() - 1].at
+            let free = for x in own { if is_near(more, x) && !is_crossed(l, x, last, bars[j].at) { break true } } else { false }
+            if !free { break }
+            set.push(bars[j])
+            used[j] = true
+            for x in more { if !is_near(own, x) { own.push(x) } }
+        }
+        if set.len() < 2 { continue }
+        // Few lines around many rows do not show where one row ends and the next begins.
+        if set.len() <= 4 && lines_between(l, set[0], set[set.len() - 1]) > 2 * set.len() { continue }
+        let xs = places(own)
+        let first = set[0]
+        let end = set[set.len() - 1]
+        if alone && (!spend(mut b, lines.upright.len() + lines.level.len()) || !is_apart(lines, set)) { continue }
+        let ids: Vec<u32> = []
+        for k in 0..l.pieces.len() {
+            let p = l.pieces[k]
+            if p.base > first.at && p.base < end.at + p.size && p.x1 > first.lo && p.x0 < first.hi { ids.push(k.to_u32()) }
+        }
+        if has_names(l, ids, first.lo, mut b) { continue }
+        let least: f32 = 1.0e9
+        for k in 1..set.len() { least = f32_min(least, f32_max(set[k].at - set[k - 1].at, 8.0)) }
+        if row_beside(l, first, xs, 1.1 * least, true) is .Some(y) { set.push(Seg { at: y, ..first }) }
+        if row_beside(l, end, xs, 1.1 * least, false) is .Some(y) { set.push(Seg { at: y, ..end }) }
+        set.sort_by { x, y => order(x.at, y.at) }
+        let upright: Vec<Seg> = []
+        for x in xs { for k in 1..set.len() { if !is_crossed(l, x, set[k - 1].at, set[k].at) { upright.push(Seg { at: x, lo: set[k - 1].at, hi: set[k].at }) } } }
+        if !spend(mut b, xs.len() * set.len() * 4 + l.pieces.len() * xs.len()) || upright.len() == 0 { continue }
+        let .Some(t) = draw_grid(l, set, upright, mut b) else { continue }
+        if fill_grid(mut l, mut t, fonts, mut b) { out.push(move t) }
+    }
+    out
+}

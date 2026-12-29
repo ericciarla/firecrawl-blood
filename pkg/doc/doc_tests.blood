@@ -24,3 +24,11 @@ test "extensions" {
     assert extension("/x.verylong") == ""
     assert extension("") == ""
 }
+
+test "the signs of picture fonts" {
+    assert picture(.Wingdings, 0x21) == 0x1f589 && picture(.Wingdings, 0xfe) == 0x2611 && picture(.Wingdings2, 0x21) == 0x1f58a
+    assert picture(.Wingdings3, 0xf0) == 0x1f897 && picture(.Webdings, 0xff) == 0x1f54a
+    for font in [PictureFont.Wingdings, PictureFont.Wingdings2, PictureFont.Wingdings3, PictureFont.Webdings] {
+        assert picture(font, 0x20) == 0 && picture(font, 0x100) == 0 && picture(font, 0xf06c) == 0 && picture(font, 0x22) > 0x20
+    }
+}

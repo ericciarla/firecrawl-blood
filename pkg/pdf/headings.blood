@@ -1,0 +1,275 @@
+/// Decides which blocks are headings.
+namespace fcb.pdf
+
+/// The text of a block without its styles, up to `most` bytes.
+@overflow(wrap)
+priv fn plain_text(st: Story, k: Block, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in k.first.to_u64()..k.end.to_u64() {
+        let l = st.lines[i]
+        if out.len() > 0 { out.push(' ') }
+        let j = l.text.to_u64()
+        let e = l.end.to_u64()
+        while j < e && out.len() < most {
+            let skip = mark_length(st.text[j])
+            if skip > 0 { j += skip; continue }
+            out.push(st.text[j])
+            j += 1
+        }
+        if out.len() >= most { break }
+    }
+    out
+}
+
+priv const CAPTIONS: [str; 22] = [
+    "figure ", "fig. ", "fig ", "table ", "tab. ", "chart ", "exhibit ", "source:", "sources:", "note:", "notes:", "photo", "image ", "graph ", "diagram ", "plate ", "map ", "box ", "scheme ", "tabla ", "abbildung ", "tabelle ",
+]
+
+/// Whether a block names a figure or a table.
+@overflow(wrap)
+priv fn is_caption(t: Vec<u8>) -> bool {
+    for i in 0..CAPTIONS.len() {
+        let name = CAPTIONS[i]
+        if t.len() < name.len() { continue }
+        let same = for j in 0..name.len() {
+            let c = t[j]
+            if c >= 'A' && c <= 'Z' { c += 32 }
+            if c != name.byte(j) { break false }
+        } else { true }
+        if !same { continue }
+        if name.byte(name.len() - 1) == ':' || i == 11 { return true }
+        // A number or a letter follows the name.
+        let c = at(t, name.len())
+        if is_digit(c) || c >= 'A' && c <= 'Z' && (at(t, name.len() + 1) == '.' || is_digit(at(t, name.len() + 1)) || at(t, name.len() + 1) == ':') { return true }
+        if c == 'I' || c == 'V' || c == 'X' { return true }
+    }
+    false
+}
+
+priv fn count_words(t: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    let gap = true
+    for c in t { if c == ' ' { gap = true } else if gap { n += 1; gap = false } }
+    n
+}
+
+/// How many levels a section number such as `2.1.3` has, or 0 when there is none.
+@overflow(wrap)
+priv fn section_depth(t: Vec<u8>) -> u64 {
+    let i: u64 = 0
+    let depth: u64 = 0
+    while depth < 6 {
+        let from = i
+        while is_digit(at(t, i)) { i += 1 }
+        if i == from || i - from > 3 { break }
+        depth += 1
+        if at(t, i) != '.' { break }
+        i += 1
+    }
+    if depth == 0 || at(t, i) != ' ' { return 0 }
+    let c = at(t, i + 1)
+    if c >= 'A' && c <= 'Z' || c >= 0xc3 { depth } else { 0 }
+}
+
+/// Whether text is only the number of a chapter or a part.
+@overflow(wrap)
+priv fn names_part(t: Vec<u8>) -> bool {
+    for name in ["chapter ", "part ", "section ", "appendix ", "annex ", "unit ", "lesson ", "module "] {
+        if t.len() <= name.len() { continue }
+        let same = for j in 0..name.len() { if t[j] | 32 != name.byte(j) { break false } } else { true }
+        if !same { continue }
+        let i = name.len()
+        while i < t.len() && (is_digit(t[i]) || t[i] == 'I' || t[i] == 'V' || t[i] == 'X' || t[i] >= 'A' && t[i] <= 'Z' && i == name.len()) { i += 1 }
+        if i > name.len() && i + 1 >= t.len() && (i == t.len() || t[i] == '.' || t[i] == ':') { return true }
+    }
+    false
+}
+
+/// Whether text is a word and a number, such as `Artículo 12.` in a law.
+@overflow(wrap)
+priv fn names_article(t: Vec<u8>) -> bool {
+    let i: u64 = 0
+    while i < t.len() && is_letter(t[i]) { i += 1 }
+    if i < 3 || i > 16 || i >= t.len() || t[i] != ' ' { return false }
+    let from = i + 1
+    i = from
+    while i < t.len() && is_digit(t[i]) { i += 1 }
+    i > from && i - from <= 4 && (i == t.len() || i + 1 == t.len() && t[i] == '.')
+}
+
+/// Whether text holds the address of a web page.
+priv fn holds_address(t: Vec<u8>) -> bool { find(t, 0, b"://") < t.len() || find(t, 0, b"www.") < t.len() }
+
+/// Whether text is the usual name of a part of a paper or a book.
+@overflow(wrap)
+priv fn is_known(t: Vec<u8>) -> bool {
+    for name in KNOWN {
+        if t.len() < name.len() || t.len() > name.len() + 1 { continue }
+        let same = for j in 0..name.len() { let c = t[j]; if c >= 'A' && c <= 'Z' { c += 32 }; if c != name.byte(j) { break false } } else { true }
+        if same && (t.len() == name.len() || t[name.len()] == ':') { return true }
+    }
+    false
+}
+priv const KNOWN: [str; 19] = [
+    "contents", "table of contents", "abstract", "introduction", "references", "bibliography", "acknowledgements", "acknowledgments", "acknowledgement", "acknowledgment", "conclusion",
+    "conclusions", "discussion", "results", "methods", "foreword", "preface", "executive summary", "literature cited",
+]
+
+/// Whether the text after a block is in another colour.
+priv fn next_differs(st: Story, i: u64) -> bool { i + 1 < st.blocks.len() && st.blocks[i + 1].kind != GRID && st.blocks[i + 1].color != st.blocks[i].color }
+
+/// Whether a block is the title of a table of contents.
+priv fn opens_contents(t: Vec<u8>) -> bool { t.len() <= 18 && is_known(t) && (t[0] | 32 == 'c' && t.len() < 10 || t[0] | 32 == 't') }
+
+/// Whether the block before or after is a paragraph in the same type.
+@overflow(wrap)
+priv fn has_peer(st: Story, i: u64) -> bool {
+    let k = st.blocks[i]
+    for j in larger(i, 1) - 1..lesser(i + 2, st.blocks.len()) {
+        if j == i { continue }
+        let o = st.blocks[j]
+        if o.kind == GRID || off(o.size, k.size) > 0.03 * k.size || o.bold != k.bold { continue }
+        if o.end - o.first >= 2 || o.chars > 80 { return true }
+    }
+    false
+}
+
+/// Whether a block has a sign of mathematics in it, and no word that is longer than a name in a formula.
+@overflow(wrap)
+priv fn is_formula(st: Story, k: Block) -> bool {
+    let signs = false
+    for i in k.first.to_u64()..k.end.to_u64() {
+        let j = st.lines[i].text.to_u64()
+        let e = lesser(st.lines[i].end.to_u64(), st.text.len())
+        let small: u64 = 0
+        while j < e {
+            let c = st.text[j]
+            let skip = mark_length(c)
+            if skip > 0 { j += skip; continue }
+            if c >= 'a' && c <= 'z' || c >= 0xc3 && c < 0xe2 || c > 0xe2 { small += if c > 0xe2 { 4 } else { 1 } } else { small = 0 }
+            if small >= 4 { return false }
+            // The block of mathematical operators, and that of parts of brackets.
+            if c == '=' || c == '{' || c == 0xe2 && j + 1 < e && st.text[j + 1] >= 0x88 && st.text[j + 1] <= 0x8f { signs = true }
+            j += 1
+        }
+    }
+    signs
+}
+
+/// Whether a letter belongs to a script that has no capitals, whose letters no line counts.
+@inline priv fn is_foreign(c: u32) -> bool { c >= 0x590 && c < 0x2000 || c > 0x2e80 }
+
+/// Marks the headings among the blocks, and gives each its level.
+@overflow(wrap)
+priv fn find_headings(mut st: Story, mut b: Budget) {
+    let body = st.body
+    if body <= 0.0 { return }
+    let n = st.blocks.len()
+    let looks: Vec<(f32, u8)> = []
+    let tagged = trust_tags(st)
+    // The page of the table of contents, whose entries may look like headings.
+    let listing: u32 = 0xffffffff
+    for i in 0..n {
+        let k = st.blocks[i]
+        if k.kind == GRID || k.kind == CODE || k.joins || k.chars < 2 || k.chars > 260 || !spend(mut b, 64) { continue }
+        let rows = k.end - k.first
+        let ratio = k.size / body
+        if tagged && is_tagged(st, k) && has_letters(st, k) { st.blocks[i].kind = HEADING; add_look(mut looks, look_of(st, k)); continue }
+        let t = plain_text(st, k, 400)
+        if is_caption(t) { st.blocks[i].kind = CAPTION; continue }
+        let words = count_words(t)
+        let first = st.lines[k.first.to_u64()]
+        let last = st.lines[k.end.to_u64() - 1]
+        if first.turn == SLANTED_LINE { continue }
+        let letters: u32 = 0
+        for j in k.first.to_u64()..k.end.to_u64() { letters += st.lines[j].big + st.lines[j].small }
+        let wordy = letters >= 2 || k.chars > 1 && is_foreign(first.lead)
+        if !wordy || letters * 2 < k.chars && !is_foreign(first.lead) { continue }
+        if first.mark == BULLET || first.mark == DASH { continue }
+        let depth = section_depth(t)
+        if first.split && depth == 0 && first.mark == 0 || last.split && last.last >= '0' && last.last <= '9' { continue }
+        if last.entry && find(t, 0, b"....") < t.len() { continue }
+        if is_small(first.lead) && depth == 0 { continue }
+        if is_formula(st, k) || last.last == '=' { continue }
+        let closes = last.last == '.' || last.last == ',' || last.last == ';' || last.last == 0x3002
+        let strong = k.bold && !st.body_bold
+        if closes && words > 8 && depth == 0 || holds_address(t) { continue }
+        let apart = k.above > 1.35 && k.below > 1.2
+        let is_one = ratio >= 1.17 && rows <= 4 && words <= 30
+            || strong && ratio >= 0.88 && rows <= 2 && words <= 18 && !closes && k.above > (if last.last == ':' { 1.5 } else { 1.0 })
+            || k.caps && ratio >= 0.95 && rows <= 2 && words <= 14 && !closes && k.above > 1.35 && letters >= 4
+            || depth > 1 && ratio >= 0.95 && rows <= 2 && words <= 14 && !closes && apart
+            || rows == 1 && words <= 5 && k.above > 1.2 && (names_part(t) || is_known(t))
+            || strong && rows == 1 && words == 2 && k.above > 1.2 && names_article(t)
+            || first.color != st.body_color && ratio >= 0.97 && !k.italic && rows == 1 && words <= 12 && !closes && k.above > 1.5 && apart && next_differs(st, i)
+            || ratio >= 1.09 && rows <= 2 && words <= 14 && !closes && k.above > 1.5 && apart && !has_peer(st, i)
+        if !is_one || first.page == listing { continue }
+        if opens_contents(t) { listing = first.page }
+        st.blocks[i].kind = HEADING
+        add_look(mut looks, look_of(st, k))
+    }
+    looks.sort_by { x, y => if off(x.0, y.0) >= 0.03 * x.0 { order(y.0, x.0) } else { y.1.cmp(x.1) } }
+    // How often the tags give each level to each look.
+    let votes: Vec<[u32; 7]> = Vec.filled(looks.len(), [0; 7])
+    if tagged { for k in st.blocks { if k.kind == HEADING && is_tagged(st, k) { let j = place_of_look(looks, look_of(st, k)); if j < votes.len() { votes[j][lesser(tag_level(st, k).to_u64(), 6)] += 1 } } } }
+    let levels = name_levels(votes)
+    for i in 0..n {
+        let k = st.blocks[i]
+        if k.kind != HEADING { continue }
+        let own: u8 = if tagged && is_tagged(st, k) { tag_level(st, k) } else { 0 }
+        let j = place_of_look(looks, look_of(st, k))
+        st.blocks[i].level = if own != 0 { own } else if j < levels.len() { levels[j] } else { 1 }
+    }
+}
+
+/// Whether a block says something, and is not a row of numbers or dots.
+priv fn has_letters(st: Story, k: Block) -> bool {
+    if k.chars <= 8 { return true }
+    for j in k.first.to_u64()..k.end.to_u64() { if st.lines[j].big + st.lines[j].small > 0 || is_foreign(st.lines[j].lead) { return true } }
+    false
+}
+
+/// The size of a block, and whether it is bold where most text is not.
+priv fn look_of(st: Story, k: Block) -> (f32, u8) { (k.size, if k.bold && !st.body_bold { 1 } else { 0 }) }
+
+priv fn place_of_look(looks: Vec<(f32, u8)>, look: (f32, u8)) -> u64 {
+    for j in 0..looks.len() { if off(looks[j].0, look.0) < 0.03 * looks[j].0 && looks[j].1 == look.1 { return j } }
+    looks.len()
+}
+
+priv fn add_look(mut looks: Vec<(f32, u8)>, look: (f32, u8)) {
+    if looks.len() < 200 && place_of_look(looks, look) == looks.len() { looks.push(look) }
+}
+
+/// The level of each look, from the largest to the smallest: what the tags say where they do, else one below the look before it.
+@overflow(wrap)
+priv fn name_levels(votes: Vec<[u32; 7]>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let last: u8 = 0
+    for v in votes {
+        let best: u64 = 0
+        for j in 1..7 { if v[j] > 0 && (best == 0 || v[j] > v[best]) { best = j } }
+        let level = if best > 0 { best.to_u8() } else if last < 6 { last + 1 } else { 6 }
+        last = if level > last { level } else { last }
+        out.push(level)
+    }
+    out
+}
+
+/// Whether the tags of the file say that all of a block is one heading.
+priv fn is_tagged(st: Story, k: Block) -> bool {
+    let l = st.lines[k.first.to_u64()]
+    l.heading != 0 && k.kind != GRID && l.mark != BULLET && st.lines[k.end.to_u64() - 1].heading == l.heading && k.chars <= 300 && !(k.chars > 160 && l.lead < 0x2e80 && ends_sentence(st.lines[k.end.to_u64() - 1].last))
+}
+
+priv fn tag_level(st: Story, k: Block) -> u8 { let i = st.lines[k.first.to_u64()].heading.to_u64(); if i < st.levels.len() { st.levels[i] } else { 0 } }
+
+/// Whether the headings that the tags name are few enough to believe.
+@overflow(wrap)
+priv fn trust_tags(st: Story) -> bool {
+    if st.levels.len() < 2 { return false }
+    let all: u64 = 0
+    let marked: u64 = 0
+    for l in st.lines { if !l.gone { all += l.chars.to_u64(); if l.heading != 0 { marked += l.chars.to_u64() } } }
+    marked > 0 && marked * 3 < all
+}

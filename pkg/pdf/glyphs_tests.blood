@@ -1,0 +1,39 @@
+namespace fcb.pdf
+
+test "glyph names" {
+    assert char_of_name(b"A") == 'A'
+    assert char_of_name(b"Aacute") == 0xc1
+    assert char_of_name(b"uni20AC") == 0x20ac
+    assert char_of_name(b"u1F600") == 0x1f600
+    assert char_of_name(b"a.alt") == 'a'
+    assert char_of_name(b"f_i") == PACKED | 'f' | 'i' << 9
+    assert char_of_name(b"T_h.liga") == PACKED | 'T' | 'h' << 9
+    assert char_of_name(b"a_nosuchname") == 'a'
+    assert char_of_name(b"summationdisplay") == 0x2211
+    assert char_of_name(b"parenleftbig") == '('
+    assert char_of_name(b"Asmall") == 'a'
+    assert char_of_name(b"oneoldstyle") == '1'
+    assert char_of_name(b"g123") == 0
+    assert char_of_name(b"") == 0
+    assert char_of_name(b".notdef") == 0
+}
+
+test "encodings and CJK collections" {
+    assert word(WINANSI, 0x80) == 0x20ac
+    assert word(STANDARD, 0x27) == 0x2019
+    assert word(MACROMAN, 0x8a) == 0xe4
+    assert char_of_cid(.Japan1, cid_in(RKSJ, 0x93fa)) == '日'
+    assert char_of_cid(.Gb1, cid_in(GBK, 0xd6d0)) == '中'
+    assert char_of_cid(.Cns1, cid_in(BIG5, 0xa4a4)) == '中'
+    assert char_of_cid(.Korea1, cid_in(UHC, 0xb0a1)) == '가'
+    assert char_of_cid(.Cns1, 17610) != 0
+    assert char_of_cid(.Japan1, 99999) == 0
+    assert standard_width(LATIN, SANS, 'A') == 667
+    assert standard_width(LATIN, SERIF, ' ') == 250
+}
+
+test "text strings" {
+    assert text_string(b"\xfe\xff\x00\x31\x00\x35").len() == 2
+    assert text_string(b"\xfe\xff\x00\x31\x00\x35")[0] == '1'
+    assert text_string(b"\xd8\x3d\xde\x00abc").len() > 0
+}

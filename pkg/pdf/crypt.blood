@@ -1,0 +1,357 @@
+/// The standard security handler, opened with an empty password: RC4 and AES, revisions 2 to 6.
+namespace fcb.pdf
+
+@derive(Copy, Eq)
+priv enum Cipher { None, Rc4, Aes128, Aes256 }
+
+priv struct Crypt {
+    on: bool = false
+    key: Vec<u8> = []
+    streams: Cipher = .None
+    strings: Cipher = .None
+    /// Whether the metadata stream is encrypted like the rest.
+    metadata: bool = true
+}
+
+@overflow(wrap)
+priv fn rc4(key: [u8], mut d: [u8]) {
+    if key.len() == 0 { return }
+    let s = [0u8; 256]
+    for i in 0u64..256 { s[i] = i.to_u8() }
+    let j: u64 = 0
+    for i in 0u64..256 {
+        j = (j + s[i].to_u64() + key[i % key.len()].to_u64()) & 255
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+    }
+    let x: u64 = 0
+    let y: u64 = 0
+    for n in 0..d.len() {
+        x = (x + 1) & 255
+        y = (y + s[x].to_u64()) & 255
+        let t = s[x]
+        s[x] = s[y]
+        s[y] = t
+        d[n] = d[n] ^ s[(s[x].to_u64() + s[y].to_u64()) & 255]
+    }
+}
+
+@overflow(wrap)
+priv fn times(a: u8, b: u8) -> u8 {
+    let r: u8 = 0
+    let x = a
+    let y = b
+    while y != 0 {
+        if (y & 1) != 0 { r = r ^ x }
+        x = (x << 1) ^ (if (x & 128) != 0 { 0x1b } else { 0 })
+        y = y >> 1
+    }
+    r
+}
+
+@overflow(wrap)
+priv fn sbox() -> [u8; 256] {
+    let s = [0u8; 256]
+    let p: u8 = 1
+    let q: u8 = 1
+    while true {
+        p = p ^ (p << 1) ^ (if (p & 128) != 0 { 0x1b } else { 0 })
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = q ^ (q << 4)
+        if (q & 128) != 0 { q = q ^ 9 }
+        let x = q ^ ((q << 1) | (q >> 7)) ^ ((q << 2) | (q >> 6)) ^ ((q << 3) | (q >> 5)) ^ ((q << 4) | (q >> 4))
+        s[p.to_u64()] = x ^ 0x63
+        if p == 1 { break }
+    }
+    s[0] = 0x63
+    s
+}
+
+priv const SBOX: [u8; 256] = sbox()
+priv const UNBOX: [u8; 256] = unbox()
+priv fn unbox() -> [u8; 256] {
+    let s = sbox()
+    let u = [0u8; 256]
+    for i in 0u64..256 { u[s[i].to_u64()] = i.to_u8() }
+    u
+}
+
+/// Inverse MixColumns of one byte in the top row, and its inverse S-box, in one lookup.
+priv const UNMIX: [u32; 256] = unmix(true)
+/// Inverse MixColumns alone, for the round keys.
+priv const UNMIX_KEY: [u32; 256] = unmix(false)
+@budget(max_steps: 10000000)
+priv fn unmix(boxed: bool) -> [u32; 256] {
+    let u = unbox()
+    let t = [0u32; 256]
+    for i in 0u64..256 {
+        let b = if boxed { u[i] } else { i.to_u8() }
+        t[i] = (times(b, 14).to_u32() << 24) | (times(b, 9).to_u32() << 16) | (times(b, 13).to_u32() << 8) | times(b, 11).to_u32()
+    }
+    t
+}
+
+priv struct AesKey { w: [u32; 60], rounds: u64 }
+
+@overflow(wrap)
+priv fn aes_words(key: [u8]) -> AesKey {
+    let n: u64 = if key.len() >= 32 { 8 } else { 4 }
+    let w = [0u32; 60]
+    for i in 0..n { w[i] = be32(key, i * 4).to_u32() }
+    let rounds = n + 6
+    let con: u32 = 1
+    for i in n..(4 * (rounds + 1)) {
+        let t = w[i - 1]
+        if i % n == 0 {
+            t = sub_word((t << 8) | (t >> 24)) ^ (con << 24)
+            con = times(con.to_u8(), 2).to_u32()
+        } else if n == 8 && i % n == 4 { t = sub_word(t) }
+        w[i] = w[i - n] ^ t
+    }
+    AesKey { w, rounds }
+}
+
+priv fn sub_word(t: u32) -> u32 {
+    (SBOX[(t >> 24).to_u64()].to_u32() << 24) | (SBOX[((t >> 16) & 255).to_u64()].to_u32() << 16)
+        | (SBOX[((t >> 8) & 255).to_u64()].to_u32() << 8) | SBOX[(t & 255).to_u64()].to_u32()
+}
+
+@inline priv fn byte_of(x: u32, n: u32) -> u64 { ((x >> (24 - n * 8)) & 255).to_u64() }
+
+/// The round keys for the equivalent inverse cipher.
+priv fn undo_words(k: AesKey) -> AesKey {
+    let w = k.w
+    for i in 4u64..(4 * k.rounds) {
+        let t = w[i]
+        w[i] = UNMIX_KEY[byte_of(t, 0)] ^ UNMIX_KEY[byte_of(t, 1)].rotate_right(8)
+            ^ UNMIX_KEY[byte_of(t, 2)].rotate_right(16) ^ UNMIX_KEY[byte_of(t, 3)].rotate_right(24)
+    }
+    AesKey { w, rounds: k.rounds }
+}
+
+@inline
+priv fn undo_column(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    UNMIX[byte_of(a, 0)] ^ UNMIX[byte_of(b, 1)].rotate_right(8) ^ UNMIX[byte_of(c, 2)].rotate_right(16) ^ UNMIX[byte_of(d, 3)].rotate_right(24)
+}
+
+@inline
+priv fn undo_last(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    (UNBOX[byte_of(a, 0)].to_u32() << 24) | (UNBOX[byte_of(b, 1)].to_u32() << 16) | (UNBOX[byte_of(c, 2)].to_u32() << 8) | UNBOX[byte_of(d, 3)].to_u32()
+}
+
+/// AES-CBC decryption of `d`, whose first block is the initialisation vector unless `iv` is given.
+@overflow(wrap)
+priv fn aes_cbc(key: [u8], d: [u8], zero_iv: bool, padded: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let ks = undo_words(aes_words(key))
+    let i: u64 = 0
+    let p0: u32 = 0
+    let p1: u32 = 0
+    let p2: u32 = 0
+    let p3: u32 = 0
+    if !zero_iv {
+        if d.len() < 16 { return out }
+        p0 = be32(d, 0).to_u32(); p1 = be32(d, 4).to_u32(); p2 = be32(d, 8).to_u32(); p3 = be32(d, 12).to_u32()
+        i = 16
+    }
+    let last = ks.rounds * 4
+    while i + 16 <= d.len() {
+        let c0 = be32(d, i).to_u32()
+        let c1 = be32(d, i + 4).to_u32()
+        let c2 = be32(d, i + 8).to_u32()
+        let c3 = be32(d, i + 12).to_u32()
+        let s0 = c0 ^ ks.w[last]
+        let s1 = c1 ^ ks.w[last + 1]
+        let s2 = c2 ^ ks.w[last + 2]
+        let s3 = c3 ^ ks.w[last + 3]
+        let r = last - 4
+        while r > 0 {
+            let t0 = undo_column(s0, s3, s2, s1) ^ ks.w[r]
+            let t1 = undo_column(s1, s0, s3, s2) ^ ks.w[r + 1]
+            let t2 = undo_column(s2, s1, s0, s3) ^ ks.w[r + 2]
+            let t3 = undo_column(s3, s2, s1, s0) ^ ks.w[r + 3]
+            s0 = t0; s1 = t1; s2 = t2; s3 = t3
+            r -= 4
+        }
+        out.push_u32_be(undo_last(s0, s3, s2, s1) ^ ks.w[0] ^ p0)
+        out.push_u32_be(undo_last(s1, s0, s3, s2) ^ ks.w[1] ^ p1)
+        out.push_u32_be(undo_last(s2, s1, s0, s3) ^ ks.w[2] ^ p2)
+        out.push_u32_be(undo_last(s3, s2, s1, s0) ^ ks.w[3] ^ p3)
+        p0 = c0; p1 = c1; p2 = c2; p3 = c3
+        i += 16
+    }
+    if padded && out.len() > 0 {
+        let pad = out[out.len() - 1].to_u64()
+        if pad >= 1 && pad <= 16 && pad <= out.len() { out.truncate(out.len() - pad) }
+    }
+    out
+}
+
+@inline priv fn key_byte(ks: AesKey, round: u64, j: u64) -> u8 { byte_of(ks.w[round * 4 + j / 4], (j % 4).to_u32()).to_u8() }
+
+/// AES-128-CBC encryption without padding, which revision 6's key derivation needs.
+@overflow(wrap)
+priv fn aes_cbc_encrypt(key: [u8], iv: [u8], mut d: Vec<u8>) {
+    let ks = aes_words(key)
+    let prev = [0u8; 16]
+    for i in 0u64..16 { prev[i] = at(iv, i) }
+    let i: u64 = 0
+    while i + 16 <= d.len() {
+        let s = [0u8; 16]
+        for j in 0u64..16 { s[j] = d[i + j] ^ prev[j] ^ key_byte(ks, 0, j) }
+        for r in 1..(ks.rounds + 1) {
+            let t = [0u8; 16]
+            for j in 0u64..16 { t[j] = SBOX[s[(j + (j % 4) * 4) % 16].to_u64()] }
+            if r < ks.rounds {
+                for c in 0u64..4 {
+                    let a = t[c * 4]; let b = t[c * 4 + 1]; let e = t[c * 4 + 2]; let f = t[c * 4 + 3]
+                    t[c * 4] = times(a, 2) ^ times(b, 3) ^ e ^ f
+                    t[c * 4 + 1] = a ^ times(b, 2) ^ times(e, 3) ^ f
+                    t[c * 4 + 2] = a ^ b ^ times(e, 2) ^ times(f, 3)
+                    t[c * 4 + 3] = times(a, 3) ^ b ^ e ^ times(f, 2)
+                }
+            }
+            for j in 0u64..16 { s[j] = t[j] ^ key_byte(ks, r, j) }
+        }
+        for j in 0u64..16 { d[i + j] = s[j]; prev[j] = s[j] }
+        i += 16
+    }
+}
+
+/// The password padding of revisions 2 to 4.
+priv const PAD: [u8; 32] = b"\x28\xbf\x4e\x5e\x4e\x75\x8a\x41\x64\x00\x4e\x56\xff\xfa\x01\x08\x2e\x2e\x00\xb6\xd0\x68\x3e\x80\x2f\x0c\xa9\xfe\x64\x53\x69\x7a"
+
+/// The hash of revisions 5 and 6 over a password that is empty.
+@overflow(wrap)
+priv fn strong_hash(salt: [u8], user: [u8], revision: u64) -> Vec<u8> {
+    let first: Vec<u8> = salt.to_vec()
+    first.push_bytes(user)
+    let h: Vec<u8> = std.crypto.sha256(first).to_vec()
+    if revision < 6 { return h }
+    let round: u64 = 0
+    while true {
+        let one: Vec<u8> = h.clone()
+        one.push_bytes(user)
+        let all: Vec<u8> = Vec.with_capacity(one.len() * 64)
+        for _ in 0u64..64 { all.push_bytes(one) }
+        aes_cbc_encrypt(cut(h, 0, 16), cut(h, 16, 32), mut all)
+        let sum: u64 = 0
+        for i in 0u64..16 { sum += all[i].to_u64() }
+        let last = all[all.len() - 1].to_u64()
+        h = match sum % 3 { 0 => std.crypto.sha256(all).to_vec(), 1 => std.crypto.sha384(all).to_vec(), _ => std.crypto.sha512(all).to_vec() }
+        round += 1
+        if round >= 64 && last + 32 <= round { break }
+    }
+    h.truncate(32)
+    h
+}
+
+/// What the encryption dictionary says, read out of the arena so nothing here depends on it.
+priv struct CryptDict {
+    version: u64 = 0
+    revision: u64 = 0
+    bits: u64 = 40
+    permissions: i64 = 0
+    owner: Vec<u8> = []
+    user: Vec<u8> = []
+    owner_key: Vec<u8> = []
+    user_key: Vec<u8> = []
+    id: Vec<u8> = []
+    streams: Cipher = .Rc4
+    strings: Cipher = .Rc4
+    metadata: bool = true
+}
+
+/// The file key for `password` in revisions 2 to 4.
+@overflow(wrap)
+priv fn weak_key(c: CryptDict, password: [u8]) -> Vec<u8> {
+    let d: Vec<u8> = password.to_vec()
+    d.push_bytes(cut(c.owner, 0, 32))
+    let p = c.permissions.to_u64()
+    for i in 0u64..4 { d.push((p >> (i * 8)).to_u8()) }
+    d.push_bytes(c.id)
+    if c.revision >= 4 && !c.metadata { d.push_bytes(b"\xff\xff\xff\xff") }
+    let n: u64 = if c.revision == 2 { 5 } else { lesser(larger(c.bits / 8, 5), 16) }
+    let h: Vec<u8> = std.crypto.md5(d).to_vec()
+    if c.revision >= 3 { for _ in 0u64..50 { h = std.crypto.md5(cut(h, 0, n)).to_vec() } }
+    h.truncate(n)
+    h
+}
+
+@overflow(wrap)
+priv fn weak_key_fits(c: CryptDict, key: [u8]) -> bool {
+    if c.revision == 2 {
+        let u: Vec<u8> = PAD.to_vec()
+        rc4(key, mut u.view_of_mut())
+        return std.bytes.eq(u, cut(c.user, 0, 32))
+    }
+    let d: Vec<u8> = PAD.to_vec()
+    d.push_bytes(c.id)
+    let h: Vec<u8> = std.crypto.md5(d).to_vec()
+    for i in 0u64..20 {
+        let turned: Vec<u8> = [b ^ i.to_u8() for b in key]
+        rc4(turned, mut h.view_of_mut())
+    }
+    c.user.len() >= 16 && std.bytes.eq(h, cut(c.user, 0, 16))
+}
+
+/// The file key, when the file opens without a password.
+@overflow(wrap)
+priv fn file_key(c: CryptDict) -> Option<Vec<u8>> {
+    if c.revision >= 5 {
+        if c.user.len() < 48 || c.user_key.len() < 32 { return .None }
+        let none: Vec<u8> = []
+        if std.bytes.eq(strong_hash(cut(c.user, 32, 40), none, c.revision), cut(c.user, 0, 32)) {
+            let mid = strong_hash(cut(c.user, 40, 48), none, c.revision)
+            return .Some(aes_cbc(mid, cut(c.user_key, 0, 32), true, false))
+        }
+        if c.owner.len() >= 48 && c.owner_key.len() >= 32 && std.bytes.eq(strong_hash(cut(c.owner, 32, 40), cut(c.user, 0, 48), c.revision), cut(c.owner, 0, 32)) {
+            let mid = strong_hash(cut(c.owner, 40, 48), cut(c.user, 0, 48), c.revision)
+            return .Some(aes_cbc(mid, cut(c.owner_key, 0, 32), true, false))
+        }
+        return .None
+    }
+    let key = weak_key(c, PAD)
+    if weak_key_fits(c, key) { return .Some(key) }
+    // An empty owner password: it unlocks the user password, which unlocks the file.
+    let h: Vec<u8> = std.crypto.md5(PAD).to_vec()
+    let n: u64 = if c.revision == 2 { 5 } else { lesser(larger(c.bits / 8, 5), 16) }
+    if c.revision >= 3 { for _ in 0u64..50 { h = std.crypto.md5(h).to_vec() } }
+    h.truncate(n)
+    let user: Vec<u8> = cut(c.owner, 0, 32).to_vec()
+    if c.revision == 2 { rc4(h, mut user.view_of_mut()) }
+    else {
+        for i in 0u64..20 {
+            let turned: Vec<u8> = [b ^ (19 - i).to_u8() for b in h]
+            rc4(turned, mut user.view_of_mut())
+        }
+    }
+    let other = weak_key(c, user)
+    if weak_key_fits(c, other) { .Some(other) } else { .None }
+}
+
+/// The key for one object.
+@overflow(wrap)
+priv fn object_key(c: Crypt, cipher: Cipher, num: u64, gen: u64) -> Vec<u8> {
+    if cipher == .Aes256 { return c.key.clone() }
+    let d = c.key.clone()
+    d.push(num.to_u8()); d.push((num >> 8).to_u8()); d.push((num >> 16).to_u8())
+    d.push(gen.to_u8()); d.push((gen >> 8).to_u8())
+    if cipher == .Aes128 { d.push_bytes(b"sAlT") }
+    let h: Vec<u8> = std.crypto.md5(d).to_vec()
+    h.truncate(lesser(c.key.len() + 5, 16))
+    h
+}
+
+priv fn decrypt(c: Crypt, cipher: Cipher, num: u64, gen: u64, d: [u8]) -> Vec<u8> {
+    if !c.on || cipher == .None { return d.to_vec() }
+    let key = object_key(c, cipher, num, gen)
+    if cipher == .Rc4 {
+        let out: Vec<u8> = d.to_vec()
+        rc4(key, mut out.view_of_mut())
+        return out
+    }
+    aes_cbc(key, d, false, true)
+}

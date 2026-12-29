@@ -1,0 +1,344 @@
+/// Running headers, footers and page numbers, and the words cut by a hyphen at the end of a line.
+namespace fcb.pdf
+
+/// A line near the edge of its page that may come back on other pages.
+@derive(Copy)
+priv struct Edge { key: u64, line: u32, page: u32, y: f32, value: u32, only_number: bool, deep: bool }
+
+/// How many lines from each edge of a page are looked at.
+priv const EDGE_LINES: u64 = 4
+/// How many when they come back on every page, as the address block of a letter does.
+priv const DEEP_LINES: u64 = 12
+
+/// A line without its styles and with every number as `#`, as one integer; its last number; and
+/// whether it has nothing but numbers. `before` is the integer of what stands left of it.
+@overflow(wrap)
+priv fn edge_key(st: Story, l: Line, before: u64) -> (u64, u32, bool) {
+    let h = before
+    let value: u32 = 0
+    let j = l.text.to_u64()
+    let e = lesser(l.end.to_u64(), j + 400)
+    let words = false
+    while j < e {
+        let c = st.text[j]
+        let skip = mark_length(c)
+        if skip > 0 { j += skip; continue }
+        if is_digit(c) {
+            value = 0
+            while j < e && is_digit(st.text[j]) { value = value * 10 + (st.text[j] - '0').to_u32(); j += 1 }
+            h = (h ^ 35) * 0x100000001b3
+            continue
+        }
+        j += 1
+        if c == ' ' { continue }
+        if c >= 'A' && c <= 'Z' { c += 32 }
+        if is_letter(c) { words = true }
+        h = (h ^ c.to_u64()) * 0x100000001b3
+    }
+    (h, value, !words)
+}
+
+/// Takes out the lines that come back at the top or the bottom of page after page. On the first
+/// page a header stays, because its words may stand nowhere else.
+@overflow(wrap)
+priv fn drop_furniture(mut st: Story, mut b: Budget) {
+    if !spend(mut b, st.lines.len() * 4) { return }
+    let marked: Vec<bool> = Vec.filled(st.lines.len(), false)
+    let edges: [Vec<Edge>; 2] = [[], []]
+    let from: u64 = 0
+    let n = st.lines.len()
+    while from < n {
+        let to = from
+        while to < n && st.lines[to].page == st.lines[from].page && st.lines[to].turn == st.lines[from].turn { to += 1 }
+        let page = st.lines[from].page
+        let f = st.pages[page.to_u64()]
+        let high = if st.lines[from].turn % 2 == 0 { f.height } else { f.width }
+        for side in 0u64..2 {
+            // The lines nearest to the edge, the outermost first.
+            let near: Vec<(f32, u32)> = []
+            for i in from..to {
+                let l = st.lines[i]
+                if l.table != 0 || l.turn == SLANTED_LINE { continue }
+                let y = if side == 0 { l.base } else { high - l.base }
+                if y > 0.2 * high { continue }
+                let at = near.len()
+                while at > 0 && near[at - 1].0 > y { at -= 1 }
+                if at >= 40 { continue }
+                near.push((y, i.to_u32()))
+                let q = near.len() - 1
+                while q > at { near.swap(q, q - 1); q -= 1 }
+                if near.len() > 40 { near.truncate(40) }
+            }
+            if near.len() > 0 && (near.len() == 1 || near[1].0 - near[0].0 > 1.6 * st.lines[near[0].1.to_u64()].size) {
+                let l = st.lines[near[0].1.to_u64()]
+                let wide = if l.turn % 2 == 0 { f.width } else { f.height }
+                let placed = off((l.x0 + l.x1) / 2.0, wide / 2.0) < 0.06 * wide || l.x0 < 0.2 * wide || l.x1 > 0.8 * wide
+                if near[0].0 < 0.13 * high && placed && f.letters > 200 && l.size < 1.3 * st.body && says_page(st, l) { marked[near[0].1.to_u64()] = true }
+            }
+            let rows: u64 = 0
+            let last: f32 = -1.0e9
+            for (y, i) in near {
+                if y - last > 3.0 { rows += 1; last = y }
+                if rows > DEEP_LINES { break }
+                let (key, value, only_number) = edge_key(st, st.lines[i.to_u64()], HASH_START)
+                edges[side].push(Edge { key: key ^ st.lines[i.to_u64()].turn.to_u64(), line: i, page, y, value, only_number, deep: rows > EDGE_LINES })
+            }
+            // What is one line on some pages may be two that stand level on others.
+            let a: u64 = 0
+            while a < near.len() {
+                let z = a
+                while z < near.len() && near[z].0 - near[a].0 < 1.0 { z += 1 }
+                if z - a >= 2 && z - a <= 4 {
+                    let level: Vec<(f32, u32)> = []
+                    for (_, i) in near[a..z] { level.push((st.lines[i.to_u64()].x0, i)) }
+                    level.sort_by { x, y => order(x.0, y.0) }
+                    let whole = HASH_START
+                    let number: u32 = 0
+                    let bare = true
+                    for (_, i) in level { let (key, value, only_number) = edge_key(st, st.lines[i.to_u64()], whole); whole = key; if value != 0 { number = value }; bare = bare && only_number }
+                    if !bare { for (y, i) in near[a..z] { edges[side].push(Edge { key: whole ^ st.lines[i.to_u64()].turn.to_u64(), line: i, page, y, value: number, only_number: false, deep: false }) } }
+                }
+                a = z
+            }
+        }
+        from = to
+    }
+    for v in mut edges {
+        if !spend(mut b, v.len() * 24) { return }
+        v.sort_by { x, y => if x.key != y.key { x.key.cmp(y.key) } else if x.page != y.page { x.page.cmp(y.page) } else { x.line.cmp(y.line) } }
+        let a: u64 = 0
+        while a < v.len() {
+            let z = a
+            while z < v.len() && v[z].key == v[a].key { z += 1 }
+            mark_repeats(st, v[a..z], mut marked, mut b)
+            a = z
+        }
+        // A line only goes when everything between it and the edge goes as well.
+        v.sort_by { x, y => if x.page != y.page { x.page.cmp(y.page) } else { order(x.y, y.y) } }
+        let i: u64 = 0
+        while i < v.len() {
+            let page = v[i].page
+            let blocked: f32 = 1.0e9
+            while i < v.len() && v[i].page == page {
+                if v[i].y > blocked + 3.0 { marked[v[i].line.to_u64()] = false }
+                else if !marked[v[i].line.to_u64()] && blocked > 1.0e8 { blocked = v[i].y }
+                i += 1
+            }
+        }
+    }
+    for i in 0..n { if marked[i] { st.lines[i].gone = true } }
+    drop_stamps(mut st, mut b)
+}
+
+/// Leaves slanted words that stand in the same place on three pages or more only on the first of them.
+@overflow(wrap)
+priv fn drop_stamps(mut st: Story, mut b: Budget) {
+    let found: Vec<(u64, u32)> = []
+    for i in 0..st.lines.len() {
+        let l = st.lines[i]
+        if l.turn != SLANTED_LINE || l.gone || !spend(mut b, 8 + (l.end - l.text).to_u64()) { continue }
+        let h = HASH_START
+        for j in l.text.to_u64()..l.end.to_u64() { h = add_letter(h, st.text[j]) }
+        // The place counts in steps of twelve points.
+        h = (h ^ (l.x0 / 12.0).to_u64()) * 0x100000001b3 ^ (l.base / 12.0).to_u64()
+        found.push((h, i.to_u32()))
+    }
+    found.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    let a: u64 = 0
+    while a < found.len() {
+        let z = a
+        let pages: u64 = 0
+        while z < found.len() && found[z].0 == found[a].0 {
+            if z == a || st.lines[found[z].1.to_u64()].page != st.lines[found[z - 1].1.to_u64()].page { pages += 1 }
+            z += 1
+        }
+        if pages >= 3 { for i in a + 1..z { st.lines[found[i].1.to_u64()].gone = true } }
+        a = z
+    }
+}
+
+/// Words that stand before the number of a page, or between it and the number of pages.
+priv const PAGE_WORDS: [str; 17] = ["page", "p", "pg", "seite", "página", "pagina", "pág", "pag", "стр", "of", "von", "de", "di", "sur", "sida", "side", "van"]
+
+/// Whether a line is only the number of its page: `12`, `- 12 -`, `Page 3 of 10`, `xiv`.
+@overflow(wrap)
+priv fn says_page(st: Story, l: Line) -> bool {
+    let e = l.end.to_u64()
+    if l.chars == 0 || l.chars > 24 || e > l.text.to_u64() + 120 { return false }
+    let j = l.text.to_u64()
+    let numbers: u64 = 0
+    let parted = false
+    let word: Vec<u8> = []
+    while j <= e {
+        let c: u8 = if j < e { st.text[j] } else { ' ' }
+        let skip = mark_length(c)
+        if skip > 0 { j += skip; continue }
+        if is_letter(c) || c >= 128 {
+            if !is_letter(c) && word.len() == 0 && j + 2 < e && c == 0xe2 && st.text[j + 1] == 0x80 && (st.text[j + 2] == 0x93 || st.text[j + 2] == 0x94) { j += 3; continue }
+            word.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+            j += 1
+            continue
+        }
+        if word.len() > 0 {
+            let own = HASH_START
+            for x in word { own = add_letter(own, x) }
+            let known = false
+            for w in PAGE_WORDS { if key_text(w) == own { known = true } }
+            if !known {
+                if numbers > 0 || word.len() > 7 { return false }
+                for x in word { if x != 'i' && x != 'v' && x != 'x' && x != 'l' && x != 'c' { return false } }
+                numbers += 1
+            } else { parted = parted || numbers == 1 }
+            word.clear()
+        }
+        if is_digit(c) {
+            let first = j
+            while j < e && is_digit(st.text[j]) { j += 1 }
+            if j - first > 4 { return false }
+            numbers += 1
+            continue
+        }
+        if c != ' ' && c != '-' && c != '/' && c != '|' && c != '.' && c != '[' && c != ']' && c != '(' && c != ')' && c != ':' { return false }
+        if c == '/' && numbers == 1 { parted = true }
+        if c == '.' && j + 1 < e && is_digit(st.text[j + 1]) { return false }
+        j += 1
+    }
+    numbers == 1 || numbers == 2 && parted
+}
+
+/// Marks those of the lines `v`, all with the same words, that stand in one place on pages close together.
+@overflow(wrap)
+priv fn mark_repeats(st: Story, v: [Edge], mut marked: Vec<bool>, mut b: Budget) {
+    if v.len() < 2 { return }
+    let pages = st.pages.len()
+    let often = v.len() * 5 >= pages * 2
+    for i in 0..v.len() {
+        let e = v[i]
+        if !spend(mut b, 32) { return }
+        let l = st.lines[e.line.to_u64()]
+        let count: u64 = 1
+        let steady: u64 = 1
+        for dir in 0..2 {
+            let last = e
+            let j = i
+            while count < 4 {
+                if dir == 0 { if j == 0 { break }; j -= 1 } else { j += 1; if j >= v.len() { break } }
+                let o = v[j]
+                let apart = if o.page > last.page { o.page - last.page } else { last.page - o.page }
+                if apart > 4 { break }
+                if apart == 0 || off(o.y, e.y) > 6.0 { continue }
+                count += 1
+                // Page numbers go up by one from page to page.
+                if o.value.wrapping_sub(e.value) == o.page.wrapping_sub(e.page) { steady += 1 }
+                last = o
+            }
+        }
+        if e.deep && v.len() < pages { continue }
+        let enough = count >= 3 || pages == 2 && count == 2
+        if !enough { continue }
+        if e.only_number { if steady >= 2 && (steady == count || steady >= 3) { marked[e.line.to_u64()] = true }; continue }
+        // The titles of slides and chapters come back too, but not all the time.
+        let f = st.pages[e.page.to_u64()]
+        if !often && (l.size > 1.25 * st.body || f.width > f.height && l.size > 0.95 * st.body) { continue }
+        if e.page == 0 && steady < 2 { continue }
+        marked[e.line.to_u64()] = true
+    }
+}
+
+/// A word cut at the end of a line: the word with and without its hyphen, and each of its halves.
+@derive(Copy)
+priv struct Broken { line: u32, whole: u64, parted: u64, left: u64, right: u64, short: bool, joins: bool, own: bool }
+
+@inline @overflow(wrap) priv fn add_letter(h: u64, c: u8) -> u64 { (h ^ (if c >= 'A' && c <= 'Z' { c + 32 } else { c }).to_u64()) * 0x100000001b3 }
+priv const HASH_START: u64 = 0xcbf29ce484222325
+
+/// First halves of words that English writes as one, though both halves are words.
+priv const JOINING: [str; 32] = [
+    "there", "some", "how", "any", "every", "under", "over", "out", "with", "where", "in", "to", "here", "what", "who", "when",
+    "more", "fore", "back", "up", "down", "on", "off", "an", "for", "be", "never", "can", "may", "no", "inter", "trans",
+]
+
+/// Finds out from the document's own words which hyphens at the ends of lines belong to the word.
+@overflow(wrap)
+priv fn settle_hyphens(mut st: Story, mut b: Budget) {
+    let cut_words: Vec<Broken> = []
+    let last: u64 = st.lines.len()
+    for i in 0..st.lines.len() {
+        let l = st.lines[i]
+        if l.gone || l.table != 0 || l.chars == 0 { continue }
+        if last < i && st.lines[last].last == '-' && is_small(l.lead) { note_broken(st, last, i, mut cut_words) }
+        last = i
+    }
+    if cut_words.len() == 0 || !spend(mut b, st.text.len()) { return }
+    // Which of the words looked for stand somewhere in the text.
+    let keys: Vec<u64> = []
+    for x in cut_words { keys.push(x.whole); keys.push(x.parted); keys.push(x.left); keys.push(x.right) }
+    keys.sort_by { x, y => x.cmp(y) }
+    let seen: Vec<bool> = Vec.filled(keys.len(), false)
+    for l in st.lines {
+        let j = l.text.to_u64()
+        let e = l.end.to_u64()
+        let h = HASH_START
+        let n: u64 = 0
+        while j <= e {
+            let c: u8 = if j < e { st.text[j] } else { ' ' }
+            let skip = mark_length(c)
+            if skip > 0 { j += skip; continue }
+            if is_letter(c) || c == '-' && n > 0 && j + 1 < e && is_letter(st.text[j + 1]) { h = add_letter(h, c); n += 1 }
+            else {
+                // The half of a word at either end of a line is not a word.
+                if n > 0 && !(j + 1 >= e && c == '-') { note_seen(keys, mut seen, h) }
+                h = HASH_START
+                n = 0
+            }
+            j += 1
+        }
+    }
+    for x in cut_words {
+        let keep = if was_seen(keys, seen, x.whole) { false }
+            else if x.own || was_seen(keys, seen, x.parted) { true }
+            else { !x.short && !x.joins && was_seen(keys, seen, x.left) && was_seen(keys, seen, x.right) }
+        if keep { st.lines[x.line.to_u64()].keeps_hyphen = true }
+    }
+}
+
+@overflow(wrap)
+priv fn note_broken(st: Story, a: u64, z: u64, mut out: Vec<Broken>) {
+    let p = st.lines[a]
+    let n = st.lines[z]
+    let e = p.end.to_u64() - 1
+    let i = e
+    while i > p.text.to_u64() && (is_letter(st.text[i - 1]) || st.text[i - 1] == '-' && i < e) { i -= 1 }
+    let j = n.text.to_u64()
+    while j < n.end.to_u64() && mark_length(st.text[j]) > 0 { j += mark_length(st.text[j]) }
+    let to = j
+    while to < n.end.to_u64() && is_letter(st.text[to]) { to += 1 }
+    if e - i < 1 || to == j || e >= st.text.len() || st.text[e] != '-' { return }
+    let left = HASH_START
+    let half = HASH_START
+    for x in i..e { left = add_letter(left, st.text[x]); half = if st.text[x] == '-' { HASH_START } else { add_letter(half, st.text[x]) } }
+    let whole = left
+    let parted = add_letter(left, '-')
+    let right = HASH_START
+    for x in j..to { whole = add_letter(whole, st.text[x]); parted = add_letter(parted, st.text[x]); right = add_letter(right, st.text[x]) }
+    let joins = false
+    for w in JOINING { let h = HASH_START; for q in 0..w.len() { h = add_letter(h, w.byte(q)) }; if h == half { joins = true } }
+    let own = half == key_text("self") || half == key_text("non")
+    out.push(Broken { line: a.to_u32(), whole, parted, left: half, right, short: e - i < 3 || to - j < 4, joins, own })
+}
+
+@overflow(wrap)
+priv fn key_text(s: str) -> u64 { let h = HASH_START; for i in 0..s.len() { h = add_letter(h, s.byte(i)) }; h }
+
+/// The first place in a sorted list where `x` is or would be.
+@overflow(wrap)
+priv fn place_in(v: Vec<u64>, x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi { let mid = (lo + hi) / 2; if v[mid] < x { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+priv fn note_seen(keys: Vec<u64>, mut seen: Vec<bool>, x: u64) { let i = place_in(keys, x); if i < keys.len() && keys[i] == x { seen[i] = true } }
+
+priv fn was_seen(keys: Vec<u64>, seen: Vec<bool>, x: u64) -> bool { let i = place_in(keys, x); i < keys.len() && keys[i] == x && seen[i] }

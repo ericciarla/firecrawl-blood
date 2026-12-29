@@ -1,0 +1,128 @@
+/// Finds charts, so that their labels are neither taken for a table nor torn into columns.
+namespace fcb.pdf
+
+/// Where the charts of a page lie. Their lines and bars are not those of tables.
+@overflow(wrap)
+priv fn find_charts(l: Layout, lines: Lines, mut b: Budget) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    let n = lines.level.len()
+    if n > 4000 || !spend(mut b, n * 12) { return out }
+    // Lines of a grid: as long as each other and equally far apart, with a scale beside them.
+    let used: Vec<bool> = Vec.filled(n, false)
+    let level = lines.level.clone()
+    level.sort_by { x, y => order(x.at, y.at) }
+    for i in 0..n {
+        if used[i] || level[i].hi - level[i].lo < 40.0 || out.len() >= 50 { continue }
+        let set: Vec<f32> = [level[i].at]
+        for j in i + 1..n {
+            if used[j] || off(level[j].lo, level[i].lo) > 3.0 || off(level[j].hi, level[i].hi) > 3.0 || level[j].at - set[set.len() - 1] < 4.0 { continue }
+            let step = level[j].at - set[set.len() - 1]
+            if set.len() > 1 && off(step, set[1] - set[0]) > 0.08 * (set[1] - set[0]) { continue }
+            set.push(level[j].at)
+            used[j] = true
+        }
+        if set.len() < 4 || !spend(mut b, n + l.pieces.len() * set.len()) { continue }
+        if on_scale(l, set, level[i].lo, level[i].hi) { out.push(Rule { x0: level[i].lo, y0: set[0], x1: level[i].hi, y1: set[set.len() - 1], thick: 0.0 }) }
+    }
+    for g in group_lines(lines, mut b) {
+        if out.len() >= 100 || !has_bars(g, mut b) { continue }
+        let r = Rule { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9, thick: 0.0 }
+        for o in g.boxes { r = Rule { x0: f32_min(r.x0, o.x0), y0: f32_min(r.y0, o.y0), x1: f32_max(r.x1, o.x1), y1: f32_max(r.y1, o.y1), thick: 0.0 } }
+        let inside = false
+        for o in out { if r.x0 >= o.x0 - 9.0 && r.x1 <= o.x1 + 9.0 && r.y0 >= o.y0 - 9.0 && r.y1 <= o.y1 + 9.0 { inside = true } }
+        if !inside { out.push(r) }
+    }
+    let kept: Vec<Rule> = []
+    for r in out { if grow(l, r, mut b) is .Some(x) { kept.push(x) } }
+    kept
+}
+
+/// Whether the numbers beside the lines, on the left or on the right, are the steps of a scale.
+@overflow(wrap)
+priv fn on_scale(l: Layout, set: Vec<f32>, lo: f32, hi: f32) -> bool {
+    for side in 0..2 {
+        let seen: u64 = 0
+        // The first number, where it stands, and how much one unit of the page is worth.
+        let first: f32 = 0.0
+        let at: f32 = 0.0
+        let slope: f32 = 0.0
+        let straight = true
+        for y in set {
+            for p in l.pieces {
+                if off(p.base - 0.35 * p.size, y) > 0.3 * p.size || p.chars > 12 { continue }
+                if side == 0 && (p.x1 > lo + 3.0 || p.x1 < lo - 40.0) || side == 1 && (p.x0 < hi - 3.0 || p.x0 > hi + 40.0) { continue }
+                let .Some(v) = amount(l, p) else { continue }
+                if seen == 0 { first = v; at = y }
+                else if seen == 1 { slope = (v - first) / (y - at); if v >= first { straight = false } }
+                else if off(first + slope * (y - at), v) > 0.4 * off(slope * (set[1] - set[0]), 0.0) { straight = false }
+                seen += 1
+                break
+            }
+        }
+        if straight && seen * 10 >= set.len() * 6 && seen >= 3 { return true }
+    }
+    false
+}
+
+/// The number a piece shows, whatever signs stand around it.
+@overflow(wrap)
+priv fn amount(l: Layout, p: Piece) -> Option<f32> {
+    let v: f32 = 0.0
+    let part: f32 = 0.0
+    let digits: u32 = 0
+    let minus = false
+    for w in p.first.to_u64()..p.end.to_u64() {
+        for j in l.words[w].first.to_u64()..l.words[w].end.to_u64() {
+            let c = l.letters[j]
+            if is_number(c) {
+                digits += 1
+                if part > 0.0 { v += (c - '0').to_f32() * part; part *= 0.1 } else { v = v * 10.0 + (c - '0').to_f32() }
+            } else if c == '.' { part = 0.1 }
+            else if c == '-' || c == 0x2212 || c == 0x2013 || c == '(' { minus = true }
+        }
+    }
+    if digits == 0 || digits * 2 < p.chars { return .None }
+    .Some(if minus { 0.0 - v } else { v })
+}
+
+/// Whether a piece is a number.
+@overflow(wrap)
+priv fn is_figure(l: Layout, p: Piece) -> bool {
+    let digits: u32 = 0
+    for w in p.first.to_u64()..p.end.to_u64() { for j in l.words[w].first.to_u64()..l.words[w].end.to_u64() { if is_number(l.letters[j]) { digits += 1 } } }
+    digits > 0 && digits * 2 >= p.chars
+}
+
+/// Takes in the labels around a chart; nothing when there is running text in it.
+@overflow(wrap)
+priv fn grow(l: Layout, r: Rule, mut b: Budget) -> Option<Rule> {
+    if !spend(mut b, l.pieces.len()) { return .None }
+    let out = r
+    for p in l.pieces {
+        let y = p.base - 0.35 * p.size
+        let x = (p.x0 + p.x1) / 2.0
+        if x < r.x0 - 45.0 || x > r.x1 + 45.0 || y < r.y0 - 1.6 * p.size || y > r.y1 + 2.4 * p.size { continue }
+        if y > r.y0 && y < r.y1 && x > r.x0 && x < r.x1 && p.chars > 60 { return .None }
+        let short = p.chars <= 14
+        let beside = y >= r.y0 - 0.7 * p.size && y <= r.y1 + 0.7 * p.size && is_figure(l, p) && short
+        let below = y > r.y1 && short && x > r.x0 - 9.0 && x < r.x1 + 9.0
+        let above = y < r.y0 && is_figure(l, p) && p.chars <= 8 && x > r.x0 && x < r.x1
+        let within = y >= r.y0 && y <= r.y1 && x >= r.x0 && x <= r.x1
+        if !beside && !below && !above && !within { continue }
+        out = Rule { x0: f32_min(out.x0, p.x0), y0: f32_min(out.y0, p.y0), x1: f32_max(out.x1, p.x1), y1: f32_max(out.y1, p.y1), thick: 0.0 }
+    }
+    .Some(out)
+}
+
+@inline priv fn covers(r: Rule, x: f32, y: f32) -> bool { x >= r.x0 - 0.5 && x <= r.x1 + 0.5 && y >= r.y0 - 0.5 && y <= r.y1 + 0.5 }
+
+/// Leaves out what belongs to charts.
+@overflow(wrap)
+priv fn without_charts(lines: Lines, charts: Vec<Rule>) -> Lines {
+    let out = Lines {}
+    for s in lines.level { let inside = for r in charts { if covers(r, (s.lo + s.hi) / 2.0, s.at) && s.hi - s.lo <= r.x1 - r.x0 + 6.0 { break true } } else { false }; if !inside { out.level.push(s) } }
+    for s in lines.upright { let inside = for r in charts { if covers(r, s.at, (s.lo + s.hi) / 2.0) && s.hi - s.lo <= r.y1 - r.y0 + 6.0 { break true } } else { false }; if !inside { out.upright.push(s) } }
+    for o in lines.boxes { let inside = for r in charts { if covers(r, (o.x0 + o.x1) / 2.0, (o.y0 + o.y1) / 2.0) && o.x1 - o.x0 <= r.x1 - r.x0 + 6.0 && o.y1 - o.y0 <= r.y1 - r.y0 + 6.0 { break true } } else { false }; if !inside { out.boxes.push(o) } }
+    out.cuts = lines.cuts.clone()
+    out
+}

@@ -1,0 +1,351 @@
+/// Writes the document as Markdown.
+namespace fcb.pdf
+
+/// A stretch of a paragraph in one style and with one link, from `from` to where the next one starts.
+@derive(Copy)
+priv struct Span { from: u32, style: u8, link: u32 }
+
+priv struct Writer {
+    out: Vec<u8> = []
+    most: u64 = 0
+    /// Whether the end of the document did not fit.
+    full: bool = false
+    para: Vec<u8> = []
+    spans: Vec<Span> = []
+    /// Where the marks of the list items around the current one stand, and how far each is set in.
+    around: Vec<(f32, u32)> = []
+    flow: u32 = 0
+}
+
+priv fn write_document(st: Story, urls: Vec<str>, most: u64, mut b: Budget) -> Writer {
+    let w = Writer { most }
+    let n = st.blocks.len()
+    for i in 0..n {
+        let k = st.blocks[i]
+        if !spend(mut b, 16) { w.full = true; break }
+        let before = if i > 0 { st.blocks[i - 1] } else { k }
+        let start = w.out.len()
+        let first = st.lines[k.first.to_u64()]
+        if k.kind != ITEM && !k.tight { w.around.clear() }
+        if k.kind == HEADING {
+            gap(mut w, 2)
+            for _ in 0..k.level.to_u64() { w.out.push('#') }
+            w.out.push(' ')
+            write_lines(mut w, st, urls, k, false, false)
+        } else if k.kind == CODE {
+            gap(mut w, 2)
+            write_code(mut w, st, k)
+        } else if k.kind == GRID {
+            gap(mut w, 2)
+            write_grid(mut w, st, urls, first)
+        } else if k.kind == ITEM {
+            gap(mut w, if before.kind == ITEM && i > 0 { 1 } else { 2 })
+            set_in(mut w, first)
+            if first.mark != NUMBER { w.out.push_bytes(b"- ") }
+            write_lines(mut w, st, urls, k, first.mark != NUMBER, true)
+        } else {
+            if k.joins && before.kind != HEADING && i > 0 { join_line(mut w.out, first.lead, st.lines[before.end.to_u64() - 1].keeps_hyphen) }
+            else { gap(mut w, if k.tight && before.kind != HEADING { 1 } else { 2 }) }
+            write_lines(mut w, st, urls, k, false, true)
+        }
+        if w.out.len() > most { cut_at_line(mut w.out, larger(start, most / 2), most); w.full = true; break }
+    }
+    while w.out.len() > 0 && (w.out[w.out.len() - 1] == '\n' || w.out[w.out.len() - 1] == ' ') { w.out.truncate(w.out.len() - 1) }
+    if w.out.len() > 0 && w.out.len() < most { w.out.push('\n') }
+    w
+}
+
+/// Writes a table, with the links in its cells.
+@overflow(wrap)
+priv fn write_grid(mut w: Writer, st: Story, urls: Vec<str>, l: Line) {
+    let j = l.text.to_u64()
+    let open: u32 = 0
+    let from: u64 = 0
+    while j < l.end.to_u64() {
+        let c = st.text[j]
+        if c != LINK { w.out.push(c); j += 1; continue }
+        let link = link_at(st.text, j)
+        j += 4
+        if open != 0 {
+            let url = urls[open.to_u64() - 1]
+            let said = says_address(w.out[from..], url)
+            if w.out.len() > from && said == 2 { w.out.truncate(from); w.out.push_bytes(url) }
+            else if w.out.len() > from && said == 0 {
+                let text: Vec<u8> = w.out[from..].to_vec()
+                w.out.truncate(from)
+                w.out.push('[')
+                w.out.push_bytes(text)
+                w.out.push_bytes(b"](")
+                w.out.push_bytes(url)
+                w.out.push(')')
+            }
+        }
+        open = if link.to_u64() <= urls.len() { link } else { 0 }
+        from = w.out.len()
+    }
+}
+
+/// Shortens text to at most `most` bytes, at the last line that ends after `from` or else at a character.
+@overflow(wrap)
+priv fn cut_at_line(mut out: Vec<u8>, from: u64, most: u64) {
+    let i = lesser(most, out.len())
+    while i > from && out[i - 1] != '\n' { i -= 1 }
+    if i <= from {
+        i = lesser(most, out.len())
+        while i > 0 && i < out.len() && out[i] & 0xc0 == 0x80 { i -= 1 }
+    }
+    out.truncate(i)
+}
+
+/// Starts a new block.
+priv fn gap(mut w: Writer, lines: u64) {
+    if w.out.len() > 0 { for _ in 0..lines { w.out.push('\n') } }
+}
+
+/// Sets a list item in below the item it belongs to.
+@overflow(wrap)
+priv fn set_in(mut w: Writer, l: Line) {
+    if l.flow != w.flow && w.around.len() > 0 && off(w.around[0].0, l.x0) > 2.0 { w.around.clear() }
+    w.flow = l.flow
+    while w.around.len() > 0 && l.x0 < w.around[w.around.len() - 1].0 - 0.45 * l.size { w.around.truncate(w.around.len() - 1) }
+    let room: u32 = 0
+    if w.around.len() > 0 {
+        let (x, inside) = w.around[w.around.len() - 1]
+        room = inside
+        if l.x0 <= x + 0.45 * l.size { w.around.truncate(w.around.len() - 1); room = if w.around.len() > 0 { w.around[w.around.len() - 1].1 } else { 0 } }
+    }
+    if w.around.len() < 6 { w.around.push((l.x0, room + if l.mark == NUMBER { 3 } else { 2 })) }
+    for _ in 0..room { w.out.push(' ') }
+}
+
+/// Whether a byte is a letter or a part of one.
+@inline priv fn is_letter(c: u8) -> bool { c | 32 >= 'a' && c | 32 <= 'z' || c >= 0x80 }
+
+/// Whether a character belongs to a script that puts no spaces between words.
+@inline priv fn is_unspaced(c: u32) -> bool { c >= 0x2e80 && c < 0xa4d0 || c >= 0xf900 && c < 0xfb00 || c >= 0xff00 && c < 0xffa0 || c >= 0x20000 && c < 0x32000 }
+
+/// The last character of some text.
+@overflow(wrap)
+priv fn last_char(v: Vec<u8>) -> u32 {
+    let i = v.len()
+    if i == 0 { return 0 }
+    let more: u32 = 0
+    let c: u32 = 0
+    while i > 0 && more < 24 {
+        i -= 1
+        let x = v[i].to_u32()
+        if x & 0xc0 != 0x80 { return if x < 0x80 { x } else { c | ((x & (0x3f >> (more / 6))) << more) } }
+        c = c | ((x & 0x3f) << more)
+        more += 6
+    }
+    0
+}
+
+/// Goes on with a paragraph on its next line: a space, or nothing where a hyphen cut a word.
+@overflow(wrap)
+priv fn join_line(mut out: Vec<u8>, next: u32, keeps_hyphen: bool) {
+    let n = out.len()
+    if n == 0 { return }
+    if n >= 2 && out[n - 1] == '-' && is_small(next) && is_letter(out[n - 2]) { if !keeps_hyphen { out.truncate(n - 1) }; return }
+    if n >= 3 && out[n - 2] == 0xc2 && out[n - 1] == 0xad { out.truncate(n - 2); return }
+    // A name or a number goes on after its hyphen: `Commander-in-` `Chief`.
+    if n >= 2 && out[n - 1] == '-' && (is_capital(next) || is_number(next)) && (is_letter(out[n - 2]) || is_digit(out[n - 2])) { return }
+    if out[n - 1] == ' ' || out[n - 1] >= 0x80 && is_unspaced(next) && is_unspaced(last_char(out)) { return }
+    out.push(' ')
+}
+
+/// Writes the lines of a block as one paragraph.
+@overflow(wrap)
+priv fn write_lines(mut w: Writer, st: Story, urls: Vec<str>, k: Block, skip_mark: bool, styled: bool) {
+    w.para.clear()
+    w.spans.clear()
+    for i in k.first.to_u64()..k.end.to_u64() {
+        let l = st.lines[i]
+        if i > k.first.to_u64() { join_line(mut w.para, l.lead, st.lines[i - 1].keeps_hyphen) }
+        let style: u8 = 0
+        let link: u32 = 0
+        let j = if skip_mark && i == k.first.to_u64() { l.after } else { l.text }.to_u64()
+        // The style that a list mark had goes on after it.
+        for q in l.text.to_u64()..j { if st.text[q] == STYLE { style = st.text[q + 1] - 64 } }
+        let fresh = true
+        while j < l.end.to_u64() {
+            let c = st.text[j]
+            if c == STYLE { style = st.text[j + 1] - 64; fresh = true; j += 2; continue }
+            if c == LINK {
+                link = link_at(st.text, j)
+                fresh = true
+                j += 4
+                continue
+            }
+            if fresh {
+                fresh = false
+                let n = w.spans.len()
+                let now = Span { from: w.para.len().to_u32(), style: if styled { style & 3 } else { 0 }, link }
+                if st.body_bold { now.style = now.style & 2 }
+                if n == 0 || w.spans[n - 1].style != now.style || w.spans[n - 1].link != now.link { w.spans.push(now) }
+            }
+            w.para.push(c)
+            j += 1
+        }
+    }
+    drop_faint(mut w)
+    let whole = w.para.len()
+    if whole == 0 { return }
+    if k.kind == TEXT || k.kind == CAPTION { guard_start(mut w.out, w.para) }
+    let stars: u64 = 0
+    let ticks: u64 = 0
+    for c in w.para { if c == '*' { stars += 1 } else if c == '`' { ticks += 1 } }
+    for x in w.spans { if x.style != 0 { stars += 1 } }
+    let i: u64 = 0
+    while i < w.spans.len() {
+        let link = w.spans[i].link
+        let e = i + 1
+        while link != 0 && e < w.spans.len() && w.spans[e].link == link { e += 1 }
+        if link == 0 || link.to_u64() > urls.len() { write_span(mut w, i, stars > 1, ticks > 1); i += 1; continue }
+        // Spaces around the text of a link stay outside of it.
+        let from = w.spans[i].from.to_u64()
+        let to = if e < w.spans.len() { w.spans[e].from.to_u64() } else { whole }
+        let tail = to
+        while tail > from && w.para[tail - 1] == ' ' { tail -= 1 }
+        let url = urls[link.to_u64() - 1]
+        let said = says_address(w.para[from..tail], url)
+        if said == 2 { w.out.push_bytes(url); for _ in tail..to { w.out.push(' ') }; i = e; continue }
+        if tail == from || said == 1 { for x in i..e { write_span(mut w, x, stars > 1, ticks > 1) }; i = e; continue }
+        w.out.push('[')
+        for x in i..e { write_span(mut w, x, stars > 1, ticks > 1) }
+        let spaces: u64 = 0
+        while w.out.len() > 0 && w.out[w.out.len() - 1] == ' ' { w.out.truncate(w.out.len() - 1); spaces += 1 }
+        w.out.push_bytes(b"](")
+        w.out.push_bytes(url)
+        w.out.push(')')
+        for _ in 0..spaces { w.out.push(' ') }
+        i = e
+    }
+}
+
+@inline priv fn ends_address(c: u8) -> bool { c == '/' || c == '.' || c == ',' || c == ';' || c == ')' || c == ':' || c == '>' || c == ']' }
+
+/// An address without its scheme.
+priv fn without_scheme(d: [u8]) -> [u8] {
+    for scheme in ["https://", "http://", "mailto:"] { if d.starts_with(scheme) { return d[scheme.len()..] } }
+    d
+}
+
+/// What the text of a link says about its address: 0 nothing, 1 all of it, 2 the address or its
+/// start, but broken by the ends of lines.
+@overflow(wrap)
+priv fn says_address(text: [u8], url: str) -> u8 {
+    let u = without_scheme(url)
+    let t = text
+    while t.len() > 0 && (t[0] == '(' || t[0] == '<' || t[0] == '[') { t = t[1..] }
+    let shown = t.starts_with(b"http") || t.starts_with(b"www.")
+    t = without_scheme(t)
+    while u.len() > 0 && u[u.len() - 1] == '/' { u = u[0..u.len() - 1] }
+    while t.len() > 0 && ends_address(t[t.len() - 1]) { t = t[0..t.len() - 1] }
+    if u.starts_with(b"www.") && !t.starts_with(b"www.") { u = u[4..] }
+    if t.len() == 0 { return 0 }
+    let same = t.len() == u.len()
+    if same { for i in 0..t.len() { if t[i] | 32 != u[i] | 32 { same = false; break } } }
+    if same { return 1 }
+    if !shown || t.len() < 12 { return 0 }
+    // Line ends add spaces to it and take hyphens from it.
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < t.len() {
+        if t[i] == ' ' || t[i] == '-' { i += 1; continue }
+        while j < u.len() && u[j] == '-' { j += 1 }
+        if j >= u.len() || t[i] | 32 != u[j] | 32 { return 0 }
+        i += 1
+        j += 1
+    }
+    2
+}
+
+/// Leaves out emphasis on single letters and signs, such as the variables in a formula.
+@overflow(wrap)
+priv fn drop_faint(mut w: Writer) {
+    let n = w.spans.len()
+    for i in 0..n {
+        let s = w.spans[i]
+        if s.style == 0 { continue }
+        let to = if i + 1 < n { w.spans[i + 1].from.to_u64() } else { w.para.len() }
+        let best: u64 = 0
+        let now: u64 = 0
+        for c in w.para[s.from.to_u64()..to] { if is_letter(c) || is_digit(c) && s.style & BOLD != 0 { now += 1; best = larger(best, now) } else { now = 0 } }
+        if best < 3 { w.spans[i].style = 0 }
+    }
+    let kept: Vec<Span> = []
+    for s in w.spans { if kept.len() == 0 || kept[kept.len() - 1].style != s.style || kept[kept.len() - 1].link != s.link { kept.push(s) } }
+    w.spans = move kept
+}
+
+/// Writes one stretch with the marks for its style around it, and none of its outer spaces between them.
+@overflow(wrap)
+priv fn write_span(mut w: Writer, i: u64, stars: bool, ticks: bool) {
+    let s = w.spans[i]
+    let from = s.from.to_u64()
+    let to = if i + 1 < w.spans.len() { w.spans[i + 1].from.to_u64() } else { w.para.len() }
+    let mark: str = match s.style { 1 => "**", 2 => "*", 3 => "***", _ => "" }
+    while from < to && w.para[from] == ' ' { w.out.push(' '); from += 1 }
+    let end = to
+    while end > from && w.para[end - 1] == ' ' { end -= 1 }
+    if end > from { w.out.push_bytes(mark) }
+    for j in from..end {
+        let c = w.para[j]
+        if c == '*' && stars || c == '`' && ticks { w.out.push('\\') }
+        else if c == '<' { let n = if j + 1 < end { w.para[j + 1] } else { ' ' }; if n < 0x80 && is_letter(n) || n == '/' || n == '!' || n == '?' { w.out.push('\\') } }
+        w.out.push(c)
+    }
+    if end > from { w.out.push_bytes(mark) }
+    for _ in end..to { w.out.push(' ') }
+}
+
+/// Keeps a paragraph from being taken for a heading, a quotation, a list or a line.
+@overflow(wrap)
+priv fn guard_start(mut out: Vec<u8>, t: Vec<u8>) {
+    let c = t[0]
+    let i: u64 = 0
+    while i < t.len() && t[i] == '#' { i += 1 }
+    if i > 0 && i < 7 && (i == t.len() || t[i] == ' ') || c == '>' { out.push('\\'); return }
+    if (c == '-' || c == '+') && at(t, 1) == ' ' { out.push('\\'); return }
+    if c != '-' && c != '=' { return }
+    for x in t { if x != c && x != ' ' { return } }
+    out.push('\\')
+}
+
+/// Writes lines of code as they stand, each as far in as it was on the page.
+@overflow(wrap)
+priv fn write_code(mut w: Writer, st: Story, k: Block) {
+    let left: f32 = 1.0e9
+    let widths: f32 = 0.0
+    let chars: u64 = 0
+    for i in k.first.to_u64()..k.end.to_u64() {
+        let l = st.lines[i]
+        left = f32_min(left, l.x0)
+        widths += l.x1 - l.x0
+        // Spaces have the width of a letter too. The later bytes of a character and the marks are none.
+        let j = l.text.to_u64()
+        while j < l.end.to_u64() {
+            let skip = mark_length(st.text[j])
+            if skip == 0 && st.text[j] & 0xc0 != 0x80 { chars += 1 }
+            j += larger(skip, 1)
+        }
+    }
+    let step = f32_max(widths / larger(chars, 1).to_f32(), 0.3 * k.size)
+    w.out.push_bytes(b"```\n")
+    for i in k.first.to_u64()..k.end.to_u64() {
+        let l = st.lines[i]
+        if i > k.first.to_u64() && l.base - st.lines[i - 1].base > 1.7 * k.size { w.out.push('\n') }
+        for _ in 0..lesser(((l.x0 - left) / step + 0.5).to_u64(), 60) { w.out.push(' ') }
+        let j = l.text.to_u64()
+        while j < l.end.to_u64() {
+            let c = st.text[j]
+            let skip = mark_length(c)
+            if skip > 0 { j += skip; continue }
+            w.out.push(c)
+            j += 1
+        }
+        w.out.push('\n')
+    }
+    w.out.push_bytes(b"```")
+}

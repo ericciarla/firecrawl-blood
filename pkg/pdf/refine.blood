@@ -1,0 +1,412 @@
+/// Takes cells apart that hold what belongs in several rows or columns, because no line parts them.
+namespace fcb.pdf
+
+/// A line of text in a cell: `Grid.words[first..end]`.
+@derive(Copy)
+priv struct CellLine {
+    cell: u32
+    first: u32
+    end: u32
+    base: f32
+    size: f32
+    x0: f32
+    x1: f32
+    /// Where the words end that no wide gap parts from the first.
+    text_end: f32
+    /// How wide its first word is.
+    lead: f32
+    /// Whether it is a number or a sign that stands for one.
+    number: bool
+    small: bool
+    rtl: bool
+}
+
+/// The lines of a cell, from top to bottom.
+@overflow(wrap)
+priv fn lines_in(l: Layout, t: Grid, cell: u64) -> Vec<CellLine> {
+    let out: Vec<CellLine> = []
+    let c = t.cells[cell]
+    let i = c.first.to_u64()
+    let end = c.end.to_u64()
+    while i < end {
+        let p = l.pieces[t.words[i].1.to_u64()]
+        let w = l.words[t.words[i].0.to_u64()]
+        let x = CellLine { cell: cell.to_u32(), first: i.to_u32(), end: 0, base: p.base, size: p.size, x0: w.x0, x1: w.x0, text_end: w.x0, lead: 0.0, number: false, small: is_small(l.letters[w.first.to_u64()]), rtl: is_rtl(l.letters[w.first.to_u64()]) }
+        let digits: u32 = 0
+        let letters: u32 = 0
+        let all: u32 = 0
+        let one = true
+        while i < end {
+            let q = l.pieces[t.words[i].1.to_u64()]
+            if off(q.base, x.base) > 0.35 * f32_max(q.size, x.size) { break }
+            let v = l.words[t.words[i].0.to_u64()]
+            if i > x.first.to_u64() && !v.glued && one { x.lead = x.x1 - x.x0; one = false }
+            x.x0 = f32_min(x.x0, v.x0)
+            if v.glued || v.x0 - x.text_end < 0.8 * x.size { x.text_end = f32_max(x.text_end, v.x1) }
+            // Dots that lead to the next column do not count.
+            let dots = trailing_dots(l, v)
+            x.x1 = f32_max(x.x1, if dots > 0 { v.x1 - (v.x1 - v.x0) * dots.to_f32() / (v.end - v.first).to_f32() } else { v.x1 })
+            for j in v.first.to_u64()..v.end.to_u64() {
+                let g = l.letters[j]
+                all += 1
+                if is_number(g) { digits += 1 } else if is_capital(g) || is_small(g) { letters += 1 }
+            }
+            i += 1
+        }
+        if one { x.lead = x.x1 - x.x0 }
+        x.end = i.to_u32()
+        x.number = digits > 0 && digits >= letters || all <= 2 && letters == 0
+        out.push(x)
+    }
+    out
+}
+
+/// Whether each line of a cell is an entry of its own: numbers, or words that did not have to go to a
+/// new line, or not always and stand further apart than the lines of one text.
+@overflow(wrap)
+priv fn is_list(v: Vec<CellLine>, right: f32) -> bool {
+    if v.len() < 2 { return false }
+    let numbers: u64 = 0
+    let free: u64 = 0
+    let apart = true
+    for i in 0..v.len() {
+        if v[i].number { numbers += 1 }
+        if v[i].rtl || i > 0 && v[i].base - v[i - 1].base < 1.7 * f32_max(v[i].size, v[i - 1].size) { apart = false }
+        if i > 0 && !v[i].small && v[i - 1].x1 + 0.3 * v[i].size + v[i].lead < right - 0.2 * v[i].size { free += 1 }
+    }
+    numbers * 10 >= v.len() * 8 || v.len() >= 3 && free * 10 >= (v.len() - 1) * (if apart { 5 } else { 8 })
+}
+
+/// Whether the lines of a cell stand further apart than those of one text do, and level with lines
+/// of the lists beside it, whose baselines `bases` holds.
+@overflow(wrap)
+priv fn stands_apart(v: Vec<CellLine>, bases: Vec<f32>) -> bool {
+    if v.len() < 3 { return false }
+    let level: u64 = 0
+    for i in 0..v.len() {
+        if i > 0 && v[i].base - v[i - 1].base < 1.7 * f32_max(v[i].size, v[i - 1].size) { return false }
+        for y in bases { if off(y, v[i].base) < 0.15 * v[i].size { level += 1; break } }
+    }
+    level * 10 >= v.len() * 8
+}
+
+/// Whether the lines of a cell stand level with those of a list beside it, and most of them did not
+/// have to go to a new line.
+@overflow(wrap)
+priv fn goes_with(v: Vec<CellLine>, right: f32, list: Vec<CellLine>, numbers: bool) -> bool {
+    if v.len() < 2 || v.len() != list.len() || v.len() == 2 && !numbers { return false }
+    let free: u64 = 0
+    for i in 0..v.len() {
+        if off(v[i].base, list[i].base) > 0.15 * v[i].size { return false }
+        if i > 0 && !v[i].small && v[i - 1].x1 + 0.3 * v[i].size + v[i].lead < right - 0.2 * v[i].size { free += 1 }
+    }
+    free * 10 >= (v.len() - 1) * 6
+}
+
+/// Parts the rows of a drawn table where no line does. `xs` are the edges of its columns; `ys` those
+/// of its rows, or nothing once these have been parted.
+@overflow(wrap)
+priv fn split_rows(l: Layout, mut t: Grid, xs: Vec<f32>, ys: Vec<f32>, mut b: Budget) {
+    if !spend(mut b, t.words.len() * 8 + t.cells.len() * 4) { return }
+    let lines: Vec<CellLine> = []
+    // Where the lines of each cell lie in `lines`.
+    let span: Vec<(u32, u32)> = []
+    for c in 0..t.cells.len() {
+        let from = lines.len().to_u32()
+        for x in lines_in(l, t, c) { lines.push(x) }
+        span.push((from, lines.len().to_u32()))
+    }
+    if ys.len() > 0 { share_rows(mut t, mut span, lines, ys) }
+    // Which cells lie in each row.
+    let ny = t.rows.to_u64()
+    let by_row: Vec<(u32, u32)> = []
+    for i in 0..t.cells.len() { if span[i].1 > span[i].0 { by_row.push((t.cells[i].row, i.to_u32())) } }
+    by_row.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    // The baselines at which new rows start, one after another for all rows.
+    let starts: Vec<f32> = []
+    let first_start: Vec<u32> = []
+    let k: u64 = 0
+    for r in 0..ny {
+        first_start.push(starts.len().to_u32())
+        let from = k
+        while k < by_row.len() && by_row[k].0.to_u64() == r { k += 1 }
+        let own = row_starts(t, span, lines, xs, by_row[from..k].to_vec())
+        for v in own { starts.push(v) }
+        if own.len() == 0 { starts.push(0.0) }
+    }
+    first_start.push(starts.len().to_u32())
+    if starts.len() == ny { return }
+    let fresh: Vec<Cell> = []
+    for i in 0..t.cells.len() {
+        let c = t.cells[i]
+        let row = first_start[c.row.to_u64()]
+        let below = first_start[(c.row + c.rows).to_u64()]
+        let n = below - row
+        if c.rows > 1 || n < 2 || span[i].1 == span[i].0 { fresh.push(Cell { row, rows: if c.rows > 1 { n } else { 1 }, ..c }); continue }
+        let j = span[i].0.to_u64()
+        while j < span[i].1.to_u64() {
+            let last = span[i].1.to_u64()
+            let begin = span[i].0.to_u64()
+            let at = row_of_line(starts, row, below, lines, begin, j, last)
+            let e = j + 1
+            while e < last && row_of_line(starts, row, below, lines, begin, e, last) == at { e += 1 }
+            fresh.push(Cell { row: at, rows: 1, first: lines[j].first, end: lines[e - 1].end, ..c })
+            j = e
+        }
+    }
+    t.rows = starts.len().to_u32()
+    t.cells = move fresh
+}
+
+/// The last of the rows `from..to` that starts no lower than a line.
+@overflow(wrap)
+priv fn start_of(starts: Vec<f32>, from: u32, to: u32, x: CellLine) -> u32 {
+    let at = from
+    for r in from..to { if starts[r.to_u64()] <= x.base + 0.35 * x.size { at = r } }
+    at
+}
+
+/// The row that line `j` of a cell with the lines `begin..end` belongs to. The first lines of a long
+/// label go with its last one when the rest of the row stands level with that.
+@overflow(wrap)
+priv fn row_of_line(starts: Vec<f32>, from: u32, to: u32, lines: Vec<CellLine>, begin: u64, j: u64, end: u64) -> u32 {
+    let x = lines[j]
+    let at = start_of(starts, from, to, x)
+    if j + 1 >= end || at + 1 >= to || starts[at.to_u64()] - x.base >= -0.35 * x.size { return at }
+    // The line that starts the next row, with at most three before it.
+    let m = j + 1
+    while m < end && m < j + 4 && off(starts[at.to_u64() + 1], lines[m].base) > 0.35 * lines[m].size { m += 1 }
+    if m >= end || m == j + 4 { return at }
+    // The label starts at a line that all others up to there are indented under.
+    let i = j
+    loop {
+        if leads_on(lines[i], lines[i + 1]) {
+            let whole = for q in i + 1..m { let a = lines[q]; let z = lines[q + 1]; if z.base - a.base > 1.6 * a.size || !z.small && z.x0 < lines[i].x0 + 1.5 { break false } } else { true }
+            if whole { return at + 1 }
+        }
+        if i == begin || m - i >= 4 || off(starts[at.to_u64()], lines[i - 1].base) <= 0.35 * lines[i - 1].size { return at }
+        i -= 1
+    }
+}
+
+/// Whether the text of a line goes on in the next one, or is a title over it.
+@overflow(wrap)
+priv fn leads_on(x: CellLine, n: CellLine) -> bool {
+    if x.number || x.small || n.base - x.base > 1.6 * x.size { return false }
+    n.small || n.x0 > x.x0 + 1.5 && off(n.x0 + n.text_end, x.x0 + x.text_end) > 3.0
+}
+
+/// The baselines at which the lines of a row start rows of their own, or nothing.
+@overflow(wrap)
+priv fn row_starts(t: Grid, span: Vec<(u32, u32)>, lines: Vec<CellLine>, xs: Vec<f32>, own: Vec<(u32, u32)>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let lists: u64 = 0
+    let numbers = false
+    let best: Vec<CellLine> = []
+    for (_, i) in own {
+        let c = t.cells[i.to_u64()]
+        let v: Vec<CellLine> = lines[span[i.to_u64()].0.to_u64()..span[i.to_u64()].1.to_u64()].to_vec()
+        if c.rows > 1 || !is_list(v, xs[(c.col + c.cols).to_u64()]) { continue }
+        lists += 1
+        let n: u64 = 0
+        for x in v { if x.number { n += 1 } }
+        if n * 10 >= v.len() * 8 { numbers = true }
+        for x in v { out.push(x.base) }
+        best = v
+    }
+    if lists > 0 {
+        let bases = out.clone()
+        for (_, i) in own {
+            let c = t.cells[i.to_u64()]
+            let v: Vec<CellLine> = lines[span[i.to_u64()].0.to_u64()..span[i.to_u64()].1.to_u64()].to_vec()
+            if c.rows == 1 && !is_list(v, xs[(c.col + c.cols).to_u64()]) && stands_apart(v, bases) { lists += 1; for x in v { out.push(x.base) } }
+        }
+    }
+    if lists == 1 && best.len() > 0 {
+        for (_, i) in own {
+            let c = t.cells[i.to_u64()]
+            if c.rows > 1 || i == best[0].cell { continue }
+            let v: Vec<CellLine> = lines[span[i.to_u64()].0.to_u64()..span[i.to_u64()].1.to_u64()].to_vec()
+            if goes_with(v, xs[(c.col + c.cols).to_u64()], best, numbers) { lists += 1; for x in v { out.push(x.base) } }
+        }
+    }
+    if lists < 2 { return [] }
+    out.sort_by { x, y => order(x, y) }
+    // A baseline counts once, and each must be shared by at least two lists, or by most.
+    let kept: Vec<f32> = []
+    let shared: u64 = 0
+    let i: u64 = 0
+    while i < out.len() {
+        let e = i + 1
+        while e < out.len() && out[e] - out[i] < 3.0 { e += 1 }
+        kept.push(out[i])
+        if e - i >= 2 { shared += 1 }
+        i = e
+    }
+    if shared < 2 || shared * 10 < kept.len() * 5 || !numbers && shared < 3 { return [] }
+    // A short title over indented lines has a row of its own.
+    let titles: Vec<f32> = []
+    for (_, i) in own {
+        if t.cells[i.to_u64()].rows > 1 { continue }
+        let from = span[i.to_u64()].0.to_u64()
+        let to = span[i.to_u64()].1.to_u64()
+        let right: f32 = 0.0
+        for x in lines[from..to] { right = f32_max(right, x.text_end) }
+        for j in from + 1..to {
+            let x = lines[j - 1]
+            let n = lines[j]
+            if n.small || !leads_on(x, n) || x.text_end + 0.25 * x.size + n.lead > right { continue }
+            let level = false
+            for y in kept { if off(y, x.base) < 3.0 { level = true } }
+            if !level { titles.push(x.base) }
+        }
+    }
+    if titles.len() == 0 { return kept }
+    for y in titles { kept.push(y) }
+    kept.sort_by { x, y => order(x, y) }
+    kept
+}
+
+/// Gives a cell that reaches over several rows back to these rows when each of its lines stands level with one of them.
+@overflow(wrap)
+priv fn share_rows(mut t: Grid, mut span: Vec<(u32, u32)>, lines: Vec<CellLine>, ys: Vec<f32>) {
+    let n = t.cells.len()
+    for i in 0..n {
+        let c = t.cells[i]
+        let from = span[i].0.to_u64()
+        let to = span[i].1.to_u64()
+        if c.rows < 2 || to - from < 2 || (to - from) * 10 < c.rows.to_u64() * 6 { continue }
+        let level: u64 = 0
+        for j in from..to {
+            let x = lines[j]
+            for o in lines { if o.cell != x.cell && off(o.base, x.base) < 0.15 * x.size && t.cells[o.cell.to_u64()].rows == 1 { level += 1; break } }
+        }
+        if level * 10 < (to - from) * 8 { continue }
+        // The part that stays in this cell, then one new cell for each row further down.
+        let j = from
+        let put = false
+        while j < to {
+            let row = track_of(ys, lines[j].base - 0.3 * lines[j].size).to_u32()
+            let e = j + 1
+            while e < to && track_of(ys, lines[e].base - 0.3 * lines[e].size).to_u32() == row { e += 1 }
+            let part = Cell { row, rows: 1, first: lines[j].first, end: lines[e - 1].end, ..c }
+            if put { t.cells.push(part); span.push((j.to_u32(), e.to_u32())) } else { t.cells[i] = part; span[i] = (j.to_u32(), e.to_u32()); put = true }
+            j = e
+        }
+    }
+}
+
+/// Words of a line with no wide gap between them.
+@derive(Copy)
+priv struct Clump { line: u32, first: u32, end: u32, x0: f32, x1: f32, number: bool }
+
+/// Parts a column whose lines all have a gap in one place, with numbers after it.
+@overflow(wrap)
+priv fn split_columns(l: Layout, mut t: Grid, mut xs: Vec<f32>, mut b: Budget) {
+    let col: u32 = 0
+    let done: u64 = 0
+    while col < t.cols && t.cols.to_u64() < MAX_COLUMNS && done < 200 {
+        done += 1
+        if !spend(mut b, t.words.len() * 4 + t.cells.len()) { return }
+        let clumps: Vec<Clump> = []
+        let lines: u32 = 0
+        for i in 0..t.cells.len() {
+            let c = t.cells[i]
+            if c.col != col || c.cols != 1 { continue }
+            for x in lines_in(l, t, i) { add_clumps(l, t, x, lines, mut clumps); lines += 1 }
+        }
+        let cut = best_cut(clumps, lines)
+        if cut <= 0.0 { col += 1; continue }
+        part_column(l, mut t, col, cut)
+        let edges: Vec<f32> = []
+        for i in 0..xs.len() { if i.to_u32() == col + 1 { edges.push(cut) }; edges.push(xs[i]) }
+        xs = move edges
+    }
+}
+
+@overflow(wrap)
+priv fn add_clumps(l: Layout, t: Grid, x: CellLine, line: u32, mut out: Vec<Clump>) {
+    let i = x.first.to_u64()
+    while i < x.end.to_u64() {
+        let w = l.words[t.words[i].0.to_u64()]
+        let c = Clump { line, first: i.to_u32(), end: 0, x0: w.x0, x1: w.x1, number: false }
+        let digits: u32 = 0
+        let letters: u32 = 0
+        let all: u32 = 0
+        while i < x.end.to_u64() {
+            let v = l.words[t.words[i].0.to_u64()]
+            if !v.glued && v.x0 - c.x1 > 0.4 * x.size { break }
+            c.x1 = f32_max(c.x1, v.x1)
+            for j in v.first.to_u64()..v.end.to_u64() { let g = l.letters[j]; all += 1; if is_number(g) { digits += 1 } else if is_capital(g) || is_small(g) { letters += 1 } }
+            i += 1
+        }
+        c.end = i.to_u32()
+        c.number = digits > 0 && digits >= letters || all <= 2 && letters == 0
+        out.push(c)
+    }
+}
+
+/// Where to part a column, or 0.
+@overflow(wrap)
+priv fn best_cut(v: Vec<Clump>, lines: u32) -> f32 {
+    if lines < 3 { return 0.0 }
+    let best: u32 = 0
+    let at: f32 = 0.0
+    let tried: u32 = 0
+    for g in 1..v.len() {
+        if v[g].line != v[g - 1].line || tried >= 60 { continue }
+        tried += 1
+        let cut = (v[g - 1].x1 + v[g].x0) / 2.0
+        // Lines with a gap here, those of them with a number on the right or on the left, and lines that run across.
+        let agree: u32 = 0
+        let right: u32 = 0
+        let left: u32 = 0
+        let across: u32 = 0
+        for i in 0..v.len() {
+            let x = v[i]
+            if x.x0 < cut - 1.0 && x.x1 > cut + 1.0 { across += 1 }
+            if i == 0 || v[i - 1].line != x.line || v[i - 1].x1 > cut - 0.5 || x.x0 < cut + 0.5 { continue }
+            agree += 1
+            if x.number { right += 1 }
+            if v[i - 1].number { left += 1 }
+        }
+        if agree <= best || agree < 3 || agree * 10 < lines * 3 || across * 5 > lines { continue }
+        if right * 10 < agree * 7 && (left * 10 < agree * 7 || agree * 10 < lines * 7) { continue }
+        best = agree
+        at = cut
+    }
+    at
+}
+
+/// Makes two columns of one at `cut`.
+@overflow(wrap)
+priv fn part_column(l: Layout, mut t: Grid, col: u32, cut: f32) {
+    let old = std.mem.take(mut t.cells)
+    t.cols += 1
+    for c in old {
+        if c.col > col { t.cells.push(Cell { col: c.col + 1, ..c }); continue }
+        if c.col + c.cols <= col { t.cells.push(c); continue }
+        if c.cols > 1 || c.first == c.end { t.cells.push(Cell { cols: c.cols + 1, ..c }); continue }
+        // Words on each side go to their own column, unless some of them stand across the cut.
+        let left: Vec<(u32, u32)> = []
+        let right: Vec<(u32, u32)> = []
+        let across = false
+        for i in c.first.to_u64()..c.end.to_u64() {
+            let w = l.words[t.words[i].0.to_u64()]
+            if w.x0 < cut - 2.0 && w.x1 > cut + 2.0 { across = true }
+            if (w.x0 + w.x1) / 2.0 < cut { left.push(t.words[i]) } else { right.push(t.words[i]) }
+        }
+        // A title over both columns runs on without a gap at the cut.
+        if left.len() > 0 && right.len() > 0 {
+            let a = l.words[left[left.len() - 1].0.to_u64()]
+            let z = l.words[right[0].0.to_u64()]
+            if a.base == z.base && z.x0 - a.x1 < 0.4 * a.size { across = true }
+        }
+        if across { t.cells.push(Cell { cols: 2, ..c }); continue }
+        let mid = c.first + left.len().to_u32()
+        for i in 0..left.len() { t.words[c.first.to_u64() + i] = left[i] }
+        for i in 0..right.len() { t.words[mid.to_u64() + i] = right[i] }
+        if left.len() > 0 { t.cells.push(Cell { end: mid, ..c }) }
+        if right.len() > 0 { t.cells.push(Cell { col: col + 1, first: mid, ..c }) }
+    }
+}

@@ -1,0 +1,966 @@
+/// Runs a page's content and notes what it shows: characters with their places, lines, boxes and
+/// pictures.
+namespace fcb.pdf
+
+/// Points `(x, y)` become `(a x + c y + e, b x + d y + f)`.
+@derive(Copy)
+priv struct Matrix { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+
+/// First `m`, then `n`.
+priv fn then(m: Matrix, n: Matrix) -> Matrix {
+    Matrix {
+        a: m.a * n.a + m.b * n.c, b: m.a * n.b + m.b * n.d,
+        c: m.c * n.a + m.d * n.c, d: m.c * n.b + m.d * n.d,
+        e: m.e * n.a + m.f * n.c + n.e, f: m.e * n.b + m.f * n.d + n.f,
+    }
+}
+@inline priv fn px(m: Matrix, x: f64, y: f64) -> f64 { sane(m.a * x + m.c * y + m.e) }
+@inline priv fn py(m: Matrix, x: f64, y: f64) -> f64 { sane(m.b * x + m.d * y + m.f) }
+@inline priv fn length(x: f64, y: f64) -> f64 { std.f64.sqrt(x * x + y * y) }
+
+/// A character, and where it starts and ends along its line. 0 is one nothing says the meaning of.
+@derive(Copy)
+priv struct Char { c: u32, from: f32, to: f32 }
+
+priv const BOLD: u8 = 1
+priv const ITALIC: u8 = 2
+priv const MONO: u8 = 4
+/// Drawn so that it does not show, as the text layer over a scan is.
+priv const UNSEEN: u8 = 8
+
+/// Characters shown one after another in one style on one baseline. Places are in the run's own
+/// frame, in which its text reads from left to right and `y` grows downwards.
+@derive(Copy)
+priv struct Run {
+    first: u32
+    end: u32
+    base: f32
+    size: f32
+    /// How wide its letters are drawn against how high.
+    stretch: f32
+    /// Quarter turns to the left the text is drawn at; 4 for any other angle.
+    turn: u8
+    style: u8
+    font: u32
+    color: u32
+    /// The number that ties it to the structure tree, or -1.
+    mark: i32
+}
+
+/// A straight line, level or upright, in the frame of the page.
+@derive(Copy)
+priv struct Rule { x0: f32, y0: f32, x1: f32, y1: f32, thick: f32 }
+
+/// A filled box or the outline of one.
+@derive(Copy)
+priv struct Panel { x0: f32, y0: f32, x1: f32, y1: f32, filled: bool, color: u32 }
+
+/// A part of the page that leads to an address: 1 + its place in `Reader.urls`.
+@derive(Copy)
+priv struct Area { x0: f32, y0: f32, x1: f32, y1: f32, link: u32 }
+
+/// A direction in which slanted text runs, as one step along it, and how many letters it has.
+@derive(Copy)
+priv struct Lean { x: f64, y: f64, letters: u64 }
+
+priv const MAX_LEANS: u64 = 32
+
+priv struct Page {
+    width: f64 = 0.0
+    height: f64 = 0.0
+    chars: Vec<Char> = []
+    runs: Vec<Run> = []
+    rules: Vec<Rule> = []
+    panels: Vec<Panel> = []
+    /// Boxes with round corners.
+    rounds: Vec<Rule> = []
+    pictures: Vec<Box> = []
+    links: Vec<Area> = []
+    /// The object the largest picture comes from, or 0.
+    scan: u32 = 0
+    /// The directions of slanted text.
+    leans: Vec<Lean> = []
+    /// How many shapes with curves were filled: letters drawn as outlines are such shapes.
+    shapes: u32 = 0
+    /// The last shapes that were filled, and which of them comes next.
+    drawn: Vec<Rule> = []
+    next: u64 = 0
+}
+
+/// The graphics state.
+@derive(Copy)
+priv struct State {
+    ctm: Matrix
+    font: u32 = 0
+    has_font: bool = false
+    size: f64 = 0.0
+    spacing: f64 = 0.0
+    word_spacing: f64 = 0.0
+    stretch: f64 = 1.0
+    leading: f64 = 0.0
+    rise: f64 = 0.0
+    mode: u32 = 0
+    fill: u32 = 0
+    stroke: u32 = 0
+    line_width: f64 = 1.0
+    /// Whether what is filled, and what is stroked, is fully transparent.
+    clear_fill: bool = false
+    clear_stroke: bool = false
+    /// Nothing shows outside of this.
+    clip: Box = EVERYWHERE
+    /// Whether the clip is only the box around what shows.
+    rough: bool = false
+    /// Whether what does not show is read too, as in a form field that holds more than fits.
+    whole: bool = false
+}
+
+priv const EVERYWHERE: Box = Box { x0: -1.0e9, y0: -1.0e9, x1: 1.0e9, y1: 1.0e9 }
+
+/// What two clips leave to be seen.
+@inline priv fn both(a: Box, b: Box) -> Box { Box { x0: fmax(a.x0, b.x0), y0: fmax(a.y0, b.y0), x1: fmin(a.x1, b.x1), y1: fmin(a.y1, b.y1) } }
+
+/// Shows no more than what lies in the box around the path.
+priv fn clip_to(mut s: State, path: Path) {
+    let r = path.reach
+    let boxes = path.boxes.len() + (if path.corners.len() >= 4 { 1 } else { 0 })
+    if path.curves > 0 || path.curved || path.odd || boxes != 1 { s.rough = true }
+    if r.x1 >= r.x0 && r.y1 >= r.y0 && !s.whole { s.clip = both(s.clip, Box { x0: r.x0.to_f64(), y0: r.y0.to_f64(), x1: r.x1.to_f64(), y1: r.y1.to_f64() }) }
+}
+
+/// An open marked-content sequence.
+priv struct Marked { mark: i32, skip: bool, chars: u64, runs: u64, actual: Vec<u32>, has_actual: bool }
+
+/// One decoded form, kept because letterheads come back on every page.
+priv struct Form { num: u32, bytes: Vec<u8> }
+
+priv struct Reader {
+    f: File
+    fonts: Vec<Font> = []
+    /// Numbers of the objects `fonts` came from, and which font each is.
+    font_nums: Vec<(u32, u32)> = []
+    forms: Vec<Form> = []
+    form_bytes: u64 = 0
+    font_bytes: u64 = 0
+    /// The addresses that links lead to.
+    urls: Vec<str> = []
+    /// Optional-content groups that are switched off.
+    hidden: Vec<u32> = []
+    /// Operands of the current operator live here.
+    scratch: Arena
+}
+
+/// Everything a stretch of content needs besides its bytes.
+priv struct Runner {
+    resources: Obj
+    depth: u64 = 0
+    /// Fonts by the names the current resources give them.
+    names: Vec<(u64, u32)> = []
+    marks: Vec<Marked> = []
+    /// How many of `marks` say not to read what is in them.
+    skipping: u64 = 0
+}
+
+priv const O_Q: u64 = k("q")
+priv const O_QQ: u64 = k("Q")
+priv const O_CM: u64 = k("cm")
+priv const O_BT: u64 = k("BT")
+priv const O_TF: u64 = k("Tf")
+priv const O_TD: u64 = k("Td")
+priv const O_TDD: u64 = k("TD")
+priv const O_TM: u64 = k("Tm")
+priv const O_TSTAR: u64 = k("T*")
+priv const O_TC: u64 = k("Tc")
+priv const O_TW: u64 = k("Tw")
+priv const O_TZ: u64 = k("Tz")
+priv const O_TL: u64 = k("TL")
+priv const O_TS: u64 = k("Ts")
+priv const O_TR: u64 = k("Tr")
+priv const O_TJ: u64 = k("Tj")
+priv const O_TJJ: u64 = k("TJ")
+priv const O_QUOTE: u64 = k("'")
+priv const O_QUOTES: u64 = k("\"")
+priv const O_DO: u64 = k("Do")
+priv const O_GS: u64 = k("gs")
+priv const O_BI: u64 = k("BI")
+priv const O_BDC: u64 = k("BDC")
+priv const O_BMC: u64 = k("BMC")
+priv const O_EMC: u64 = k("EMC")
+priv const O_M: u64 = k("m")
+priv const O_L: u64 = k("l")
+priv const O_C: u64 = k("c")
+priv const O_V: u64 = k("v")
+priv const O_Y: u64 = k("y")
+priv const O_H: u64 = k("h")
+priv const O_RE: u64 = k("re")
+priv const O_S: u64 = k("S")
+priv const O_SS: u64 = k("s")
+priv const O_F: u64 = k("f")
+priv const O_FF: u64 = k("F")
+priv const O_FSTAR: u64 = k("f*")
+priv const O_B: u64 = k("B")
+priv const O_BSTAR: u64 = k("B*")
+priv const O_BB: u64 = k("b")
+priv const O_BBSTAR: u64 = k("b*")
+priv const O_N: u64 = k("n")
+priv const O_CLIP: u64 = k("W")
+priv const O_CLIPSTAR: u64 = k("W*")
+priv const O_W: u64 = k("w")
+priv const O_G: u64 = k("g")
+priv const O_GG: u64 = k("G")
+priv const O_RG: u64 = k("rg")
+priv const O_RGG: u64 = k("RG")
+priv const O_K: u64 = k("k")
+priv const O_KK: u64 = k("K")
+priv const O_SC: u64 = k("sc")
+priv const O_SCN: u64 = k("scn")
+priv const O_SCC: u64 = k("SC")
+priv const O_SCNN: u64 = k("SCN")
+
+/// The path being built: its axis-aligned pieces, and its corners while they may make a box.
+priv struct Path {
+    pieces: Vec<Rule> = []
+    boxes: Vec<Box> = []
+    rounds: Vec<Rule> = []
+    corners: Vec<(f64, f64)> = []
+    curved: bool = false
+    /// Where the lines of the piece being built start in `pieces`.
+    first: u32 = 0
+    /// Pieces with curves in them so far.
+    curves: u32 = 0
+    /// Whether it has pieces with corners that are no boxes.
+    odd: bool = false
+    /// Whether it bounds what is seen from its end on.
+    clips: bool = false
+    /// What the path reaches over, on the page.
+    reach: Rule = NOWHERE
+    x: f64 = 0.0
+    y: f64 = 0.0
+    start_x: f64 = 0.0
+    start_y: f64 = 0.0
+}
+
+priv const NOWHERE: Rule = Rule { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9, thick: 0.0 }
+
+@inline priv fn stretch_to(mut path: Path, x: f64, y: f64) {
+    let r = path.reach
+    path.reach = Rule { x0: f32_min(r.x0, x.to_f32()), y0: f32_min(r.y0, y.to_f32()), x1: f32_max(r.x1, x.to_f32()), y1: f32_max(r.y1, y.to_f32()), thick: 0.0 }
+}
+
+priv const MAX_OPERANDS: u64 = 48
+/// Operators one page may run, forms included.
+priv const MAX_OPS: u64 = 6_000_000
+
+@inline priv fn arg(v: Vec<Obj>, i: u64) -> f64 { if i < v.len() { sane(num(v[i], 0.0)) } else { 0.0 } }
+
+/// Runs one content stream and the forms it draws.
+@overflow(wrap)
+priv fn run_content(mut r: Reader, mut page: Page, d: [u8], mut u: Runner, start: State) {
+    let s = start
+    let stack: Vec<State> = []
+    let text = Matrix {}
+    let line = Matrix {}
+    let path = Path {}
+    let args: Vec<Obj> = []
+    let p: u64 = 0
+    let marks = u.marks.len()
+    while true {
+        let before = p
+        let t = token(d, mut p, mut r.scratch)
+        if r.f.budget.ops_left == 0 { r.f.budget.full = true; break }
+        if !spend(mut r.f.budget, 1 + ((p - before) >> 3)) { break }
+        let op: u64 = 0
+        match t {
+            .End => break,
+            .Value(v) => { if args.len() < MAX_OPERANDS { args.push(v) }; continue },
+            .ArrayOpen | .DictOpen => {
+                p = before
+                let v = value(d, mut p, mut r.scratch, mut r.f.budget)
+                if args.len() < MAX_OPERANDS { args.push(v) }
+                if p <= before { p = before + 1 }
+                continue
+            },
+            .ArrayClose | .DictClose => continue,
+            .Word { key, .. } => op = key,
+        }
+        r.f.budget.ops_left -= 1
+        // The path that bounds what is seen ends with the operator after `W`.
+        if path.clips { clip_to(mut s, path); path.clips = false }
+        if op == O_TJ { show(mut r, mut page, u, mut s, mut text, args, 0) }
+        else if op == O_TJJ {
+            if args.len() > 0 {
+                let list = args[args.len() - 1]
+                for i in 0..count(list) {
+                    let v = item(r.scratch, list, i)
+                    if v is .Str { .. } { show_text(mut r, mut page, u, s, mut text, v) }
+                    else if number_of(v) is .Some(x) { advance(mut text, r.fonts, s, sane(0.0 - x / 1000.0 * s.size)) }
+                }
+            }
+        }
+        else if op == O_TD { line = then(Matrix { e: arg(args, 0), f: arg(args, 1) }, line); text = line }
+        else if op == O_TM { line = Matrix { a: arg(args, 0), b: arg(args, 1), c: arg(args, 2), d: arg(args, 3), e: arg(args, 4), f: arg(args, 5) }; text = line }
+        else if op == O_TF {
+            if args.len() >= 2 {
+                s.size = arg(args, 1)
+                choose_font(mut r, mut u, mut s, name_key(args[0]))
+            }
+        }
+        else if op == O_Q { if stack.len() < MAX_STATES { stack.push(s) } }
+        else if op == O_QQ { if stack.len() > 0 { s = stack[stack.len() - 1]; stack.truncate(stack.len() - 1) } }
+        else if op == O_CM { s.ctm = then(Matrix { a: arg(args, 0), b: arg(args, 1), c: arg(args, 2), d: arg(args, 3), e: arg(args, 4), f: arg(args, 5) }, s.ctm) }
+        else if op == O_RE {
+            let x = arg(args, 0)
+            let y = arg(args, 1)
+            add_rectangle(mut path, s.ctm, x, y, x + arg(args, 2), y + arg(args, 3))
+        }
+        else if op == O_M { finish_piece(mut path); path.x = arg(args, 0); path.y = arg(args, 1); path.start_x = path.x; path.start_y = path.y; path.curved = false; path.corners.clear(); path.corners.push((px(s.ctm, path.x, path.y), py(s.ctm, path.x, path.y))); stretch_to(mut path, px(s.ctm, path.x, path.y), py(s.ctm, path.x, path.y)) }
+        else if op == O_L { line_to(mut path, s.ctm, arg(args, 0), arg(args, 1)) }
+        else if op == O_C || op == O_V || op == O_Y {
+            let i: u64 = if op == O_C { 4 } else { 2 }
+            curve_to(mut path, s.ctm, args, i)
+        }
+        else if op == O_H { line_to(mut path, s.ctm, path.start_x, path.start_y) }
+        else if op == O_F || op == O_FF || op == O_FSTAR { finish_path(mut r, mut page, mut path, s, true, false, u.skipping > 0) }
+        else if op == O_S { finish_path(mut r, mut page, mut path, s, false, true, u.skipping > 0) }
+        else if op == O_SS { line_to(mut path, s.ctm, path.start_x, path.start_y); finish_path(mut r, mut page, mut path, s, false, true, u.skipping > 0) }
+        else if op == O_B || op == O_BSTAR { finish_path(mut r, mut page, mut path, s, true, true, u.skipping > 0) }
+        else if op == O_BB || op == O_BBSTAR { line_to(mut path, s.ctm, path.start_x, path.start_y); finish_path(mut r, mut page, mut path, s, true, true, u.skipping > 0) }
+        else if op == O_CLIP || op == O_CLIPSTAR { path.clips = true; continue }
+        else if op == O_N { path = Path {} }
+        else if op == O_G || op == O_RG || op == O_K || op == O_SC || op == O_SCN { s.fill = color_of(args, s.fill) }
+        else if op == O_GG || op == O_RGG || op == O_KK || op == O_SCC || op == O_SCNN { s.stroke = color_of(args, s.stroke) }
+        else if op == O_BT { text = Matrix {}; line = text }
+        else if op == O_TC { s.spacing = arg(args, 0) }
+        else if op == O_TW { s.word_spacing = arg(args, 0) }
+        else if op == O_TZ { s.stretch = arg(args, 0) / 100.0 }
+        else if op == O_TL { s.leading = arg(args, 0) }
+        else if op == O_TS { s.rise = arg(args, 0) }
+        else if op == O_TR { s.mode = natural(if args.len() > 0 { args[0] } else { Obj.Null }, 0).to_u32() }
+        else if op == O_TDD { s.leading = 0.0 - arg(args, 1); line = then(Matrix { e: arg(args, 0), f: arg(args, 1) }, line); text = line }
+        else if op == O_TSTAR { line = then(Matrix { f: 0.0 - s.leading }, line); text = line }
+        else if op == O_QUOTE { line = then(Matrix { f: 0.0 - s.leading }, line); text = line; show(mut r, mut page, u, mut s, mut text, args, 0) }
+        else if op == O_QUOTES {
+            s.word_spacing = arg(args, 0)
+            s.spacing = arg(args, 1)
+            line = then(Matrix { f: 0.0 - s.leading }, line)
+            text = line
+            show(mut r, mut page, u, mut s, mut text, args, 2)
+        }
+        else if op == O_W { s.line_width = arg(args, 0) }
+        else if op == O_DO { if args.len() > 0 { draw(mut r, mut page, mut u, s, name_key(args[0])) } }
+        else if op == O_BDC || op == O_BMC { open_mark(mut r, mut page, mut u, args) }
+        else if op == O_EMC { if u.marks.len() > marks { close_mark(mut r, mut page, mut u) } }
+        else if op == O_GS { if args.len() > 0 { graphics_state(mut r, mut u, mut s, name_key(args[0])) } }
+        else if op == O_BI { skip_picture(mut r, mut page, d, mut p, s, u.skipping > 0) }
+        args.clear()
+        arena_release(mut r.scratch, Mark { items: 0, pairs: 0, pool: 0 })
+    }
+    args.clear()
+    arena_release(mut r.scratch, Mark { items: 0, pairs: 0, pool: 0 })
+    while u.marks.len() > marks { close_mark(mut r, mut page, mut u) }
+}
+
+/// Moves along the line by `by`, before stretching.
+@inline
+priv fn advance(mut text: Matrix, fonts: Vec<Font>, s: State, by: f64) {
+    if s.has_font && fonts[s.font.to_u64()].vertical {
+        text.e += by * text.c
+        text.f += by * text.d
+        return
+    }
+    let x = by * s.stretch
+    text.e += x * text.a
+    text.f += x * text.b
+}
+
+priv fn show(mut r: Reader, mut page: Page, u: Runner, mut s: State, mut text: Matrix, args: Vec<Obj>, i: u64) {
+    if i < args.len() && args[i] is .Str { .. } { show_text(mut r, mut page, u, s, mut text, args[i]) }
+}
+
+/// Shows one string.
+@overflow(wrap)
+priv fn show_text(mut r: Reader, mut page: Page, u: Runner, s: State, mut text: Matrix, o: Obj) {
+    if !s.has_font { return }
+    let mark: i32 = if u.marks.len() > 0 { u.marks[u.marks.len() - 1].mark } else { -1 }
+    show_glyphs(mut page, r.fonts[s.font.to_u64()], text_of(r.scratch, o), s, mut text, mark, u.skipping > 0)
+}
+
+@overflow(wrap)
+priv fn show_glyphs(mut page: Page, font: Font, bytes: [u8], s: State, mut text: Matrix, mark: i32, hidden: bool) {
+    let m = then(text, s.ctm)
+    let along = length(m.a, m.b)
+    let up = length(m.c, m.d)
+    let size = s.size * up * font.em.to_f64()
+    if size < 0.0 { size = 0.0 - size }
+    let x = px(m, 0.0, s.rise)
+    let y = py(m, 0.0, s.rise)
+    let dx = m.a
+    let dy = m.b
+    if s.size * s.stretch < 0.0 { dx = 0.0 - dx; dy = 0.0 - dy }
+    if font.vertical {
+        // The line runs down; its letters stand upright, centred on it.
+        dx = 0.0 - m.c
+        dy = 0.0 - m.d
+        along = up
+    }
+    let turn = turn_of(dx, dy)
+    let page_w = page.width
+    let page_h = page.height
+    let (from, base) = match turn {
+        0 => (x, y),
+        1 => (page_h - y, x),
+        2 => (page_w - x, page_h - y),
+        3 => (y, page_w - x),
+        _ => (x, y),
+    }
+    if font.vertical { base += size * 0.35 }
+    let skip = hidden || size < 0.05 || turn == 4 && size > page_h / 8.0
+    let first = page.chars.len()
+    let style: u8 = (if font.bold || s.mode == 2 { BOLD } else { 0 }) | (if font.italic { ITALIC } else { 0 }) | (if font.mono { MONO } else { 0 }) | (if s.mode == 3 || s.mode == 7 || (if s.mode == 1 { s.clear_stroke } else { s.clear_fill }) { UNSEEN } else { 0 })
+    // Office draws a formula as shapes and lays its text over them, unseen.
+    if style & UNSEEN != 0 && turn == 0 && lies_on_shape(page, from.to_f32(), base.to_f32(), size.to_f32()) { style = style & ~UNSEEN }
+    let run = Run { first: page.chars.len().to_u32(), end: 0, base: sane(base).to_f32(), size: size.to_f32(), stretch: if up > 0.0 && !font.vertical { fmax(0.2, fmin(3.0, along / up * s.stretch)).to_f32() } else { 1.0 }, turn, style, font: s.font, color: if s.mode == 1 { s.stroke } else { s.fill }, mark }
+    // Distance covered so far, in text space along the line.
+    let gone: f64 = 0.0
+    let i: u64 = 0
+    let started = false
+    // Text outside the page's box is not on the page.
+    let level = if turn % 2 == 0 { page_h } else { page_w }
+    let end_of_line = if turn % 2 == 0 { page_w } else { page_h }
+    if turn < 4 && (base < 0.0 - size * 0.2 || base > level + size) { skip = true }
+    let c = s.clip
+    let shown = match turn {
+        0 => c,
+        1 => Box { x0: page_h - c.y1, y0: c.x0, x1: page_h - c.y0, y1: c.x1 },
+        2 => Box { x0: page_w - c.x1, y0: page_h - c.y1, x1: page_w - c.x0, y1: page_h - c.y0 },
+        3 => Box { x0: c.y0, y0: page_w - c.x1, x1: c.y1, y1: page_w - c.x0 },
+        _ => EVERYWHERE,
+    }
+    // A letter shows when its middle does, and a word that has begun to show is read to its end.
+    let begun = false
+    let slack = size * 0.2
+    if base - 0.3 * size < shown.y0 - slack || base - 0.3 * size > shown.y1 + slack { skip = true }
+    let sign: f64 = if s.size * s.stretch < 0.0 { -1.0 } else { 1.0 }
+    while i < bytes.len() {
+        let g = glyph_at(font, bytes, i)
+        i += g.bytes
+        let w = g.width.to_f64() * s.size
+        let space = s.spacing + (if g.space { s.word_spacing } else { 0.0 })
+        let stretch = if font.vertical { 1.0 } else { s.stretch }
+        if font.vertical { w = s.size }
+        if !skip && page.chars.len() < MAX_GLYPHS {
+            let a = from + gone * along * sign
+            let b = a + w * stretch * along * sign
+            if turn == 4 || b > -1.0 && a < end_of_line + 1.0 && (begun || (a + b) / 2.0 > shown.x0 - slack && (a + b) / 2.0 < shown.x1 + slack) {
+                begun = g.c > 32
+                if !started { started = open_run(mut page, run, a) }
+                put_char(mut page, font, g.c, a.to_f32(), b.to_f32())
+            }
+        }
+        gone += (w + space) * stretch
+    }
+    if started { page.runs[page.runs.len() - 1].end = page.chars.len().to_u32() }
+    if turn == 4 { note_lean(mut page, dx, dy, page.chars.len() - first) }
+    if font.vertical { text.e -= gone * text.c; text.f -= gone * text.d; return }
+    text.e += gone * text.a
+    text.f += gone * text.b
+}
+
+/// Whether a letter at `x` stands over one of the shapes drawn last, and the shape is not much taller.
+@overflow(wrap)
+priv fn lies_on_shape(page: Page, x: f32, base: f32, size: f32) -> bool {
+    for r in page.drawn {
+        if r.y1 - r.y0 < (if r.thick > 0.0 { 0.5 } else { 2.5 }) * size && r.y1 > base - 1.2 * size && r.y0 < base + 0.5 * size && r.x1 > x && r.x0 < x + 0.8 * size { return true }
+    }
+    false
+}
+
+/// Counts the letters of slanted text by the direction it runs in.
+@overflow(wrap)
+priv fn note_lean(mut page: Page, dx: f64, dy: f64, n: u64) {
+    let long = length(dx, dy)
+    if long <= 0.0 || n == 0 { return }
+    let x = dx / long
+    let y = dy / long
+    for i in 0..page.leans.len() { let o = page.leans[i]; if runs_along(o, x, y, 0.01) { page.leans[i].letters += n; return } }
+    if page.leans.len() < MAX_LEANS { page.leans.push(Lean { x, y, letters: n }) }
+}
+
+/// Whether two directions are the same, up to the sine `most` of the angle between them.
+priv fn runs_along(o: Lean, x: f64, y: f64, most: f64) -> bool {
+    let cross = x * o.y - y * o.x
+    cross < most && cross > 0.0 - most && x * o.x + y * o.y > 0.0
+}
+
+/// Which way text that runs along `(dx, dy)` reads, in quarter turns to the left; 4 when slanted.
+priv fn turn_of(dx: f64, dy: f64) -> u8 {
+    let ax = if dx < 0.0 { 0.0 - dx } else { dx }
+    let ay = if dy < 0.0 { 0.0 - dy } else { dy }
+    if ay <= ax * 0.18 { return if dx >= 0.0 { 0 } else { 2 } }
+    if ax <= ay * 0.18 { return if dy < 0.0 { 1 } else { 3 } }
+    4
+}
+
+/// Starts a run, or goes on with the last one when nothing changed.
+@overflow(wrap)
+priv fn open_run(mut page: Page, run: Run, from: f64) -> bool {
+    if page.runs.len() > 0 {
+        let last = page.runs[page.runs.len() - 1]
+        let slack = last.size * 0.02
+        let same = last.font == run.font && last.turn == run.turn && last.style == run.style && last.color == run.color && last.mark == run.mark
+        let level = run.base - last.base <= slack && last.base - run.base <= slack && run.size - last.size <= slack && last.size - run.size <= slack
+        if same && level && run.turn != 4 && last.end == page.chars.len().to_u32() && last.end > last.first {
+            if from.to_f32() >= page.chars[last.end.to_u64() - 1].to - last.size * 0.5 { return true }
+        }
+    }
+    page.runs.push(run)
+    true
+}
+
+@inline @overflow(wrap)
+priv fn put_char(mut page: Page, font: Font, c: u32, from: f32, to: f32) {
+    if c >= 0xfb1d && c < 0xfefd { let at = form_of(c); if at != 0 { put_form(mut page, at, from, to); return } }
+    if c < PACKED { page.chars.push(Char { c, from, to }); return }
+    if c < LONG {
+        let n: u64 = if c >> 18 & 511 != 0 { 3 } else { 2 }
+        let step = (to - from) / n.to_f32()
+        for j in 0..n { let x = from + step * j.to_f32(); page.chars.push(Char { c: c >> (9 * j.to_u32()) & 511, from: x, to: x + step }) }
+        return
+    }
+    let i = (c & 0x7fffffff).to_u64()
+    if i >= font.to_unicode.longs.len() { return }
+    let (start, n) = font.to_unicode.longs[i]
+    let step = (to - from) / n.to_f32()
+    // Several letters under one glyph are told in the order they are read in.
+    let leftward = n > 1 && is_rtl(font.to_unicode.text[start.to_u64()])
+    for j in 0..n.to_u64() {
+        let x = from + step * j.to_f32()
+        let one = font.to_unicode.text[start.to_u64() + if leftward { n.to_u64() - 1 - j } else { j }]
+        page.chars.push(Char { c: if one < 32 || one == 0xa0 { 32 } else { one }, from: x, to: x + step })
+    }
+}
+
+priv fn color_of(args: Vec<Obj>, was: u32) -> u32 {
+    let n = args.len()
+    if n > 0 && args[n - 1] is .Name { .. } { return 0x808080 }
+    if n == 1 { let g = level_of(arg(args, 0)); return (g << 16) | (g << 8) | g }
+    if n == 3 { return (level_of(arg(args, 0)) << 16) | (level_of(arg(args, 1)) << 8) | level_of(arg(args, 2)) }
+    if n == 4 {
+        let key = 1.0 - arg(args, 3)
+        return (level_of((1.0 - arg(args, 0)) * key) << 16) | (level_of((1.0 - arg(args, 1)) * key) << 8) | level_of((1.0 - arg(args, 2)) * key)
+    }
+    was
+}
+@inline priv fn level_of(x: f64) -> u32 { if x <= 0.0 { 0 } else if x >= 1.0 { 255 } else { (x * 255.0).to_u32() } }
+
+/// Whether a colour can hardly be told from white paper.
+@inline priv fn is_pale(c: u32) -> bool { (c >> 16) >= 250 && ((c >> 8) & 255) >= 250 && (c & 255) >= 250 }
+
+priv fn add_rectangle(mut path: Path, m: Matrix, x0: f64, y0: f64, x1: f64, y1: f64) {
+    finish_piece(mut path)
+    path.x = x0
+    path.y = y0
+    path.start_x = x0
+    path.start_y = y0
+    stretch_to(mut path, px(m, x0, y0), py(m, x0, y0))
+    stretch_to(mut path, px(m, x1, y1), py(m, x1, y1))
+    if length(m.b, m.c) > 0.001 && length(m.a, m.d) > 0.001 { return }
+    if path.boxes.len() < 20_000 { path.boxes.push(box_of(px(m, x0, y0), py(m, x0, y0), px(m, x1, y1), py(m, x1, y1))) }
+}
+
+@overflow(wrap)
+priv fn line_to(mut path: Path, m: Matrix, x: f64, y: f64) {
+    let ax = px(m, path.x, path.y)
+    let ay = py(m, path.x, path.y)
+    let bx = px(m, x, y)
+    let by = py(m, x, y)
+    path.x = x
+    path.y = y
+    let w = if ax < bx { bx - ax } else { ax - bx }
+    let h = if ay < by { by - ay } else { ay - by }
+    if (w < 0.7 || h < 0.7) && w + h > 0.5 && path.pieces.len() < 20_000 {
+        path.pieces.push(Rule { x0: fmin(ax, bx).to_f32(), y0: fmin(ay, by).to_f32(), x1: fmax(ax, bx).to_f32(), y1: fmax(ay, by).to_f32(), thick: 0.0 })
+    }
+    if path.corners.len() < 8 { path.corners.push((bx, by)) }
+    stretch_to(mut path, bx, by)
+}
+
+priv fn curve_to(mut path: Path, m: Matrix, args: Vec<Obj>, i: u64) {
+    path.x = arg(args, i)
+    path.y = arg(args, i + 1)
+    path.curved = true
+    for j in 0..i / 2 { let x = arg(args, 2 * j); let y = arg(args, 2 * j + 1); stretch_to(mut path, px(m, x, y), py(m, x, y)) }
+    stretch_to(mut path, px(m, path.x, path.y), py(m, path.x, path.y))
+}
+
+/// Turns the corners of the piece just ended into a box if they make one.
+priv fn finish_piece(mut path: Path) {
+    let first = path.first.to_u64()
+    path.first = path.pieces.len().to_u32()
+    if path.curved {
+        path.curves = path.curves.saturating_add(1)
+        path.curved = false
+        path.corners.clear()
+        if path.rounds.len() < 20_000 { if rounded_box(path.pieces, first) is .Some(r) { path.rounds.push(r) } }
+        return
+    }
+    // Some programs go back to the first corner before they close the path.
+    while path.corners.len() > 4 && near(path.corners[0].0, path.corners[path.corners.len() - 1].0) && near(path.corners[0].1, path.corners[path.corners.len() - 1].1) { path.corners.truncate(path.corners.len() - 1) }
+    let n = path.corners.len()
+    if n >= 4 && n <= 5 {
+        let a = path.corners[0]
+        let b = path.corners[1]
+        let c = path.corners[2]
+        let d = path.corners[3]
+        let level = near(a.1, b.1) && near(b.0, c.0) && near(c.1, d.1) && near(d.0, a.0)
+        let upright = near(a.0, b.0) && near(b.1, c.1) && near(c.0, d.0) && near(d.1, a.1)
+        if (level || upright) && path.boxes.len() < 20_000 { path.boxes.push(box_of(a.0, a.1, c.0, c.1)); path.corners.clear(); return }
+    }
+    if n >= 3 { path.odd = true }
+    if n >= 4 && path.boxes.len() < 20_000 {
+        // Some programs draw a border as a thin strip with slanted ends.
+        let r = Box { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9 }
+        for c in path.corners { r = Box { x0: fmin(r.x0, c.0), y0: fmin(r.y0, c.1), x1: fmax(r.x1, c.0), y1: fmax(r.y1, c.1) } }
+        let w = r.x1 - r.x0
+        let h = r.y1 - r.y0
+        if h <= 3.0 && w > 4.0 * h || w <= 3.0 && h > 4.0 * w { path.boxes.push(r) }
+    }
+    path.corners.clear()
+}
+/// The box with round corners that the lines from `first` on make with the curves between them.
+@overflow(wrap)
+priv fn rounded_box(pieces: Vec<Rule>, first: u64) -> Option<Rule> {
+    if pieces.len() < first + 4 || pieces.len() > first + 12 { return .None }
+    let r = pieces[first]
+    for i in first..pieces.len() { let p = pieces[i]; r = Rule { x0: f32_min(r.x0, p.x0), y0: f32_min(r.y0, p.y0), x1: f32_max(r.x1, p.x1), y1: f32_max(r.y1, p.y1), thick: 0.0 } }
+    let w = r.x1 - r.x0
+    let h = r.y1 - r.y0
+    if w < 40.0 || h < 30.0 { return .None }
+    let sides: u64 = 0
+    for i in first..pieces.len() {
+        let p = pieces[i]
+        if p.x1 - p.x0 > 0.6 * w && (p.y0 - r.y0 < 1.0 || r.y1 - p.y1 < 1.0) || p.y1 - p.y0 > 0.6 * h && (p.x0 - r.x0 < 1.0 || r.x1 - p.x1 < 1.0) { sides += 1 }
+    }
+    if sides >= 4 { .Some(r) } else { .None }
+}
+
+@inline priv fn near(a: f64, b: f64) -> bool { a - b < 0.7 && b - a < 0.7 }
+
+/// The part of a line or a box that shows.
+@inline
+priv fn seen_part(s: State, r: Rule) -> Option<Rule> {
+    let c = s.clip
+    // Half of a line lies beside its path.
+    let more = r.thick / 2.0 + 0.5
+    let x = Rule { x0: f32_max(r.x0, c.x0.to_f32() - more), y0: f32_max(r.y0, c.y0.to_f32() - more), x1: f32_min(r.x1, c.x1.to_f32() + more), y1: f32_min(r.y1, c.y1.to_f32() + more), thick: r.thick }
+    if x.x1 < x.x0 || x.y1 < x.y0 { .None } else if s.rough { .Some(r) } else { .Some(x) }
+}
+
+/// Notes the lines and boxes of a path that was painted.
+@overflow(wrap)
+priv fn finish_path(mut r: Reader, mut page: Page, mut path: Path, s: State, filled: bool, stroked: bool, skip: bool) {
+    finish_piece(mut path)
+    if filled && !skip && !s.clear_fill {
+        page.shapes = page.shapes.saturating_add(path.curves)
+        let drawn = path.reach
+        if drawn.x1 > drawn.x0 && drawn.y1 > drawn.y0 && drawn.y1 - drawn.y0 < 200.0 {
+            // A box may be the ground that text stands on, unless it is as flat as in `=` and `−`.
+            if path.curves == 0 && !path.odd { drawn.thick = 1.0 }
+            if page.drawn.len() < 16 { page.drawn.push(drawn) } else { page.drawn[page.next] = drawn; page.next = (page.next + 1) % 16 }
+        }
+    }
+    path.reach = NOWHERE
+    path.odd = false
+    path.curves = 0
+    if !skip && page.rules.len() < MAX_SEGMENTS && page.panels.len() < MAX_SEGMENTS {
+        let grown = s.ctm.a * s.ctm.d - s.ctm.b * s.ctm.c
+        let thick = (s.line_width * std.f64.sqrt(if grown < 0.0 { 0.0 - grown } else { grown })).to_f32()
+        if stroked && !s.clear_stroke && !is_pale(s.stroke) && thick < 12.0 {
+            for piece in path.pieces { if seen_part(s, Rule { thick, ..piece }) is .Some(x) { page.rules.push(x) } }
+        }
+        if (stroked && !s.clear_stroke && !is_pale(s.stroke) || filled && !s.clear_fill && !is_pale(s.fill)) && page.rounds.len() < 2_000 { for x in path.rounds { if seen_part(s, x) is .Some(_) { page.rounds.push(x) } } }
+        for b in path.boxes {
+            let full = Rule { x0: b.x0.to_f32(), y0: b.y0.to_f32(), x1: b.x1.to_f32(), y1: b.y1.to_f32(), thick }
+            let .Some(part) = seen_part(s, full) else { continue }
+            let Rule { x0, y0, x1, y1, .. } = part
+            let w = x1 - x0
+            let h = y1 - y0
+            if stroked && !s.clear_stroke && !is_pale(s.stroke) && thick < 12.0 {
+                for side in [Rule { y1: full.y0, ..full }, Rule { y0: full.y1, ..full }, Rule { x1: full.x0, ..full }, Rule { x0: full.x1, ..full }] {
+                    if seen_part(s, side) is .Some(x) { page.rules.push(x) }
+                }
+                page.panels.push(Panel { x0, y0, x1, y1, filled: false, color: s.stroke })
+            }
+            if !filled || s.clear_fill || is_pale(s.fill) { continue }
+            // A thin box is how many programs draw a line.
+            if h <= 3.0 && w > h * 2.0 { page.rules.push(Rule { x0, y0: (y0 + y1) / 2.0, x1, y1: (y0 + y1) / 2.0, thick: h }) }
+            else if w <= 3.0 && h > w * 2.0 { page.rules.push(Rule { x0: (x0 + x1) / 2.0, y0, x1: (x0 + x1) / 2.0, y1, thick: w }) }
+            else { page.panels.push(Panel { x0, y0, x1, y1, filled: true, color: s.fill }) }
+        }
+    }
+    path.pieces.clear()
+    path.boxes.clear()
+    path.rounds.clear()
+    path.first = 0
+    path.curved = false
+}
+
+/// Looks a name up in one of the kinds of resource; not followed.
+priv fn resource(mut f: File, resources: Obj, kind: u64, name: u64) -> Obj {
+    let all = get(mut f, resources, kind)
+    let (from, to) = entries(all)
+    let _ = spend(mut f.budget, (to - from) / 8)
+    raw(f.arena, all, name)
+}
+
+priv const K_FONT: u64 = k("Font")
+priv const K_XOBJECT: u64 = k("XObject")
+
+priv fn choose_font(mut r: Reader, mut u: Runner, mut s: State, name: u64) {
+    for (n, i) in u.names { if n == name { s.font = i; s.has_font = true; return } }
+    let o = resource(mut r.f, u.resources, K_FONT, name)
+    use_font(mut r, mut s, o)
+    if s.has_font { u.names.push((name, s.font)) }
+}
+
+/// Makes `o`, a font dictionary or a reference to one, the current font.
+priv fn use_font(mut r: Reader, mut s: State, o: Obj) {
+    let num: u32 = 0
+    if o is .Ref(n) { num = n }
+    if num != 0 { for (n, i) in r.font_nums { if n == num { s.font = i; s.has_font = true; return } } }
+    let d = follow(mut r.f, o)
+    let full = r.fonts.len() >= MAX_FONTS || r.font_bytes > MAX_FONT_TABLES
+    if is_dict(d) && full { r.f.budget.full = true }
+    if !is_dict(d) || full { s.has_font = false; return }
+    let font = load_font(mut r.f, d, num)
+    r.font_bytes += size_of_tables(font)
+    r.fonts.push(move font)
+    s.font = (r.fonts.len() - 1).to_u32()
+    s.has_font = true
+    if num != 0 { r.font_nums.push((num, s.font)) }
+}
+
+priv fn graphics_state(mut r: Reader, mut u: Runner, mut s: State, name: u64) {
+    let o = resource(mut r.f, u.resources, k("ExtGState"), name)
+    let d = follow(mut r.f, o)
+    let ca = get(mut r.f, d, k("ca"))
+    if !is_null(ca) { s.clear_fill = num(ca, 1.0) < 0.03 }
+    ca = get(mut r.f, d, k("CA"))
+    if !is_null(ca) { s.clear_stroke = num(ca, 1.0) < 0.03 }
+    let font = get(mut r.f, d, K_FONT)
+    if count(font) >= 2 {
+        let which = item(r.f.arena, font, 0)
+        s.size = sane(num(elem(mut r.f, font, 1), 0.0))
+        use_font(mut r, mut s, which)
+    }
+}
+
+/// Draws a picture or a form.
+@overflow(wrap)
+priv fn draw(mut r: Reader, mut page: Page, mut u: Runner, s: State, name: u64) {
+    if u.skipping > 0 { return }
+    let which = resource(mut r.f, u.resources, K_XOBJECT, name)
+    let o = follow(mut r.f, which)
+    if !is_stream(o) || is_hidden(mut r, raw(r.f.arena, o, k("OC"))) { return }
+    let kind = name_key(get(mut r.f, o, K_SUBTYPE))
+    if kind == k("Image") { note_picture(mut page, s.ctm, if which is .Ref(n) { n } else { 0 }) }
+    else if kind == k("Form") { run_form(mut r, mut page, mut u, s, o) }
+}
+
+priv fn note_picture(mut page: Page, m: Matrix, num: u32) {
+    let a = box_of(px(m, 0.0, 0.0), py(m, 0.0, 0.0), px(m, 1.0, 1.0), py(m, 1.0, 1.0))
+    let b = box_of(px(m, 1.0, 0.0), py(m, 1.0, 0.0), px(m, 0.0, 1.0), py(m, 0.0, 1.0))
+    let all = Box { x0: fmax(fmin(a.x0, b.x0), 0.0), y0: fmax(fmin(a.y0, b.y0), 0.0), x1: fmin(fmax(a.x1, b.x1), page.width), y1: fmin(fmax(a.y1, b.y1), page.height) }
+    if all.x1 <= all.x0 || all.y1 <= all.y0 || page.pictures.len() >= 10_000 { return }
+    let largest = for q in page.pictures { if wide_of(q) * high_of(q) > wide_of(all) * high_of(all) { break false } } else { true }
+    if largest { page.scan = num }
+    page.pictures.push(all)
+}
+
+priv fn read_matrix(mut f: File, o: Obj) -> Matrix {
+    if count(o) < 6 { return Matrix {} }
+    let v = [0.0f64; 6]
+    for i in 0..6 { v[i] = sane(num(elem(mut f, o, i), 0.0)) }
+    Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
+}
+
+/// Runs a form with its own resources, or the ones around it when it has none.
+@overflow(wrap)
+priv fn run_form(mut r: Reader, mut page: Page, mut u: Runner, s: State, o: Obj) {
+    if u.depth >= MAX_FORM_DEPTH { return }
+    let own = get(mut r.f, o, k("Resources"))
+    let inner = Runner { resources: if is_dict(own) { own } else { u.resources }, depth: u.depth + 1, skipping: u.skipping }
+    if u.marks.len() > 0 { inner.marks.push(Marked { mark: u.marks[u.marks.len() - 1].mark, skip: false, chars: 0, runs: 0, actual: [], has_actual: false }) }
+    let m = read_matrix(mut r.f, get(mut r.f, o, k("Matrix")))
+    let state = State { ctm: then(m, s.ctm), ..s }
+    if !s.whole && read_box(mut r.f, get(mut r.f, o, k("BBox"))) is .Some(b) {
+        let c = state.ctm
+        let one = box_of(px(c, b.x0, b.y0), py(c, b.x0, b.y0), px(c, b.x1, b.y1), py(c, b.x1, b.y1))
+        let two = box_of(px(c, b.x0, b.y1), py(c, b.x0, b.y1), px(c, b.x1, b.y0), py(c, b.x1, b.y0))
+        state.clip = both(state.clip, Box { x0: fmin(one.x0, two.x0), y0: fmin(one.y0, two.y0), x1: fmax(one.x1, two.x1), y1: fmax(one.y1, two.y1) })
+    }
+    let num: u32 = if o is .Stream { num: n, .. } { n } else { 0 }
+    let kept = r.forms.len()
+    for i in 0..r.forms.len() { if r.forms[i].num == num && num != 0 { kept = i; break } }
+    let bytes: Vec<u8> = []
+    if kept < r.forms.len() {
+        // Taken out while it runs, because it may draw itself.
+        bytes = std.mem.take(mut r.forms[kept].bytes)
+        let hold_num = num
+        run_content(mut r, mut page, bytes, mut inner, state)
+        if kept < r.forms.len() && r.forms[kept].num == hold_num { r.forms[kept].bytes = move bytes }
+        return
+    }
+    bytes = stream_bytes(mut r.f, o)
+    run_content(mut r, mut page, bytes, mut inner, state)
+    if num != 0 && bytes.len() < 1_000_000 && r.form_bytes + bytes.len() < 8_000_000 && r.forms.len() < 256 {
+        r.form_bytes += bytes.len()
+        r.forms.push(Form { num, bytes: move bytes })
+    }
+}
+
+/// Whether an optional-content group, or a rule over groups, is switched off.
+priv fn is_hidden(mut r: Reader, o: Obj) -> bool {
+    if r.hidden.len() == 0 { return false }
+    if o is .Ref(n) { if r.hidden.contains(n) { return true } }
+    let d = follow(mut r.f, o)
+    if !is_dict(d) || name_key(get(mut r.f, d, K_TYPE)) != k("OCMD") { return false }
+    let groups = raw(r.f.arena, d, k("OCGs"))
+    if groups is .Ref(n) { if r.hidden.contains(n) { return true } }
+    let list = follow(mut r.f, groups)
+    let off: u64 = 0
+    let n = lesser(count(list), 1000)
+    if !spend(mut r.f.budget, n * (1 + r.hidden.len() / 16)) { return false }
+    for i in 0..n { if item(r.f.arena, list, i) is .Ref(g) { if r.hidden.contains(g) { off += 1 } } }
+    let rule = name_key(get(mut r.f, d, k("P")))
+    if rule == k("AllOn") { off > 0 } else { n > 0 && off == n }
+}
+
+priv const K_MCID: u64 = k("MCID")
+
+priv fn open_mark(mut r: Reader, mut page: Page, mut u: Runner, args: Vec<Obj>) {
+    let around: i32 = if u.marks.len() > 0 { u.marks[u.marks.len() - 1].mark } else { -1 }
+    let m = Marked { mark: around, skip: false, chars: page.chars.len(), runs: page.runs.len(), actual: [], has_actual: false }
+    let tag = if args.len() > 0 { name_key(args[0]) } else { 0 }
+    if args.len() > 1 {
+        if args[1] is .Name { key, .. } {
+            let o = resource(mut r.f, u.resources, k("Properties"), key)
+            if tag == k("OC") && is_hidden(mut r, o) { m.skip = true }
+            let d = follow(mut r.f, o)
+            let id = get(mut r.f, d, K_MCID)
+            if id is .Int(n) { m.mark = n.to_i32() }
+        } else {
+            if raw(r.scratch, args[1], K_MCID) is .Int(n) { m.mark = n.to_i32() }
+            let actual = raw(r.scratch, args[1], k("ActualText"))
+            if actual is .Str { .. } { m.actual = text_string(text_of(r.scratch, actual)); m.has_actual = !m.actual.contains(0xfffd) }
+        }
+    }
+    // The marks in a form are counted by themselves.
+    if u.depth > 0 { m.mark = around }
+    if m.skip { u.skipping += 1 }
+    if u.marks.len() < 10_000 { u.marks.push(move m) } else if m.skip { u.skipping -= 1 }
+}
+
+@overflow(wrap)
+priv fn close_mark(mut r: Reader, mut page: Page, mut u: Runner) {
+    if (try u.marks.pop()).ok() is .Some(m) {
+        if m.skip { u.skipping -= 1 }
+        if m.has_actual && u.depth < MAX_FORM_DEPTH { replace_text(mut page, m) }
+    }
+}
+
+/// Puts what the file says the text really is in place of the glyphs that were shown.
+@overflow(wrap)
+priv fn replace_text(mut page: Page, m: Marked) {
+    let n = page.chars.len()
+    if m.chars >= n || page.runs.len() == 0 { return }
+    let last = page.runs[page.runs.len() - 1]
+    // Only when the glyphs are all in the last run: a longer passage keeps its own places.
+    if last.first.to_u64() > m.chars { return }
+    let glyphs = n - m.chars
+    let want = m.actual.len()
+    if want > glyphs * 8 + 8 || glyphs > 64 { return }
+    // Acrobat gets the letters of formulas wrong here, so they count only where a glyph has no name.
+    let formula = for c in m.actual { if c >= 0x1d400 && c < 0x1d800 { break true } } else { false }
+    let known = for i in m.chars..n { let c = page.chars[i].c; if c <= 32 || c == 0xfffd { break false } } else { true }
+    if formula && known { return }
+    let from = page.chars[m.chars].from
+    let to = page.chars[n - 1].to
+    page.chars.truncate(m.chars)
+    let step = (to - from) / larger(want, 1).to_f32()
+    for i in 0..want {
+        let c = m.actual[i]
+        let x = from + step * i.to_f32()
+        page.chars.push(Char { c: if c < 32 { 32 } else { c }, from: x, to: x + step })
+    }
+    page.runs[page.runs.len() - 1].end = page.chars.len().to_u32()
+}
+
+/// A text string: UTF-16 or UTF-8 behind its mark, else PDFDocEncoding.
+@overflow(wrap)
+priv fn text_string(s: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if s.len() >= 2 && (s[0] == 0xfe && s[1] == 0xff || s[0] == 0xff && s[1] == 0xfe) {
+        let little = s[0] == 0xff
+        let i: u64 = 2
+        while i + 1 < s.len() {
+            let c = if little { (s[i + 1].to_u32() << 8) | s[i].to_u32() } else { be16(s, i).to_u32() }
+            i += 2
+            if c >= 0xd800 && c < 0xdc00 && i + 1 < s.len() {
+                let low = if little { (s[i + 1].to_u32() << 8) | s[i].to_u32() } else { be16(s, i).to_u32() }
+                c = 0x10000 + ((c - 0xd800) << 10) + (low & 0x3ff)
+                i += 2
+            }
+            // An escape and a language code up to the next escape are not text.
+            if c == 27 { while i + 1 < s.len() && !(s[i] == 0 && s[i + 1] == 27) { i += 2 }; i += 2; continue }
+            if is_char(c) { out.push(c) }
+        }
+        return out
+    }
+    if s.starts_with(b"\xef\xbb\xbf") || s.is_valid_utf8() {
+        let i: u64 = if s.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 }
+        while i < s.len() {
+            let b = s[i].to_u32()
+            i += 1
+            let more: u32 = if b >= 0xf0 { 3 } else if b >= 0xe0 { 2 } else if b >= 0xc0 { 1 } else { 0 }
+            let c = if more == 0 { b } else { b & (0x3f >> more) }
+            for _ in 0..more { c = (c << 6) | (at(s, i).to_u32() & 0x3f); i += 1 }
+            if is_char(c) { out.push(c) }
+        }
+        return out
+    }
+    for b in s { let c = word(PDFDOC, b.to_u64()); if c != 0 { out.push(c) } else if b < 32 { out.push(32) } }
+    out
+}
+
+/// Skips an inline picture: its dictionary, then its data up to `EI`.
+@overflow(wrap)
+priv fn skip_picture(mut r: Reader, mut page: Page, d: [u8], mut p: u64, s: State, skip: bool) {
+    if !skip { note_picture(mut page, s.ctm, 0) }
+    let id = find(d, p, b"ID")
+    let tokens: u64 = 0
+    while tokens < 200 {
+        tokens += 1
+        match token(d, mut p, mut r.scratch) {
+            .End => return,
+            .Word { key, .. } => if key == k("ID") { break },
+            _ => {},
+        }
+    }
+    if tokens >= 200 { p = id + 2 }
+    p += 1
+    let q = p
+    while true {
+        q = find(d, q, b"EI")
+        if q >= d.len() { p = d.len(); return }
+        let before = q == 0 || is_space(at(d, q - 1)) || q == p
+        if before && (q + 2 >= d.len() || is_space(d[q + 2])) && looks_like_content(cut(d, q + 2, q + 24)) { p = q + 2; return }
+        q += 2
+        if !spend(mut r.f.budget, 8) { p = d.len(); return }
+    }
+}
+
+/// Data of a picture seldom has two dozen plain characters in a row.
+priv fn looks_like_content(d: [u8]) -> bool {
+    for b in d { if b >= 127 || b < 32 && !is_space(b) || b == 0 { return false } }
+    true
+}

@@ -1,0 +1,195 @@
+/// The heads of tables that stand above them, cut off by a line or by a wider space.
+namespace fcb.pdf
+
+/// The reach of the words of a column, and its number.
+@derive(Copy)
+priv struct Reach { lo: f32, hi: f32, col: u32 }
+
+/// The columns of a table that have words, from left to right, or nothing when they run into each other.
+@overflow(wrap)
+priv fn reaches(l: Layout, t: Grid) -> Vec<Reach> {
+    let all: Vec<Reach> = Vec.from_fn(t.cols.to_u64()) { i => Reach { lo: 1.0e9, hi: -1.0e9, col: i.to_u32() } }
+    for c in t.cells {
+        if c.cols > 1 || c.col >= t.cols { continue }
+        let r = all[c.col.to_u64()]
+        for i in c.first..c.end { let w = l.words[t.words[i.to_u64()].0.to_u64()]; r.lo = f32_min(r.lo, w.x0); r.hi = f32_max(r.hi, w.x1) }
+        all[c.col.to_u64()] = r
+    }
+    let out: Vec<Reach> = []
+    for r in all { if r.hi > r.lo { if out.len() > 0 && r.lo < out[out.len() - 1].hi - 3.0 { return [] }; out.push(r) } }
+    out
+}
+
+/// The place in `v` of the column that `x` lies in.
+@inline @overflow(wrap)
+priv fn reach_at(v: Vec<Reach>, x: f32) -> u64 {
+    let c: u64 = 0
+    while c + 1 < v.len() && x > (v[c].hi + v[c + 1].lo) / 2.0 { c += 1 }
+    c
+}
+
+/// A stretch of words that goes into one column of a head: `Head.words[first..end]`.
+@derive(Copy)
+priv struct HeadPart { row: u32, at: u32, first: u32, end: u32 }
+
+/// Cuts words that stand on one line where the space between two columns is, and notes the column of each part.
+@overflow(wrap)
+priv fn cut_head(l: Layout, words: Vec<(u32, u32)>, from: u64, end: u64, row: u32, v: Vec<Reach>, mut out: Vec<HeadPart>) {
+    let start = from
+    for i in from..end {
+        let last = i + 1 == end
+        if !last {
+            let a = l.words[words[i].0.to_u64()]
+            let z = l.words[words[i + 1].0.to_u64()]
+            if z.glued || z.base != a.base { continue }
+            let cut_here = for c in 1..v.len() { let m = (v[c - 1].hi + v[c].lo) / 2.0; if a.x1 <= m + 1.0 && z.x0 >= m - 1.0 { break true } } else { false }
+            if !cut_here { continue }
+        }
+        let lo: f32 = 1.0e9
+        let hi: f32 = -1.0e9
+        for k in start..i + 1 { let w = l.words[words[k].0.to_u64()]; lo = f32_min(lo, w.x0); hi = f32_max(hi, w.x1) }
+        out.push(HeadPart { row, at: reach_at(v, (lo + hi) / 2.0).to_u32(), first: start.to_u32(), end: (i + 1).to_u32() })
+        start = i + 1
+    }
+}
+
+/// Whether the parts of a head name the columns one by one: no two in one row for the same column, and `least` tenths of the columns named.
+@overflow(wrap)
+priv fn names_columns(parts: Vec<HeadPart>, v: Vec<Reach>, least: u64) -> bool {
+    let named: Vec<bool> = Vec.filled(v.len(), false)
+    for i in 0..parts.len() {
+        if i > 0 && parts[i].row == parts[i - 1].row && parts[i].at <= parts[i - 1].at { return false }
+        named[parts[i].at.to_u64()] = true
+    }
+    let n: u64 = 0
+    for x in named { if x { n += 1 } }
+    n * 10 >= v.len() * least && n >= 2
+}
+
+/// Puts the parts of a head above the first row of a table.
+@overflow(wrap)
+priv fn put_head(mut t: Grid, words: Vec<(u32, u32)>, parts: Vec<HeadPart>, v: Vec<Reach>, rows: u32, y0: f32) {
+    let old = std.mem.take(mut t.cells)
+    let own = std.mem.take(mut t.words)
+    for p in parts {
+        let first = t.words.len().to_u32()
+        for i in p.first..p.end { t.words.push(words[i.to_u64()]) }
+        t.cells.push(Cell { row: p.row, col: v[p.at.to_u64()].col, rows: 1, cols: 1, first, end: t.words.len().to_u32() })
+    }
+    let shift = t.words.len().to_u32()
+    for w in own { t.words.push(w) }
+    for c in old { t.cells.push(Cell { row: c.row + rows, first: c.first + shift, end: c.end + shift, ..c }) }
+    t.rows += rows
+    t.y0 = y0
+}
+
+/// Joins tables with the heads right above them: lines of text, or a small table of their own.
+@overflow(wrap)
+priv fn join_heads(l: Layout, mut s: Sheet, mut b: Budget) {
+    let rows: Vec<Row> = []
+    for i in 0..s.rows.len() {
+        let r = s.rows[i]
+        let it = s.items[s.order[r.first.to_u64()].to_u64()]
+        if it.kind != TABLE || rows.len() == 0 { rows.push(r); continue }
+        let at = it.at.to_u64()
+        let t = s.tables[at].clone()
+        let v = reaches(l, t)
+        if v.len() < 2 || !spend(mut b, t.words.len() + 64) { rows.push(r); continue }
+        let size = usual_size(l, t)
+        let words: Vec<(u32, u32)> = []
+        let parts: Vec<HeadPart> = []
+        let above = rows[rows.len() - 1]
+        let o = s.items[s.order[above.first.to_u64()].to_u64()]
+        if o.kind == TABLE {
+            let h = s.tables[o.at.to_u64()].clone()
+            let alike = off(h.x0, t.x0) < 6.0 * size && off(h.x1, t.x1) < 6.0 * size
+            if h.rows <= 6 && h.cols >= 3 && h.cols * 10 >= t.cols * 7 && h.cols <= t.cols + 1 && alike && t.y0 - h.y1 < 3.5 * size && t.y0 > h.y0 && h.rows < t.rows && !has_figures(l, h) {
+                for c in h.cells {
+                    let from = words.len()
+                    for k in c.first..c.end { words.push(h.words[k.to_u64()]) }
+                    cut_head(l, words, from, words.len(), c.row, v, mut parts)
+                }
+                parts.sort_by { x, y => if x.row != y.row { x.row.cmp(y.row) } else { x.at.cmp(y.at) } }
+                let row_count = h.rows
+                if names_columns(parts, v, 6) {
+                    put_head(mut t, words, parts, v, row_count, h.y0)
+                    s.tables[at] = t.clone()
+                    rows.truncate(rows.len() - 1)
+                }
+            }
+        } else if o.kind == PIECE && above.end - above.first == 1 && o.chars <= 14 && !is_figure(l, l.pieces[o.at.to_u64()]) && o.x0 >= v[0].hi - 1.0 && o.x1 <= t.x1 + size && t.y0 > o.base - 0.5 * size && t.y0 - o.base < 1.9 * size && !has_head(l, t) {
+            // One short word over a column other than the first, such as a unit.
+            for w in l.pieces[o.at.to_u64()].first..l.pieces[o.at.to_u64()].end { words.push((w, o.at)) }
+            parts.push(HeadPart { row: 0, at: reach_at(v, (o.x0 + o.x1) / 2.0).to_u32(), first: 0, end: words.len().to_u32() })
+            put_head(mut t, words, parts, v, 1, o.y0)
+            s.tables[at] = t.clone()
+            rows.truncate(rows.len() - 1)
+        } else if o.kind == PIECE && v.len() >= 3 && !has_head(l, t) {
+            // Up to three lines, the lowest first.
+            let from = rows.len()
+            let top = t.y0
+            while from > 0 && rows.len() - from < 3 {
+                let q = rows[from - 1]
+                let x = s.items[s.order[q.first.to_u64()].to_u64()]
+                if x.kind != PIECE || x.base > top + 0.5 * size || top - x.base > 1.9 * size || off(x.size, size) > 0.3 * size || q.end - q.first < 2 { break }
+                from -= 1
+                top = x.y0
+            }
+            while from < rows.len() {
+                words.clear()
+                parts.clear()
+                let small = true
+                for k in from..rows.len() {
+                    let line: Vec<(f32, u32)> = []
+                    for j in rows[k].first.to_u64()..rows[k].end.to_u64() { let x = s.items[s.order[j].to_u64()]; if x.kind != PIECE || x.chars > 45 { small = false } else { line.push((x.x0, x.at)) } }
+                    line.sort_by { x, y => order(x.0, y.0) }
+                    let start = words.len()
+                    for (_, p) in line { for w in l.pieces[p.to_u64()].first..l.pieces[p.to_u64()].end { words.push((w, p)) } }
+                    cut_head(l, words, start, words.len(), (k - from).to_u32(), v, mut parts)
+                }
+                if small && names_columns(parts, v, 7) {
+                    put_head(mut t, words, parts, v, (rows.len() - from).to_u32(), top)
+                    s.tables[at] = t.clone()
+                    rows.truncate(from)
+                    break
+                }
+                from += 1
+            }
+        }
+        rows.push(r)
+    }
+    s.rows = move rows
+}
+
+/// Whether the first row of a table names its columns: words in nearly all of them, above figures.
+@overflow(wrap)
+priv fn has_head(l: Layout, t: Grid) -> bool {
+    let n: u64 = 0
+    for c in t.cells {
+        if c.row != 0 { continue }
+        for i in c.first..c.end {
+            let w = l.words[t.words[i.to_u64()].0.to_u64()]
+            if !is_number(l.letters[w.first.to_u64()]) && w.end - w.first > 2 { n += 1; break }
+        }
+    }
+    n * 10 >= t.cols.to_u64() * 7
+}
+
+/// Whether most cells of a table hold figures, as those of a head do not.
+@overflow(wrap)
+priv fn has_figures(l: Layout, t: Grid) -> bool {
+    let n: u64 = 0
+    for c in t.cells {
+        let digits: u64 = 0
+        let all: u64 = 0
+        for i in c.first..c.end {
+            let w = l.words[t.words[i.to_u64()].0.to_u64()]
+            for x in l.letters[w.first.to_u64()..w.end.to_u64()] { all += 1; if is_number(x) { digits += 1 } }
+        }
+        if digits * 2 > all { n += 1 }
+    }
+    n * 3 > t.cells.len()
+}
+
+/// The size of the type in a table.
+priv fn usual_size(l: Layout, t: Grid) -> f32 { let (_, size) = table_type(l, t); size }

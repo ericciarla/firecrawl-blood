@@ -1,0 +1,223 @@
+/// From glyph names, character codes and CIDs to Unicode, by the tables in tables.blood.
+namespace fcb.pdf
+
+/// Lays `WORDS_TEXT` out for lookups while the package is built.
+@budget(max_steps: 200000000) @overflow(wrap)
+priv fn unpack_words(text: str) -> Words {
+    let out = Words {}
+    let hold: u32 = 0
+    let digits: u64 = 0
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\n' { continue }
+        let v: u8 = if c >= 'a' { c - 'a' + 26 } else if c >= 'A' { c - 'A' } else if c >= '0' { c - '0' + 52 } else if c == '+' { 62 } else { 63 }
+        hold = (hold << 6) | v.to_u32()
+        digits += 1
+        if digits == 3 {
+            out.at[n] = hold.to_u16()
+            n += 1
+            hold = 0
+            digits = 0
+        }
+    }
+    out
+}
+
+/// Entry `i` of a table, or 0 past its end.
+@inline @overflow(wrap)
+priv fn word(t: Table, i: u64) -> u32 { if i < t.len { WORDS[t.at + i].to_u32() } else { 0 } }
+
+@inline @overflow(wrap)
+priv fn name_hash(key: u64) -> u32 { ((key * 0x9e3779b97f4a7c15) >> 32).to_u32() }
+
+/// The character a glyph name stands for in Adobe's list, or 0. `key` is `key_of` the name.
+@overflow(wrap)
+priv fn listed(key: u64) -> u32 {
+    let h = name_hash(key)
+    let lo: u64 = 0
+    let hi = GLYPH_HIGH.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let have = (word(GLYPH_HIGH, mid) << 16) | word(GLYPH_LOW, mid)
+        if have == h { return word(GLYPH_CHAR, mid) }
+        if have < h { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+/// The number a run of hexadecimal digits spells, or `.None` when `d` holds anything else.
+priv fn hex_number(d: [u8]) -> Option<u32> {
+    if d.len() == 0 || d.len() > 6 { return .None }
+    let x: u32 = 0
+    for b in d {
+        let h = hex_of(b)
+        if h > 15 { return .None }
+        x = (x << 4) | h.to_u32()
+    }
+    .Some(x)
+}
+
+@inline priv fn is_char(c: u32) -> bool { c != 0 && c < 0x110000 && !(c >= 0xd800 && c < 0xe000) }
+
+/// The endings TeX's fonts add to the names of the larger sizes of a symbol.
+priv const SIZE_ENDINGS: [str; 4] = ["Bigg", "bigg", "Big", "big"]
+
+priv const ARABIC_FORMS: [str; 4] = ["final", "initial", "medial", "isolated"]
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    out.push_bytes(b)
+    out
+}
+
+/// Marks up to three characters below 512 in one number, 9 bits each.
+priv const PACKED: u32 = 0x40000000
+
+/// The characters of a ligature whose name lists its parts, such as `T_h`, or 0.
+@overflow(wrap)
+priv fn parts_of(name: [u8]) -> u32 {
+    let end: u64 = 0
+    while end < name.len() && name[end] != '.' { end += 1 }
+    let out = PACKED
+    let n: u32 = 0
+    let from: u64 = 0
+    for i in 0..end + 1 {
+        if i < end && name[i] != '_' { continue }
+        let c = listed(key_of(cut(name, from, i)))
+        if c <= 32 || c >= 512 || n == 3 { return 0 }
+        out |= c << (9 * n)
+        n += 1
+        from = i + 1
+    }
+    if n < 2 { 0 } else { out }
+}
+
+/// A letter with an accent, or 0 when there is no such character. The accent may be one that stands alone or a combining one.
+@overflow(wrap)
+priv fn with_accent(base: u32, accent: u32) -> u32 {
+    let n = ACCENTS.len / 2
+    let letter: u32 = if base == 0x131 { 'i' } else if base == 0x237 { 'j' } else { base }
+    if letter < 'A' || letter >= 0x250 { return 0 }
+    for i in 0..n {
+        if word(ACCENTS, i) != accent && word(ACCENTS, n + i) != accent { continue }
+        let key = letter << 4 | i.to_u32()
+        let all = MARKED.len / 2
+        let lo: u64 = 0
+        let hi = all
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let have = word(MARKED, mid)
+            if have == key { return word(MARKED, all + mid) }
+            if have < key { lo = mid + 1 } else { hi = mid }
+        }
+    }
+    0
+}
+@inline priv fn is_accent(c: u32) -> bool { c == 0x60 || c == 0xa8 || c == 0xaf || c == 0xb4 || c == 0xb8 || c >= 0x2c6 && c <= 0x2dd || c >= 0x300 && c <= 0x328 }
+
+/// The character a glyph name stands for, or 0: by Adobe's list, then by the rules for names such
+/// as `uni20AC`, `u1F600`, `f_i` (see `pack`) and `a.alt`.
+@overflow(wrap)
+priv fn char_of_name(name: [u8]) -> u32 {
+    let c = listed(key_of(name))
+    if c != 0 { return c }
+    let n = name.len()
+    let dot: u64 = 1
+    while dot < n && name[dot] != '.' && name[dot] != '_' { dot += 1 }
+    if dot < n && dot > 0 && name[dot] == '_' { let c = parts_of(name); if c != 0 { return c } }
+    if dot < n && dot > 0 { return char_of_name(name[..dot]) }
+    if n == 11 && name.starts_with(b"uni") {
+        let a = hex_number(name[3..7]) ?? 0
+        let b = hex_number(name[7..]) ?? 0
+        if a > 32 && a < 512 && b > 32 && b < 512 { return PACKED | a | b << 9 }
+    }
+    if n >= 7 && name.starts_with(b"uni") {
+        if hex_number(name[3..7]) is .Some(x) && is_char(x) { return x }
+    }
+    if n >= 5 && n <= 7 && name[0] == 'u' {
+        if hex_number(name[1..]) is .Some(x) && is_char(x) { return x }
+    }
+    if n == 9 && name.starts_with(b"afii") && plain_number(name[4..]) is .Some(x) { return find_run(AFII_FORMS[..], x.to_u32()) }
+    for e in ARABIC_FORMS {
+        if n > e.len() && n < 40 && name.ends_with(e) {
+            let form = listed(key_of(joined(name, b"arabic")))
+            return if form != 0 { form } else { listed(key_of(joined(cut(name, 0, n - e.len()), b"arabic"))) }
+        }
+    }
+    for e in SIZE_ENDINGS {
+        if n > e.len() && name.ends_with(e) { return listed(key_of(name[..(n - e.len())])) }
+    }
+    0
+}
+
+/// The forms of Arabic letters in Windows' fonts, named by numbers that Adobe's list leaves out. Runs as in the orders of fonts.
+priv const AFII_FORMS: [u64; 69] = [
+    0xf52100010000fe82, 0xf52200010000fe84, 0xf52300010000fe86, 0xf52400010000fe88, 0xf52500020000fe8b, 0xf52700010000fe8a, 0xf52800010000fe8e, 0xf52900020000fe91, 0xf52b00010000fe90, 0xf52c00010000fe94, 0xf52d00020000fe97,
+    0xf52f00010000fe96, 0xf53000020000fe9b, 0xf53200010000fe9a, 0xf53300020000fe9f, 0xf53500010000fe9e, 0xf53600020000fea3, 0xf53800010000fea2, 0xf53900020000fea7, 0xf53b00010000fea6, 0xf53c00010000feaa, 0xf53d00010000feac,
+    0xf53e00010000feae, 0xf53f00010000feb0, 0xf54000020000feb3, 0xf54200010000feb2, 0xf54300020000feb7, 0xf54500010000feb6, 0xf54600020000febb, 0xf54800010000feba, 0xf54900020000febf, 0xf54b00010000febe, 0xf54c00020000fec3,
+    0xf54e00010000fec2, 0xf54f00020000fec7, 0xf55100010000fec6, 0xf55200020000fecb, 0xf55400010000feca, 0xf55500020000fecf, 0xf55700010000fece, 0xf55800020000fed3, 0xf55a00010000fed2, 0xf55b00020000fed7, 0xf55d00010000fed6,
+    0xf55f00010000fedc, 0xf56000010000feda, 0xf56100020000fedf, 0xf56300010000fede, 0xf56400020000fee3, 0xf56600010000fee2, 0xf56700020000fee7, 0xf56900010000fee6, 0xf56b00010000fbad, 0xf56c00010000fbab, 0xf56d00010000feee,
+    0xf56e00010000fef0, 0xf56f00020000fbfe, 0xf57100010000fef2, 0xf57200080000fef5, 0xf57b0003000006f4, 0xf5a200050000fc5e, 0xf5ec00010000fb58, 0xf5ee00010000fb57, 0xf5ef00020000fb7c, 0xf5f100010000fb7b, 0xf5f200010000fb8b,
+    0xf5f400010000fb8f, 0xf5f500020000fb94, 0xf5f700010000fb93,
+]
+
+/// A table entry of a CJK collection as a character.
+@inline @overflow(wrap)
+priv fn past_bmp(c: u32) -> u32 {
+    if c < 0xe000 || c >= 0xf900 { return c }
+    let i = (c - 0xe000).to_u64() * 2
+    (word(ASTRAL, i) << 16) | word(ASTRAL, i + 1)
+}
+
+@derive(Copy, Eq)
+priv enum Collection { Unknown, Japan1, Gb1, Cns1, Korea1, Kr }
+
+priv fn collection_of(ordering: [u8]) -> Collection {
+    let key = key_of(ordering)
+    if key == k("Japan1") { return .Japan1 }
+    if key == k("GB1") { return .Gb1 }
+    if key == k("CNS1") { return .Cns1 }
+    if key == k("Korea1") { return .Korea1 }
+    if key == k("KR") { return .Kr }
+    .Unknown
+}
+
+/// The character a CID stands for in one of Adobe's collections, or 0.
+priv fn char_of_cid(c: Collection, cid: u32) -> u32 {
+    let i = cid.to_u64()
+    past_bmp(match c {
+        .Japan1 => word(JAPAN1, i)
+        .Gb1 => word(GB1, i)
+        .Cns1 => word(CNS1, i)
+        .Korea1 => word(KOREA1, i)
+        .Kr => word(KR, i)
+        .Unknown => 0
+    })
+}
+
+/// The CID of a character code in a national encoding: `t` holds first codes, last codes, then CIDs.
+@overflow(wrap)
+priv fn cid_in(t: Table, code: u32) -> u32 {
+    let n = t.len / 3
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if word(t, n + mid) < code { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < n && word(t, lo) <= code { word(t, n * 2 + lo) + code - word(t, lo) } else { 0 }
+}
+
+/// The width in thousandths of an em of a character in one of the 14 standard fonts, or 0.
+priv fn standard_width(chars: Table, widths: Table, c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = chars.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let have = word(chars, mid)
+        if have == c { return word(widths, mid) }
+        if have < c { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}

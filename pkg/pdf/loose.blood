@@ -1,0 +1,1290 @@
+/// Tables that only the places of their words show, with a few level lines at most.
+namespace fcb.pdf
+
+/// One line of a possible table: `Loose.pieces[first..end]`, from left to right.
+@derive(Copy)
+priv struct Strip { first: u32, end: u32, base: f32, size: f32, y0: f32, y1: f32, cells: u64 }
+
+/// The space between two columns, from `lo` to `hi`.
+@derive(Copy)
+priv struct Valley { lo: f32, hi: f32 }
+
+/// Words that stand together in one cell of one line.
+@derive(Copy)
+priv struct Lot { strip: u32, col: u32, cols: u32, first: u32, end: u32, piece: u32, chars: u32, digits: u32, number: bool }
+
+priv const MAX_COLUMNS: u64 = 60
+
+/// Builds a table from the pieces `ids`. `bars` are the level lines and box edges near it; `sure`
+/// says that lines or a caption already make it likely to be one. The words stay in `l.pieces`.
+@overflow(wrap)
+priv fn loose_table(l: Layout, ids: Vec<u32>, bars: Vec<Seg>, sure: bool, mut b: Budget) -> Option<Grid> {
+    if ids.len() < 4 || !spend(mut b, ids.len() * 16) { return .None }
+    let order_of = ids.clone()
+    sort_pieces(l, mut order_of)
+    let strips = cut_strips(l, mut order_of)
+    if strips.len() < 2 { return .None }
+    let x0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    for i in ids { let p = l.pieces[i.to_u64()]; x0 = f32_min(x0, p.x0); x1 = f32_max(x1, p.x1) }
+    if is_index(l, order_of, strips) { return .None }
+    let valleys = find_valleys(l, order_of, strips, x0, x1, sure, mut b)
+    let .Some(t) = cut_table(l, order_of, strips, valleys, bars, x0, x1, sure) else { return .None }
+    let edges: Vec<f32> = []
+    split_columns(l, mut t, mut edges, mut b)
+    join_staggered(l, mut t)
+    join_signs(l, mut t)
+    .Some(move t)
+}
+
+/// Builds the table that has the columns between `valleys`, from the pieces `order_of` in lines.
+@overflow(wrap)
+priv fn cut_table(l: Layout, order_of: Vec<u32>, move strips: Vec<Strip>, valleys: Vec<Valley>, bars: Vec<Seg>, x0: f32, x1: f32, sure: bool) -> Option<Grid> {
+    if valleys.len() == 0 || valleys.len() >= MAX_COLUMNS { return .None }
+    let lots: Vec<Lot> = []
+    for i in 0..strips.len() {
+        for j in strips[i].first.to_u64()..strips[i].end.to_u64() { cut_lots(l, order_of[j], i.to_u32(), valleys, mut lots) }
+    }
+    split_head(l, order_of, strips, valleys, mut lots)
+    trim(l, mut strips, mut lots, sure)
+    if strips.len() < 2 { return .None }
+    for x in lots { for c in x.col..x.col + x.cols { strips[x.strip.to_u64()].cells |= 1u64 << c.to_u64() } }
+    let cols = valleys.len().to_u32() + 1
+    let row_of = join_strips(l, strips, lots, bars, x0, x1)
+    let rows = row_of[strips.len() - 1] + 1
+    if !looks_right(l, lots, row_of, rows, cols, sure) { return .None }
+    .Some(put_together(strips, move lots, row_of, x0, x1, rows, cols))
+}
+
+/// Builds a table from columns of text whose cells hold several lines, if empty space parts its
+/// rows from side to side.
+@overflow(wrap)
+priv fn banded_table(l: Layout, ids: Vec<u32>, mut b: Budget) -> Option<Grid> {
+    if ids.len() < 6 || !spend(mut b, ids.len() * 16) { return .None }
+    let order_of = ids.clone()
+    sort_pieces(l, mut order_of)
+    let strips = cut_strips(l, mut order_of)
+    let x0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    for i in ids { let p = l.pieces[i.to_u64()]; x0 = f32_min(x0, p.x0); x1 = f32_max(x1, p.x1) }
+    let valleys = find_valleys(l, order_of, strips, x0, x1, false, mut b)
+    if valleys.len() < 2 || valleys.len() >= 20 { return .None }
+    let lots: Vec<Lot> = []
+    for i in 0..strips.len() {
+        for j in strips[i].first.to_u64()..strips[i].end.to_u64() { cut_lots(l, order_of[j], i.to_u32(), valleys, mut lots) }
+    }
+    // Dots that lead to a page number belong to an index or a table of contents in columns.
+    let led: u64 = 0
+    for i in ids { if is_leader(l, l.words[l.pieces[i.to_u64()].end.to_u64() - 1]) { led += 1 } }
+    if led >= 3 { return .None }
+    let cols = valleys.len() + 1
+    // The usual distance between two lines of a cell.
+    let last: Vec<f32> = Vec.filled(cols, -1.0)
+    let steps: Vec<f32> = []
+    for x in lots {
+        let base = strips[x.strip.to_u64()].base
+        if x.cols > 1 { return .None }
+        if last[x.col.to_u64()] >= 0.0 { steps.push(base - last[x.col.to_u64()]) }
+        last[x.col.to_u64()] = base
+    }
+    if steps.len() < 4 { return .None }
+    steps.sort_by { x, y => order(x, y) }
+    let leading = steps[steps.len() / 3]
+    let row_of: Vec<u32> = [0]
+    let row: u32 = 0
+    let bottom = strips[0].base
+    for i in 1..strips.len() {
+        if strips[i].base - bottom > 1.18 * leading && strips[i].y0 - strips[i - 1].y1 > 0.0 { row += 1 }
+        bottom = strips[i].base
+        row_of.push(row)
+    }
+    let rows = row + 1
+    if rows < 3 { return .None }
+    let n = rows.to_u64() * cols
+    let full: Vec<bool> = Vec.filled(n, false)
+    let filled: u64 = 0
+    for x in lots { let at = row_of[x.strip.to_u64()].to_u64() * cols + x.col.to_u64(); if !full[at] { full[at] = true; filled += 1 } }
+    if filled * 100 < n * 65 || lots.len() > filled * 8 { return .None }
+    // Cards side by side have titles in larger type; the cells of a table are set alike.
+    let sizes: Vec<f32> = []
+    for s in strips { sizes.push(s.size) }
+    sizes.sort_by { x, y => order(x, y) }
+    let size = sizes[sizes.len() / 2]
+    let unlike: u64 = 0
+    for s in strips { if off(s.size, size) > 0.12 * size { unlike += 1 } }
+    if unlike * 10 > strips.len() { return .None }
+    if runs_on(l, lots, row_of, cols.to_u32()) { return .None }
+    // Rows that no space parts are told by their numbers.
+    let sums = number_columns(l, lots, strips.len())
+    let sum = sums[0]
+    let more: u32 = 0
+    for i in 1..strips.len() {
+        let same = row_of[i] + more == row_of[i - 1]
+        if !same { sum = 0 } else if count_cells(sum & sums[i]) >= 2 { more += 1; sum = 0 }
+        sum |= sums[i]
+        row_of[i] += more
+    }
+    .Some(put_together(strips, move lots, row_of, x0, x1, rows + more, cols.to_u32()))
+}
+
+/// Whether dots lead to a number twice on several lines, as in a table of contents in two columns.
+@overflow(wrap)
+priv fn is_index(l: Layout, ids: Vec<u32>, strips: Vec<Strip>) -> bool {
+    let n: u64 = 0
+    for s in strips {
+        let led: u64 = 0
+        for j in s.first.to_u64()..s.end.to_u64() {
+            let p = l.pieces[ids[j].to_u64()]
+            for w in p.first.to_u64()..p.end.to_u64() { if is_leader(l, l.words[w]) { led += 1 } }
+        }
+        if led >= 2 { n += 1 }
+    }
+    n >= 3 && n * 6 >= strips.len()
+}
+
+/// Fills the cells of a table with what lies in each row and column.
+@overflow(wrap)
+priv fn put_together(strips: Vec<Strip>, move lots: Vec<Lot>, row_of: Vec<u32>, x0: f32, x1: f32, rows: u32, cols: u32) -> Grid {
+    let first = strips[0]
+    let last = strips[strips.len() - 1]
+    let t = Grid { x0, y0: first.y0, x1, y1: last.y1, rows, cols, ruled: false }
+    // The lots of a cell one after another, from the top line to the bottom one. On each line they
+    // are in order already, and the sort keeps it.
+    lots.sort_by { x, y => {
+        let rx = row_of[x.strip.to_u64()]
+        let ry = row_of[y.strip.to_u64()]
+        if rx != ry { rx.cmp(ry) } else if x.col != y.col { x.col.cmp(y.col) } else { x.strip.cmp(y.strip) }
+    } }
+    let i: u64 = 0
+    while i < lots.len() {
+        let x = lots[i]
+        let row = row_of[x.strip.to_u64()]
+        let from = t.words.len().to_u32()
+        let wide = x.cols
+        while i < lots.len() && row_of[lots[i].strip.to_u64()] == row && lots[i].col == x.col {
+            for w in lots[i].first..lots[i].end { t.words.push((w, lots[i].piece)) }
+            if lots[i].cols > wide { wide = lots[i].cols }
+            i += 1
+        }
+        t.cells.push(Cell { row, col: x.col, rows: 1, cols: wide, first: from, end: t.words.len().to_u32() })
+    }
+    t
+}
+
+priv fn sort_pieces(l: Layout, mut ids: Vec<u32>) { ids.sort_by { x, y => order(l.pieces[x.to_u64()].base, l.pieces[y.to_u64()].base) } }
+
+/// Groups pieces, sorted from top to bottom, into lines, and sorts each line from left to right.
+@overflow(wrap)
+priv fn cut_strips(l: Layout, mut ids: Vec<u32>) -> Vec<Strip> {
+    let out: Vec<Strip> = []
+    let i: u64 = 0
+    while i < ids.len() {
+        let p = l.pieces[ids[i].to_u64()]
+        let s = Strip { first: i.to_u32(), end: 0, base: p.base, size: p.size, y0: p.y0, y1: p.y1, cells: 0 }
+        let e = i
+        while e < ids.len() {
+            let q = l.pieces[ids[e].to_u64()]
+            if q.base - p.base > 0.4 * f32_max(p.size, q.size) { break }
+            s.y0 = f32_min(s.y0, q.y0)
+            s.y1 = f32_max(s.y1, q.y1)
+            s.size = f32_max(s.size, q.size)
+            e += 1
+        }
+        // Insertion sort: lines are short and mostly in order.
+        for a in i + 1..e {
+            let k = a
+            while k > i && l.pieces[ids[k].to_u64()].x0 < l.pieces[ids[k - 1].to_u64()].x0 && a - k < 200 { let t = ids[k]; ids[k] = ids[k - 1]; ids[k - 1] = t; k -= 1 }
+        }
+        s.end = e.to_u32()
+        out.push(s)
+        i = e
+    }
+    out
+}
+
+/// The strips of empty space that part the columns.
+@overflow(wrap)
+priv fn find_valleys(l: Layout, ids: Vec<u32>, strips: Vec<Strip>, x0: f32, x1: f32, sure: bool, mut b: Budget) -> Vec<Valley> {
+    let out: Vec<Valley> = []
+    let most: u64 = 0
+    let em: f32 = 0.0
+    for s in strips { most = larger(most, (s.end - s.first).to_u64()); em = f32_max(em, s.size) }
+    if most < 2 || x1 - x0 < 10.0 { return out }
+    // Lines with few pieces are titles over several columns, or the second lines of cells.
+    let least = larger(2, (most + 1) / 2)
+    let step = f32_max(1.0, (x1 - x0) / 3000.0)
+    let bins = ((x1 - x0) / step).to_u64() + 2
+    let over: Vec<u32> = Vec.filled(bins + 1, 0)
+    let used: u32 = 0
+    // The bold words of a head may start left of the numbers under them.
+    let full: u32 = 0
+    for s in strips { if (s.end - s.first).to_u64() >= least { full += 1 } }
+    let headed = full >= 4 && strips[0].end >= 3 && (strips[1].end - strips[1].first).to_u64() >= least && is_bold_head(l, ids, strips[0]) && !is_bold_head(l, ids, strips[1])
+    for s in strips {
+        if (s.end - s.first).to_u64() < least || headed && s.first == 0 { continue }
+        used += 1
+        let done: u64 = 0
+        for j in s.first.to_u64()..s.end.to_u64() {
+            let p = l.pieces[ids[j].to_u64()]
+            if sure {
+                // Between lines that announce a table, a smaller gap may part two cells.
+                let w = p.first.to_u64()
+                while w < p.end.to_u64() {
+                    let a = l.words[w].x0
+                    let e = l.words[w].x1
+                    w += 1
+                    while w < p.end.to_u64() && l.words[w].x0 - e < 0.5 * l.words[w].size { e = f32_max(e, l.words[w].x1); w += 1 }
+                    done = cover(mut over, done, (a - x0) / step, (e - x0) / step)
+                }
+            } else { done = cover(mut over, done, (p.x0 - x0) / step, (p.x1 - x0) / step) }
+        }
+    }
+    if used < (if sure { 1 } else { 2 }) || !spend(mut b, bins + ids.len() * 4) { return out }
+    let allowed = used * 8 / 100
+    let i: u64 = 0
+    while i < bins {
+        if over[i] > allowed { i += 1; continue }
+        let from = i
+        while i < bins && over[i] <= allowed { i += 1 }
+        if from == 0 || i >= bins { continue }
+        let lo = x0 + from.to_f32() * step
+        let hi = x0 + i.to_f32() * step
+        if hi - lo >= f32_max(2.5, 0.22 * em) { out.push(Valley { lo, hi }) }
+    }
+    if !sure || used >= 4 { drop_thin(l, ids, strips, mut out) }
+    out
+}
+
+/// Whether a line is bold throughout and holds no number.
+@overflow(wrap)
+priv fn is_bold_head(l: Layout, ids: Vec<u32>, s: Strip) -> bool {
+    for j in s.first..s.end {
+        let p = l.pieces[ids[j.to_u64()].to_u64()]
+        for w in l.words[p.first.to_u64()..p.end.to_u64()] {
+            if w.style & BOLD == 0 { return false }
+            for c in l.letters[w.first.to_u64()..w.end.to_u64()] { if is_number(c) { return false } }
+        }
+    }
+    true
+}
+
+/// Notes that a line covers the bins from `a` to `e`, once each.
+@overflow(wrap)
+priv fn cover(mut over: Vec<u32>, done: u64, a: f32, e: f32) -> u64 {
+    let i = larger(done, f32_max(a, 0.0).to_u64())
+    let n = lesser(over.len(), f32_max(e, 0.0).to_u64() + 1)
+    while i < n { over[i] += 1; i += 1 }
+    larger(done, n)
+}
+
+/// Takes back a column that hardly any line has something in.
+@overflow(wrap)
+priv fn drop_thin(l: Layout, ids: Vec<u32>, strips: Vec<Strip>, mut v: Vec<Valley>) {
+    while v.len() > 0 {
+        let n = v.len() + 1
+        let count: Vec<u32> = Vec.filled(n, 0)
+        for s in strips {
+            let last = n
+            for j in s.first.to_u64()..s.end.to_u64() {
+                let p = l.pieces[ids[j].to_u64()]
+                let c = column_at(v, (p.x0 + p.x1) / 2.0)
+                if c != last { count[c] += 1; last = c }
+            }
+        }
+        let worst = n
+        for c in 0..n { if count[c] < 2 && (worst == n || count[c] < count[worst]) { worst = c } }
+        if worst == n || strips.len() < 4 { return }
+        // It joins the neighbour that is nearer.
+        let left = if worst > 0 { v[worst - 1].hi - v[worst - 1].lo } else { 1.0e9 }
+        let right = if worst < v.len() { v[worst].hi - v[worst].lo } else { 1.0e9 }
+        let at = if left <= right { worst - 1 } else { worst }
+        let kept: Vec<Valley> = []
+        for i in 0..v.len() { if i != at { kept.push(v[i]) } }
+        v = move kept
+    }
+}
+
+@inline
+priv fn column_at(v: Vec<Valley>, x: f32) -> u64 {
+    let c: u64 = 0
+    while c < v.len() && x > (v[c].lo + v[c].hi) / 2.0 { c += 1 }
+    c
+}
+
+/// Cuts a piece at the columns its words keep to; one that runs across them stays whole.
+@overflow(wrap)
+priv fn cut_lots(l: Layout, id: u32, strip: u32, v: Vec<Valley>, mut out: Vec<Lot>) {
+    let p = l.pieces[id.to_u64()]
+    let from = p.first.to_u64()
+    let end = p.end.to_u64()
+    let w = from
+    let start = from
+    while w < end {
+        let e = w + 1
+        while e < end && l.words[e].glued { e += 1 }
+        let cut_here = e >= end
+        if !cut_here {
+            // The gap after this word lies over a valley when neither neighbour reaches into its middle.
+            let a = l.words[e - 1].x1
+            let z = l.words[e].x0
+            for s in v { let m = (s.lo + s.hi) / 2.0; if a <= m + 0.5 && z >= m - 0.5 && (z - a > 0.45 * p.size || a <= s.lo + 1.5 && z >= s.hi - 1.5) { cut_here = true; break } }
+        }
+        if cut_here {
+            let x0 = l.words[start].x0
+            let x1 = l.words[e - 1].x1
+            let col = column_at(v, x0 + 0.5)
+            let last = column_at(v, x1 - 0.5)
+            // Reaching a little over the edge of its column does not make it wider.
+            if last > col {
+                let c = column_at(v, (x0 + x1) / 2.0)
+                while col < c && f32_min(x1, v[col].lo) - x0 < 0.25 * (x1 - x0) && v[col].lo - x0 < 1.0 * p.size { col += 1 }
+                while last > c && x1 - f32_max(x0, v[last - 1].hi) < 0.25 * (x1 - x0) && x1 - v[last - 1].hi < 1.0 * p.size { last -= 1 }
+            }
+            let chars: u32 = 0
+            let digits: u32 = 0
+            let letters: u32 = 0
+            let tail: u32 = 0
+            for k in start..e {
+                chars += l.words[k].end - l.words[k].first
+                for j in l.words[k].first.to_u64()..l.words[k].end.to_u64() {
+                    let c = l.letters[j]
+                    if is_number(c) { digits += 1 } else if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= 0xc0 && !(c >= 0x2000 && c < 0x2c00) { letters += 1 }
+                    tail = c
+                }
+            }
+            // Brackets, points and signs belong to the number they stand with, but not in "1." or "2)".
+            let number = digits > 0 && letters == 0 && tail != '.' && (tail != ')' || l.letters[l.words[start].first.to_u64()] == '(')
+            out.push(Lot { strip, col: col.to_u32(), cols: (last - col + 1).to_u32(), first: start.to_u32(), end: e.to_u32(), piece: id, chars, digits, number })
+            start = e
+        }
+        w = e
+    }
+}
+
+/// Cuts a bold line above plain ones into the heads of the columns, though its words stand close together.
+@overflow(wrap)
+priv fn split_head(l: Layout, ids: Vec<u32>, strips: Vec<Strip>, v: Vec<Valley>, mut lots: Vec<Lot>) {
+    if strips.len() > 1 && part_head(l, ids, strips, v, mut lots) { return }
+    if strips.len() < 2 || strips[0].end != 1 || lots.len() == 0 || lots[0].strip != 0 || lots.len() > 1 && lots[1].strip == 0 { return }
+    let p = l.pieces[ids[0].to_u64()]
+    let q = l.pieces[ids[1].to_u64()]
+    if l.words[p.first.to_u64()].style & BOLD == 0 || l.words[q.first.to_u64()].style & BOLD != 0 { return }
+    let from = p.first.to_u64()
+    let end = p.end.to_u64()
+    if end - from < v.len() + 1 || end - from > (v.len() + 1) * 3 { return }
+    let cuts: Vec<u64> = []
+    let w = from + 1
+    for s in v {
+        // The widest gap between words that touches the space between the columns.
+        let best: f32 = 0.0
+        let at: u64 = 0
+        for k in w..end {
+            let a = l.words[k - 1].x1
+            let z = l.words[k].x0
+            if l.words[k].glued || a >= s.hi || z <= s.lo { continue }
+            if z - a > best * 1.05 { best = z - a; at = k }
+        }
+        if at == 0 { return }
+        cuts.push(at)
+        w = at + 1
+    }
+    cuts.push(end)
+    let rest = std.mem.take(mut lots)
+    let start = from
+    for c in 0..cuts.len() {
+        let chars: u32 = 0
+        for k in start..cuts[c] { chars += l.words[k].end - l.words[k].first }
+        lots.push(Lot { strip: 0, col: c.to_u32(), cols: 1, first: start.to_u32(), end: cuts[c].to_u32(), piece: ids[0], chars, digits: 0, number: false })
+        start = cuts[c]
+    }
+    for i in 1..rest.len() { lots.push(rest[i]) }
+}
+
+/// The same where clear gaps part the words of the head into as many groups as there are columns, though
+/// a group may stand left of the numbers under it.
+@overflow(wrap)
+priv fn part_head(l: Layout, ids: Vec<u32>, strips: Vec<Strip>, v: Vec<Valley>, mut lots: Vec<Lot>) -> bool {
+    let n: u64 = 0
+    for x in lots { if x.strip != 0 { break }; n += 1 }
+    if v.len() < 2 || strips[0].end.to_u64() > v.len() + 1 { return false }
+    if !is_bold_head(l, ids, strips[0]) || is_bold_head(l, ids, strips[1]) { return false }
+    // The words from `first` to `end`, and their piece.
+    let groups: Vec<(u32, u32, u32)> = []
+    let last: f32 = 0.0
+    for i in strips[0].first..strips[0].end {
+        let id = ids[i.to_u64()]
+        let p = l.pieces[id.to_u64()]
+        for k in p.first..p.end {
+            let w = l.words[k.to_u64()]
+            if k == p.first || w.x0 - last > 0.6 * w.size { groups.push((k, k + 1, id)) } else { let g = groups.len() - 1; groups[g].1 = k + 1 }
+            last = w.x1
+        }
+    }
+    if groups.len() != v.len() + 1 { return false }
+    for g in 0..groups.len() {
+        if g > 0 && l.words[groups[g].0.to_u64()].x0 < v[g - 1].lo - 1.0 || g < v.len() && l.words[groups[g].1.to_u64() - 1].x1 > v[g].hi + 1.0 { return false }
+    }
+    let rest = std.mem.take(mut lots)
+    for g in 0..groups.len() {
+        let chars: u32 = 0
+        for k in groups[g].0..groups[g].1 { chars += l.words[k.to_u64()].end - l.words[k.to_u64()].first }
+        lots.push(Lot { strip: 0, col: g.to_u32(), cols: 1, first: groups[g].0, end: groups[g].1, piece: groups[g].2, chars, digits: 0, number: false })
+    }
+    for i in n..rest.len() { lots.push(rest[i]) }
+    true
+}
+
+priv fn count_cells(x: u64) -> u32 {
+    let n: u32 = 0
+    let v = x
+    while v != 0 { v = v & (v - 1); n += 1 }
+    n
+}
+
+/// Which row each line belongs to: a cell may hold several lines.
+@overflow(wrap)
+priv fn join_strips(l: Layout, strips: Vec<Strip>, lots: Vec<Lot>, bars: Vec<Seg>, x0: f32, x1: f32) -> Vec<u32> {
+    let n = strips.len()
+    let parted: Vec<bool> = Vec.filled(n, false)
+    let bands: u64 = 1
+    // Lines drawn under one column only part the rows as well when there are several of them.
+    let least = 0.4 * (x1 - x0)
+    let bars_in: Vec<Seg> = []
+    for s in bars { if s.at > strips[0].base && s.at < strips[n - 1].base && s.lo > x0 - 9.0 && s.hi < x1 + 9.0 && s.hi - s.lo > 0.15 * (x1 - x0) && bars_in.len() < 200 { bars_in.push(s) } }
+    for s in bars_in {
+        let same: u64 = 0
+        for o in bars_in { if off(o.lo, s.lo) < 2.0 && off(o.hi, s.hi) < 2.0 { same += 1 } }
+        if same >= 3 { least = f32_min(least, 0.9 * (s.hi - s.lo)) }
+    }
+    let gaps: Vec<f32> = []
+    for i in 1..n {
+        let lo = strips[i - 1].base - 0.3 * strips[i - 1].size
+        let hi = strips[i].base - 0.3 * strips[i].size
+        for s in bars { if s.at > lo && s.at < hi && f32_min(s.hi, x1) - f32_max(s.lo, x0) > least { parted[i] = true; break } }
+        if parted[i] { bands += 1 } else { gaps.push(strips[i].base - strips[i - 1].base) }
+    }
+    // The words each line starts with tell a new row from a line that goes on.
+    let out: Vec<u32> = [0]
+    let row: u32 = 0
+    let all_ruled = bands >= 4 && bands * 3 >= n
+    let tight: f32 = 1.0e9
+    for g in gaps { tight = f32_min(tight, g) }
+    let wide_gaps: u64 = 0
+    for g in gaps { if g > 1.22 * tight { wide_gaps += 1 } }
+    // With two distances between lines, the smaller one is the distance within a cell.
+    let partial: u64 = 0
+    let close: u64 = 0
+    for i in 1..n {
+        if parted[i] || strips[i].base - strips[i - 1].base > 1.22 * tight { continue }
+        close += 1
+        if count_cells(strips[i].cells) < count_cells(strips[i - 1].cells) || strips[i].cells & 1 == 0 { partial += 1 }
+    }
+    let two_gaps = wide_gaps >= 1 && close >= 1 && partial * 2 >= close && (wide_gaps * 4 >= gaps.len() || bands > 1)
+    let by_bands = bands >= 3 && are_bands(strips, lots, parted)
+    let mask = strips[0].cells
+    // The columns with numbers, of each line and of the row so far.
+    let sums = number_columns(l, lots, n)
+    let sum = sums[0]
+    let formulas = formula_lines(l, lots, n)
+    for i in 1..n {
+        let s = strips[i]
+        let gap = s.base - strips[i - 1].base
+        let size = f32_max(s.size, strips[i - 1].size)
+        let joins = false
+        if !parted[i] && count_cells(sum & sums[i]) < 2 {
+            let near = gap <= 1.22 * tight && gap < 1.7 * size
+            if by_bands { joins = true }
+            else if all_ruled { joins = near }
+            else if near {
+                let extra = s.cells & (0 - 1 - mask)
+                if two_gaps { joins = true }
+                // Without its first cell and with nothing new, it goes on with the row above.
+                else if s.cells & 1 == 0 && mask & 1 != 0 && extra == 0 && count_cells(s.cells) * 2 <= count_cells(mask) && count_cells(mask) >= 2 && !has_numbers(lots, i.to_u32()) { joins = true }
+                else if starts_small(l, lots, i.to_u32()) && extra == 0 && count_cells(s.cells) < count_cells(mask) { joins = true }
+            }
+        }
+        // In a formula the lines of a matrix stand around the one with the other signs.
+        if joins { mask |= s.cells; sum = if formulas[i] { sums[i] } else { sum | sums[i] } } else { row += 1; mask = s.cells; sum = sums[i] }
+        out.push(row)
+    }
+    out
+}
+
+/// Whether each band between two lines is one row: its first cell stands at the top, and running text beside it.
+@overflow(wrap)
+priv fn are_bands(strips: Vec<Strip>, lots: Vec<Lot>, parted: Vec<bool>) -> bool {
+    let more: u64 = 0
+    for i in 0..strips.len() { if (i == 0 || parted[i]) != (strips[i].cells & 1 != 0) { return false }; if i > 0 && !parted[i] { more += 1 } }
+    let long: u64 = 0
+    for x in lots { if x.col > 0 && x.chars >= 25 { long += 1 } }
+    more > 0 && long * 2 > more
+}
+
+/// Joins rows that stand so close that they must be one, as when a cell with two lines is beside a
+/// cell with one.
+@overflow(wrap)
+priv fn join_staggered(l: Layout, mut t: Grid) {
+    let n = t.rows.to_u64()
+    let tops: Vec<f32> = Vec.filled(n, 1.0e9)
+    let ends: Vec<f32> = Vec.filled(n, -1.0e9)
+    let sizes: Vec<f32> = Vec.filled(n, 0.0)
+    let masks: Vec<u64> = Vec.filled(n, 0)
+    // The columns with numbers.
+    let sums: Vec<u64> = Vec.filled(n, 0)
+    for c in t.cells {
+        let r = c.row.to_u64()
+        if c.rows > 1 || r >= n { return }
+        let digits: u32 = 0
+        let all: u32 = 0
+        for i in c.first..c.end {
+            let w = l.words[t.words[i.to_u64()].0.to_u64()]
+            tops[r] = f32_min(tops[r], w.base)
+            ends[r] = f32_max(ends[r], w.base)
+            sizes[r] = f32_max(sizes[r], w.size)
+            for j in w.first.to_u64()..w.end.to_u64() { all += 1; if is_number(l.letters[j]) { digits += 1 } }
+        }
+        if digits * 2 >= all && digits > 0 { sums[r] |= 1u64 << (c.col & 63).to_u64() }
+        masks[r] |= 1u64 << (c.col & 63).to_u64()
+    }
+    let row_of: Vec<u32> = [0]
+    let row: u32 = 0
+    // The columns with numbers in the row so far: a name between two rows of numbers makes them no single one.
+    let sum = sums[0]
+    for r in 1..n {
+        if !(tops[r] - ends[r - 1] < 0.8 * f32_min(sizes[r], sizes[r - 1]) && masks[r] & masks[r - 1] == 0) || count_cells(sums[r] & sum) >= 2 { row += 1; sum = 0 }
+        sum |= sums[r]
+        row_of.push(row)
+    }
+    if row + 1 == t.rows { return }
+    let old = std.mem.take(mut t.cells)
+    let words = std.mem.take(mut t.words)
+    old.sort_by { x, y => {
+        let rx = row_of[x.row.to_u64()]
+        let ry = row_of[y.row.to_u64()]
+        if rx != ry { rx.cmp(ry) } else if x.col != y.col { x.col.cmp(y.col) } else { x.row.cmp(y.row) }
+    } }
+    t.rows = row + 1
+    for c in old {
+        let first = t.words.len().to_u32()
+        for i in c.first..c.end { t.words.push(words[i.to_u64()]) }
+        let to = row_of[c.row.to_u64()]
+        let last = t.cells.len()
+        if last > 0 && t.cells[last - 1].row == to && t.cells[last - 1].col == c.col { t.cells[last - 1].end = t.words.len().to_u32(); t.cells[last - 1].cols = if c.cols > t.cells[last - 1].cols { c.cols } else { t.cells[last - 1].cols } }
+        else { t.cells.push(Cell { row: to, col: c.col, rows: 1, cols: c.cols, first, end: t.words.len().to_u32() }) }
+    }
+}
+
+/// The columns in which each of `n` lines has numbers. Lines with numbers in the same two columns
+/// belong to different rows.
+@overflow(wrap)
+priv fn number_columns(l: Layout, lots: Vec<Lot>, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(n, 0)
+    for x in lots {
+        if x.strip.to_u64() >= n { continue }
+        let c = l.letters[l.words[x.first.to_u64()].first.to_u64()]
+        // A dash stands for no number.
+        if x.digits * 2 < x.chars && !x.number && !(x.chars == 1 && (c == '-' || c >= 0x2012 && c <= 0x2015)) { continue }
+        if !is_small(c) && !is_capital(c) { out[x.strip.to_u64()] |= 1u64 << (x.col & 63).to_u64() }
+    }
+    out
+}
+
+/// Which of `n` lines hold an equals sign or a bracket on its own.
+@overflow(wrap)
+priv fn formula_lines(l: Layout, lots: Vec<Lot>, n: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(n, false)
+    for x in lots {
+        if x.strip.to_u64() >= n { continue }
+        for i in x.first.to_u64()..x.end.to_u64() {
+            let w = l.words[i]
+            let c = l.letters[w.first.to_u64()]
+            if w.end == w.first + 1 && (c == '=' || c == '[' || c == ']' || c == '(' || c == ')' || c >= 0x239b && c <= 0x23b1) { out[x.strip.to_u64()] = true }
+        }
+    }
+    out
+}
+
+priv fn has_numbers(lots: Vec<Lot>, strip: u32) -> bool {
+    for x in lots { if x.strip == strip && x.digits * 2 > x.chars { return true } }
+    false
+}
+
+/// Whether a number stands beside another one on its line, which the number of a formula does not.
+@overflow(wrap)
+priv fn has_brother(lots: Vec<Lot>, i: u64) -> bool {
+    i > 0 && lots[i - 1].strip == lots[i].strip && lots[i - 1].number || i + 1 < lots.len() && lots[i + 1].strip == lots[i].strip && lots[i + 1].number
+}
+
+/// Whether every cell of a line starts with a small letter.
+priv fn starts_small(l: Layout, lots: Vec<Lot>, strip: u32) -> bool {
+    let any = false
+    for x in lots {
+        if x.strip != strip { continue }
+        any = true
+        let c = l.letters[l.words[x.first.to_u64()].first.to_u64()]
+        if !is_small(c) && c != '(' { return false }
+    }
+    any
+}
+
+/// Whether lines cut into cells this way make a table, and not columns of text or loose labels.
+@overflow(wrap)
+priv fn looks_right(l: Layout, lots: Vec<Lot>, row_of: Vec<u32>, rows: u32, cols: u32, sure: bool) -> bool {
+    if rows < 2 || cols < 2 { return false }
+    let n = rows.to_u64() * cols.to_u64()
+    if n > 60_000 { return false }
+    let full: Vec<bool> = Vec.filled(n, false)
+    let numbers: u64 = 0
+    let long: u64 = 0
+    let across: u64 = 0
+    let last_numbers: u64 = 0
+    let last_all: u64 = 0
+    for i in 0..lots.len() {
+        let x = lots[i]
+        full[row_of[x.strip.to_u64()].to_u64() * cols.to_u64() + x.col.to_u64()] = true
+        let counts = x.digits * 2 >= x.chars || x.number && has_brother(lots, i)
+        if counts { numbers += 1 }
+        if x.chars > 60 { long += 1 }
+        if x.cols > 1 { across += 1 }
+        if x.col > 0 { last_all += 1; if counts { last_numbers += 1 } }
+    }
+    let filled: u64 = 0
+    for f in full { if f { filled += 1 } }
+    if across * 3 > lots.len() || is_prose(l, lots, cols) || is_wrapped(l, lots, row_of, cols) || runs_on(l, lots, row_of, cols) { return false }
+    if is_axis(l, lots, row_of, rows, filled * 4 < n * 3) || cols == 2 && (are_marks(l, lots) || is_contents(l, lots)) { return false }
+    if sure { return filled * 100 >= n * 35 && long * 3 <= lots.len() * 2 }
+    if long * 6 > lots.len() || filled * 100 < n * 55 { return false }
+    if cols >= 3 { return rows >= 3 && (numbers * 4 >= lots.len() || rows >= 4 && filled * 100 >= n * 70) }
+    rows >= 3 && last_numbers * 10 >= last_all * 6 || are_pairs(l, lots, row_of, rows)
+}
+
+/// Whether two columns of short texts that start at the same place on every line belong together line by line.
+@overflow(wrap)
+priv fn are_pairs(l: Layout, lots: Vec<Lot>, row_of: Vec<u32>, rows: u32) -> bool {
+    if rows < 5 || rows.to_u64() != row_of.len() { return false }
+    let starts: [Vec<f32>; 2] = [[], []]
+    let right: f32 = -1.0e9
+    let gap: f32 = 1.0e9
+    let size: f32 = 0.0
+    let last = lots[0]
+    for i in 0..lots.len() {
+        let x = lots[i]
+        if x.cols > 1 || x.chars > (if x.col == 0 { 32 } else { 60 }) { return false }
+        let w = l.words[x.first.to_u64()]
+        size = f32_max(size, w.size)
+        starts[x.col.to_u64()].push(w.x0)
+        if x.col == 0 { right = f32_max(right, l.words[x.end.to_u64() - 1].x1) }
+        // Sentences belong to columns of text.
+        let c = l.letters[l.words[x.end.to_u64() - 1].end.to_u64() - 1]
+        if c == ',' || c == '-' || c == ';' { return false }
+        if i > 0 && last.strip == x.strip { gap = f32_min(gap, w.x0 - l.words[last.end.to_u64() - 1].x1) }
+        last = x
+    }
+    for v in mut starts {
+        if v.len() * 10 < rows.to_u64() * 9 { return false }
+        v.sort_by { x, y => order(x, y) }
+        let usual = v[v.len() / 2]
+        let same: u64 = 0
+        for x in v { if off(x, usual) < 2.0 { same += 1 } }
+        if same * 10 < v.len() * 9 { return false }
+    }
+    gap > 0.8 * size
+}
+
+/// Whether the pieces of a region stand in at least three columns on nearly every line, one line to a
+/// row, so that no reader would take the columns one by one.
+@overflow(wrap)
+priv fn regular_table(l: Layout, ids: Vec<u32>, mut b: Budget) -> Option<Grid> {
+    if ids.len() < 12 || !spend(mut b, ids.len() * 16) { return .None }
+    let order_of = ids.clone()
+    sort_pieces(l, mut order_of)
+    let all = cut_strips(l, mut order_of)
+    // A title above it and a note below it are not part of it.
+    let from: u64 = 0
+    let to = all.len()
+    while from < to && from < 4 && all[from].end - all[from].first < 3 { from += 1 }
+    while to > from && all.len() - to < 4 && all[to - 1].end - all[to - 1].first < 3 { to -= 1 }
+    let strips: Vec<Strip> = all[from..to].to_vec()
+    if strips.len() < 4 || is_index(l, order_of, strips) { return .None }
+    let x0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    for s in strips {
+        for i in s.first..s.end {
+            let p = l.pieces[order_of[i.to_u64()].to_u64()]
+            // Only names at the start of a line may be long.
+            if p.chars > (if i <= s.first + 1 && s.end - s.first > 3 { 90 } else { 45 }) { return .None }
+            x0 = f32_min(x0, p.x0)
+            x1 = f32_max(x1, p.x1)
+        }
+    }
+    let valleys = find_valleys(l, order_of, strips, x0, x1, false, mut b)
+    if valleys.len() < 2 || valleys.len() >= MAX_COLUMNS { return .None }
+    let lots: Vec<Lot> = []
+    for i in 0..strips.len() { for j in strips[i].first.to_u64()..strips[i].end.to_u64() { cut_lots(l, order_of[j], i.to_u32(), valleys, mut lots) } }
+    let cols = valleys.len() + 1
+    let numbers: u64 = 0
+    for x in lots { if x.cols > 1 { return .None }; strips[x.strip.to_u64()].cells |= 1u64 << x.col.to_u64(); if x.digits * 2 >= x.chars || starts_with_number(l, x) { numbers += 1 } }
+    let full: u64 = 0
+    let filled: u64 = 0
+    for s in strips { let n = count_cells(s.cells).to_u64(); filled += n; if n * 10 >= cols * 8 { full += 1 } }
+    if full * 10 < strips.len() * 8 || filled * 10 < strips.len() * cols * 8 || numbers * 3 < lots.len() { return .None }
+    let row_of: Vec<u32> = Vec.from_fn(strips.len()) { i => i.to_u32() }
+    if runs_on(l, lots, row_of, cols.to_u32()) { return .None }
+    let t = put_together(strips, move lots, row_of, x0, x1, strips.len().to_u32(), cols.to_u32())
+    let edges: Vec<f32> = []
+    split_columns(l, mut t, mut edges, mut b)
+    join_staggered(l, mut t)
+    .Some(move t)
+}
+
+/// Whether the first word of a cell is a number, as a code before a name is.
+@overflow(wrap)
+priv fn starts_with_number(l: Layout, x: Lot) -> bool {
+    let w = l.words[x.first.to_u64()]
+    for c in l.letters[w.first.to_u64()..w.end.to_u64()] { if !is_number(c) { return false } }
+    w.end > w.first
+}
+
+/// Whether two of the columns hold running text: line after line that reaches their right edge.
+@overflow(wrap)
+priv fn is_prose(l: Layout, lots: Vec<Lot>, cols: u32) -> bool {
+    let found: u64 = 0
+    for c in 0..cols {
+        let ends: Vec<f32> = []
+        let n: u64 = 0
+        for x in lots {
+            if x.col != c || x.cols > 1 { continue }
+            n += 1
+            if x.chars >= 25 { ends.push(l.words[x.end.to_u64() - 1].x1) }
+        }
+        if ends.len() < 6 || ends.len() * 10 < n * 7 { continue }
+        ends.sort_by { x, y => order(x, y) }
+        let edge = ends[ends.len() * 3 / 4]
+        let full: u64 = 0
+        for e in ends { if off(e, edge) < 3.0 { full += 1 } }
+        if full * 10 >= ends.len() * 7 { found += 1 }
+    }
+    found >= 2
+}
+
+/// Whether lines are broken where the column ends in two of the columns, so that each is a text of its own.
+@overflow(wrap)
+priv fn is_wrapped(l: Layout, lots: Vec<Lot>, row_of: Vec<u32>, cols: u32) -> bool {
+    let found: u64 = 0
+    for c in 0..cols {
+        let edge: f32 = -1.0e9
+        for x in lots { if x.col == c && x.cols == 1 { edge = f32_max(edge, l.words[x.end.to_u64() - 1].x1) } }
+        let n: u64 = 0
+        let rows: u64 = 0
+        let full: u64 = 0
+        let last: Option<Lot> = .None
+        for x in lots {
+            if x.col != c || x.cols > 1 { continue }
+            n += 1
+            let row = row_of[x.strip.to_u64()]
+            if last is .Some(p) { if row_of[p.strip.to_u64()] != row { rows += 1 } }
+            if last is .Some(p) {
+                let a = l.words[p.end.to_u64() - 1]
+                let w = l.words[x.first.to_u64()]
+                if p.chars >= 25 && p.digits * 4 < p.chars && a.x1 + 0.25 * a.size + w.x1 - w.x0 > edge { full += 1 }
+            }
+            last = .Some(x)
+        }
+        // Cells with several lines each are no such text.
+        if full >= 6 && full * 2 >= n && rows * 10 >= n * 6 { found += 1 }
+    }
+    found >= 2
+}
+
+/// Whether sentences go on from row to row in two of the columns, as they do in columns of text.
+@overflow(wrap)
+priv fn runs_on(l: Layout, lots: Vec<Lot>, row_of: Vec<u32>, cols: u32) -> bool {
+    let found: u64 = 0
+    for c in 0..cols {
+        let n: u64 = 0
+        let cont: u64 = 0
+        let last: Option<Lot> = .None
+        for x in lots {
+            if x.col != c || x.cols > 1 { continue }
+            n += 1
+            if last is .Some(p) {
+                let a = l.words[p.end.to_u64() - 1]
+                let w = l.words[x.first.to_u64()]
+                if row_of[p.strip.to_u64()] != row_of[x.strip.to_u64()] && p.chars >= 12 && a.end > a.first && w.end > w.first && is_small(l.letters[w.first.to_u64()]) && !ends_sentence(l.letters[a.end.to_u64() - 1]) { cont += 1 }
+            }
+            last = .Some(x)
+        }
+        if cont >= 5 && cont * 10 >= n * 4 { found += 1 }
+    }
+    found >= 2
+}
+
+/// Takes lines off the top and the bottom that are a title, a note or a paragraph.
+@overflow(wrap)
+priv fn trim(l: Layout, mut strips: Vec<Strip>, mut lots: Vec<Lot>, sure: bool) {
+    let from: u64 = 0
+    let n = strips.len()
+    let a: u64 = 0
+    // What says `Table 1` stands above the table, and so does all before it.
+    let k: u64 = 0
+    while k < lots.len() && lots[k].strip < 3 && n > 4 {
+        let s = lots[k].strip
+        if names_table(l, l.pieces[lots[k].piece.to_u64()]) { while k < lots.len() && lots[k].strip == s { k += 1 }; a = k; from = s.to_u64() + 1; continue }
+        k += 1
+    }
+    while from + 2 < n {
+        let e = a
+        while e < lots.len() && lots[e].strip.to_u64() == from { e += 1 }
+        let gap = strips[from + 1].base - strips[from].base
+        // An item of a list above the table: its number, and text that keeps to no column.
+        if e == a + 2 && lots[a + 1].chars > 24 && is_mark_lot(l, lots[a]) && strips.len() - from > 4 { a = e; from += 1; continue }
+        if e != a + 1 || sure && lots[a].chars <= 60 && gap < 2.2 * strips[from].size { break }
+        a = e
+        from += 1
+    }
+    let to = n
+    let z = lots.len()
+    while to > from + 2 {
+        let s = z
+        while s > a && lots[s - 1].strip.to_u64() == to - 1 { s -= 1 }
+        let gap = strips[to - 1].base - strips[to - 2].base
+        if s + 1 != z || lots[s].cols == 1 && lots[s].chars <= 40 && gap < 1.8 * strips[to - 1].size { break }
+        z = s
+        to -= 1
+    }
+    if from == 0 && to == n { return }
+    let kept: Vec<Lot> = []
+    for i in a..z { kept.push(Lot { strip: lots[i].strip - from.to_u32(), ..lots[i] }) }
+    lots = move kept
+    let rest: Vec<Strip> = []
+    for i in from..to { rest.push(strips[i]) }
+    strips = move rest
+}
+
+/// The number a lot is, if it is nothing else.
+@overflow(wrap)
+priv fn value_of(l: Layout, x: Lot) -> Option<f32> {
+    if x.first + 1 != x.end && x.chars > 8 { return .None }
+    let v: f32 = 0.0
+    let any = false
+    for w in x.first.to_u64()..x.end.to_u64() {
+        for j in l.words[w].first.to_u64()..l.words[w].end.to_u64() {
+            let c = l.letters[j]
+            if is_number(c) { v = v * 10.0 + (c - '0').to_f32(); any = true }
+            else if c != ',' && c != '.' && c != '%' && c != '$' && c != ' ' { return .None }
+        }
+    }
+    if any { .Some(v) } else { .None }
+}
+
+/// Whether a column is the scale of a chart: numbers that fall by the same step from line to line.
+@overflow(wrap)
+priv fn is_axis(l: Layout, lots: Vec<Lot>, row_of: Vec<u32>, rows: u32, sparse: bool) -> bool {
+    let _ = row_of
+    if !sparse || rows < 3 { return false }
+    let last_col: u32 = 0
+    for x in lots { if x.col > last_col { last_col = x.col } }
+    for side in 0..2 {
+        let col = if side == 0 { 0 } else { last_col }
+        let before: f32 = -1.0
+        let step: f32 = 0.0
+        let steps: u64 = 0
+        let broken = for x in lots {
+            if x.col != col { continue }
+            let v = value_of(l, x) ?? -1.0
+            if v < 0.0 { break true }
+            if before >= 0.0 {
+                let d = before - v
+                if d <= 0.0 || steps > 0 && off(d, step) > 0.01 * step { break true }
+                step = d
+                steps += 1
+            }
+            before = v
+        } else { false }
+        if !broken && steps >= 2 && step != 1.0 { return true }
+    }
+    false
+}
+
+/// Whether the second column holds page numbers: whole numbers that never fall, after a few in Roman ones.
+@overflow(wrap)
+priv fn is_contents(l: Layout, lots: Vec<Lot>) -> bool {
+    let last: f32 = 0.0
+    let n: u64 = 0
+    for x in lots {
+        if x.col == 0 { if x.digits * 2 > x.chars { return false }; continue }
+        if x.first + 1 != x.end || x.chars > 5 { return false }
+        let w = l.words[x.first.to_u64()]
+        let roman = true
+        let v: f32 = 0.0
+        for j in w.first.to_u64()..w.end.to_u64() {
+            let c = l.letters[j]
+            if is_number(c) { v = v * 10.0 + (c - '0').to_f32(); roman = false }
+            else if c != 'i' && c != 'v' && c != 'x' && c != 'l' { return false }
+        }
+        n += 1
+        if roman { if last > 0.0 { return false }; continue }
+        if v < last { return false }
+        last = v
+    }
+    n >= 3
+}
+
+/// Whether a cell holds nothing but a bullet or the number of an item.
+@overflow(wrap)
+priv fn is_mark_lot(l: Layout, x: Lot) -> bool {
+    let a = l.words[x.first.to_u64()].first.to_u64()
+    let e = l.words[x.end.to_u64() - 1].end.to_u64()
+    e == a + 1 && (is_bullet(l.letters[a]) || l.letters[a] == '-' || l.letters[a] == 0x2013) || e > a && is_numbering(l.letters, a, e)
+}
+
+/// Whether the first column holds only bullets or item numbers.
+@overflow(wrap)
+priv fn are_marks(l: Layout, lots: Vec<Lot>) -> bool {
+    let n: u64 = 0
+    let marks: u64 = 0
+    for x in lots {
+        if x.col != 0 { continue }
+        n += 1
+        if is_mark_lot(l, x) { marks += 1 }
+    }
+    marks * 3 >= n * 2
+}
+
+/// Whether numbers stand on the lines, as they do on the grid of a chart but never in a table.
+@overflow(wrap)
+priv fn is_struck(l: Layout, ids: Vec<u32>, set: Vec<Seg>, from: u64, to: u64) -> bool {
+    let hit: u64 = 0
+    for i in ids {
+        let p = l.pieces[i.to_u64()]
+        for k in from..to + 1 { if off(set[k].at, p.base - 0.35 * p.size) < 0.2 * p.size { hit += 1; break } }
+    }
+    hit * 12 > ids.len()
+}
+
+/// Whether two lines are only the top and the bottom of a frame.
+@overflow(wrap)
+priv fn is_frame(lines: Lines, a: Seg, z: Seg) -> bool {
+    for r in lines.boxes { if off(r.y0, a.at) < 2.0 && off(r.y1, z.at) < 2.0 && off(r.x0, a.lo) < 5.0 { return true } }
+    let left = false
+    let right = false
+    for u in lines.upright {
+        if u.lo > a.at + 5.0 || u.hi < z.at - 5.0 { continue }
+        if off(u.at, a.lo) < 8.0 { left = true }
+        if off(u.at, a.hi) < 8.0 { right = true }
+    }
+    left && right
+}
+
+/// Tables among the lines of a page once these are in reading order, with nothing drawn around them.
+@overflow(wrap)
+priv fn find_open(mut l: Layout, mut s: Sheet, lines: Lines, mut b: Budget) {
+    let bars = bars_of(lines)
+    if bars.len() > 5000 { bars.clear() }
+    let rows: Vec<Row> = []
+    let i: u64 = 0
+    let n = s.rows.len()
+    while i < n {
+        let r = s.rows[i]
+        if r.end - r.first < 2 || s.drawn.contains(r.flow) { rows.push(r); i += 1; continue }
+        // Lines with several pieces, and up to two others between them.
+        let e = i + 1
+        let last = i
+        while e < n && s.rows[e].flow == r.flow && e - last <= 3 {
+            let p = s.items[s.order[s.rows[e - 1].first.to_u64()].to_u64()]
+            let q = s.items[s.order[s.rows[e].first.to_u64()].to_u64()]
+            if q.kind != PIECE || q.base - p.base > 3.0 * f32_max(p.size, q.size) || q.base <= p.base { break }
+            if s.rows[e].end - s.rows[e].first >= 2 { last = e }
+            e += 1
+        }
+        e = last + 1
+        // The line above may be the head of the table, with its words close together.
+        let above = false
+        if rows.len() > 0 && i > 0 && s.rows[i - 1].flow == r.flow && s.rows[i - 1].end - s.rows[i - 1].first == 1 {
+            let p = s.items[s.order[s.rows[i - 1].first.to_u64()].to_u64()]
+            let q = s.items[s.order[r.first.to_u64()].to_u64()]
+            above = p.kind == PIECE && q.base > p.base && q.base - p.base < 2.0 * f32_max(p.size, q.size)
+        }
+        let made = false
+        if e - i >= 2 && spend(mut b, (e - i) * 8 + bars.len()) {
+            let ids: Vec<u32> = []
+            for k in (if above { i - 1 } else { i })..e { for j in s.rows[k].first.to_u64()..s.rows[k].end.to_u64() { ids.push(s.items[s.order[j].to_u64()].at) } }
+            let sure = announced(l, s, i, e)
+            // A line or two above the table may have been taken for part of it.
+            let found = loose_table(l, ids, bars, sure, mut b)
+            for _ in 0..2 {
+                if found is .Some(_) || i + 2 >= e { break }
+                let gone = (s.rows[if above { i - 1 } else { i }].end - s.rows[if above { i - 1 } else { i }].first).to_u64()
+                let rest: Vec<u32> = ids[gone..].to_vec()
+                ids = move rest
+                if above { above = false } else { rows.push(s.rows[i]); i += 1 }
+                found = loose_table(l, ids, bars, sure, mut b)
+            }
+            if found is .Some(t) {
+                // Which of the lines went into the table.
+                let used: Vec<bool> = Vec.filled(l.pieces.len(), false)
+                for (_, p) in t.words { used[p.to_u64()] = true }
+                let put = false
+                if above && !used[ids[0].to_u64()] { above = false }
+                if above { let _ = rows.pop() ?? r }
+                else if rows.len() > 0 && rows[rows.len() - 1].flow == r.flow {
+                    let head: Vec<u32> = []
+                    let up = rows[rows.len() - 1]
+                    for j in up.first.to_u64()..up.end.to_u64() { let x = s.items[s.order[j].to_u64()]; if x.kind == PIECE { head.push(x.at) } }
+                    if add_head(l, mut t, head) { let _ = rows.pop() ?? r }
+                }
+                for k in (if above { i - 1 } else { i })..e {
+                    let inside = false
+                    for j in s.rows[k].first.to_u64()..s.rows[k].end.to_u64() { if used[s.items[s.order[j].to_u64()].at.to_u64()] { inside = true } }
+                    if !inside { rows.push(s.rows[k]); continue }
+                    if put { continue }
+                    put = true
+                    s.items.push(Item { x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1, base: t.y1, size: 1.0, chars: 0, kind: TABLE, at: s.tables.len().to_u32() })
+                    s.order.push(s.items.len().to_u32() - 1)
+                    rows.push(Row { first: s.order.len().to_u32() - 1, end: s.order.len().to_u32(), flow: r.flow })
+                }
+                s.tables.push(t.clone())
+                made = true
+            }
+        }
+        if !made { for k in i..e { rows.push(s.rows[k]) } }
+        i = e
+    }
+    s.rows = move rows
+}
+
+/// Adds the line above a table as its head, when its bold words stand over the columns one by one.
+/// They may start left of the numbers under them, so that no empty strip parts the columns there.
+@overflow(wrap)
+priv fn add_head(l: Layout, mut t: Grid, head: Vec<u32>) -> bool {
+    let cols = t.cols.to_u64()
+    if head.len() == 0 || cols < 3 { return false }
+    let ends: Vec<f32> = Vec.filled(cols, -1.0e9)
+    let starts: Vec<f32> = Vec.filled(cols, 1.0e9)
+    let top: f32 = 1.0e9
+    for c in t.cells {
+        if c.cols > 1 { continue }
+        for i in c.first..c.end {
+            let w = l.words[t.words[i.to_u64()].0.to_u64()]
+            let k = c.col.to_u64()
+            starts[k] = f32_min(starts[k], w.x0)
+            ends[k] = f32_max(ends[k], w.x1)
+            if c.row == 0 { if w.style & BOLD != 0 { return false }; top = f32_min(top, w.base) }
+        }
+    }
+    let words: Vec<(u32, u32)> = []
+    for p in head { let q = l.pieces[p.to_u64()]; for w in q.first..q.end { words.push((w, p)) } }
+    if words.len() < cols || words.len() > cols * 4 { return false }
+    let from: Vec<u64> = [0]
+    for i in 0..words.len() {
+        let w = l.words[words[i].0.to_u64()]
+        if w.style & BOLD == 0 || top - w.base > 2.0 * w.size || top <= w.base { return false }
+        if i == 0 { continue }
+        let gap = w.x0 - l.words[words[i - 1].0.to_u64()].x1
+        if gap < 0.0 { return false }
+        if gap > 0.6 * w.size { from.push(i) } else if gap > 0.4 * w.size { return false }
+    }
+    if from.len() != cols { return false }
+    from.push(words.len())
+    for k in 0..cols {
+        let x0 = l.words[words[from[k]].0.to_u64()].x0
+        let x1 = l.words[words[from[k + 1] - 1].0.to_u64()].x1
+        if k > 0 && x0 < ends[k - 1] - 1.0 || k + 1 < cols && x1 > starts[k + 1] + 1.0 { return false }
+    }
+    for i in 0..t.cells.len() { t.cells[i].row += 1 }
+    t.rows += 1
+    for k in 0..cols {
+        let first = t.words.len().to_u32()
+        for i in from[k]..from[k + 1] { t.words.push(words[i]) }
+        t.cells.push(Cell { row: 0, col: k.to_u32(), rows: 1, cols: 1, first, end: t.words.len().to_u32() })
+    }
+    t.cells.sort_by { x, y => if x.row != y.row { x.row.cmp(y.row) } else { x.col.cmp(y.col) } }
+    let high = l.pieces[head[0].to_u64()]
+    t.y0 = f32_min(t.y0, high.y0)
+    t.x0 = f32_min(t.x0, high.x0)
+    true
+}
+
+/// Whether a line starts with `Table` and a number or a letter.
+@overflow(wrap)
+priv fn names_table(l: Layout, p: Piece) -> bool {
+    let w = l.words[p.first.to_u64()]
+    if w.end - w.first != 5 || p.end < p.first + 2 { return false }
+    for i in 0..5 { if l.letters[w.first.to_u64() + i] | 32 != b"table"[i].to_u32() { return false } }
+    let o = l.words[p.first.to_u64() + 1]
+    let c = l.letters[o.first.to_u64()]
+    is_number(c) || is_capital(c) && o.end - o.first < 7
+}
+
+/// Whether the line before or after lines `from..to` says that they are a table.
+@overflow(wrap)
+priv fn announced(l: Layout, s: Sheet, from: u64, to: u64) -> bool {
+    for k in larger(from, 3) - 3..lesser(to + 2, s.rows.len()) {
+        if k >= from && k < to { continue }
+        let it = s.items[s.order[s.rows[k].first.to_u64()].to_u64()]
+        if it.kind != PIECE { continue }
+        let w = l.words[l.pieces[it.at.to_u64()].first.to_u64()]
+        if w.end - w.first != 5 { continue }
+        let a = w.first.to_u64()
+        let same = true
+        for i in 0..5 { if l.letters[a + i] | 32 != b"table"[i].to_u32() { same = false } }
+        // But a table of contents is not one.
+        let p = l.pieces[it.at.to_u64()]
+        if same && p.end > p.first + 1 { let o = l.words[p.first.to_u64() + 1]; if o.end - o.first == 2 && l.letters[o.first.to_u64()] | 32 == 'o' { return false } }
+        if same { return true }
+    }
+    false
+}
+
+/// The tables between level lines of equal reach. Their words leave `l.pieces`.
+@overflow(wrap)
+priv fn find_ruled(mut l: Layout, lines: Lines, fonts: Vec<Font>, mut b: Budget) -> Vec<Grid> {
+    let out: Vec<Grid> = []
+    let bars = bars_of(lines)
+    if bars.len() < 2 || bars.len() > 5000 || !spend(mut b, bars.len() * 12) { return out }
+    let used: Vec<bool> = Vec.filled(bars.len(), false)
+    for i in 0..bars.len() {
+        if used[i] || bars[i].hi - bars[i].lo < 60.0 { continue }
+        // The lines below it that reach as far.
+        let set: Vec<Seg> = [bars[i]]
+        for j in i + 1..bars.len() { if !used[j] && off(bars[j].lo, bars[i].lo) < 5.0 && off(bars[j].hi, bars[i].hi) < 5.0 { set.push(bars[j]); used[j] = true } }
+        if set.len() < 2 || !spend(mut b, bars.len() + set.len() * l.pieces.len()) { continue }
+        let k: u64 = 0
+        while k + 1 < set.len() {
+            // As many neighbouring spaces between the lines as hold cells.
+            let e = k
+            let ids: Vec<u32> = []
+            while e + 1 < set.len() && holds_cells(l, set[e], set[e + 1], e > k, mut ids) { e += 1 }
+            if e == k { k += 1; continue }
+            // The lines at the top and the foot of a page have all of its text between them.
+            if e - k == 1 && set[e].at - set[k].at > 350.0 {
+                let again = was_before(lines, set[k]) && was_before(lines, set[e])
+                if (again || ids.len() > 20 && ids.len() * 10 > l.pieces.len() * 8) && fills_page(l, ids, set[k], again) { k = e; continue }
+            }
+            let sure = e - k > 1 || !is_frame(lines, set[k], set[e])
+            if is_struck(l, ids, set, k, e) || has_names(l, ids, set[k].lo, mut b) { k = e; continue }
+            if loose_table(l, ids, bars, sure, mut b) is .Some(t) {
+                let g = t.clone()
+                take_words(mut l, g, fonts)
+                g.x0 = f32_min(g.x0, set[k].lo)
+                g.x1 = f32_max(g.x1, set[k].hi)
+                out.push(move g)
+            }
+            k = e
+        }
+    }
+    out
+}
+
+/// Whether the lines above and below sums are drawn only over the numbers, and the names of the rows
+/// stand to the left of them, before `lo`.
+@overflow(wrap)
+priv fn has_names(l: Layout, ids: Vec<u32>, lo: f32, mut b: Budget) -> bool {
+    let own = ids.clone()
+    sort_pieces(l, mut own)
+    let strips = cut_strips(l, mut own)
+    if strips.len() < 3 || !spend(mut b, strips.len() * l.pieces.len() / 4) { return false }
+    let named: u64 = 0
+    let led: u64 = 0
+    let long: u64 = 0
+    for s in strips {
+        let best: f32 = -1.0e9
+        let at: u64 = l.pieces.len()
+        for i in 0..l.pieces.len() { let p = l.pieces[i]; if p.x1 < lo && p.x1 > best && off(p.base, s.base) < 0.25 * p.size { best = p.x1; at = i } }
+        if at == l.pieces.len() || lo - best > 25.0 * s.size { continue }
+        named += 1
+        let p = l.pieces[at]
+        if is_leader(l, l.words[p.end.to_u64() - 1]) { led += 1 } else if p.chars > 60 || is_figure(l, p) { long += 1 }
+    }
+    named * 10 >= strips.len() * 7 && (led * 2 >= named || strips.len() >= 4 && long * 5 <= named)
+}
+
+/// Whether the page before has the same line in the same place, as the lines of its head and foot are.
+priv fn was_before(lines: Lines, s: Seg) -> bool {
+    for x in lines.before { if off(x.at, s.at) < 1.0 && off(x.lo, s.lo) < 1.0 && off(x.hi, s.hi) < 1.0 { return true } }
+    false
+}
+
+/// Whether what lies between two lines is running text, in one column or in several. `again` says that the page before has the same two lines.
+@overflow(wrap)
+priv fn fills_page(l: Layout, ids: Vec<u32>, a: Seg, again: bool) -> bool {
+    let own = ids.clone()
+    sort_pieces(l, mut own)
+    let mid = (a.lo + a.hi) / 2.0
+    let rows: u64 = 0
+    let left: u64 = 0
+    let right: u64 = 0
+    let full: u64 = 0
+    let last: f32 = -1.0e9
+    // Whether the line so far is one long piece from the left edge. A line with anything beside it isn't
+    // full, unless the two lines are a frame that comes back: then the marks of a list may stand beside it.
+    let alone = false
+    let within = (if again { 0.19 } else { 0.08 }) * (a.hi - a.lo)
+    let edge: f32 = 1.0e9
+    for i in own { edge = f32_min(edge, l.pieces[i.to_u64()].x0) }
+    for i in own {
+        let p = l.pieces[i.to_u64()]
+        let next = p.base - last > 0.4 * p.size
+        if next { rows += 1; last = p.base } else if alone { full -= 1 }
+        alone = false
+        if p.chars < 25 { continue }
+        if p.x1 < mid + 10.0 { left += 1 } else if p.x0 > mid - 10.0 { right += 1 } else if (next || again) && p.chars > 60 && p.x0 < edge + within && p.x1 - p.x0 > 0.6 * (a.hi - a.lo) { full += 1; alone = !again }
+    }
+    // Few of a table's lines hold a single piece.
+    if again && own.len() * 5 < rows * 7 { return true }
+    (left + full) * 20 > rows * 9 && (right + full) * 20 > rows * 9 || (left + right) * 2 > rows && right * 4 > rows && left * 8 > rows
+}
+
+/// The level lines and the edges of the boxes, from top to bottom.
+priv fn bars_of(lines: Lines) -> Vec<Seg> {
+    let bars = lines.level.clone()
+    for r in lines.boxes { bars.push(Seg { at: r.y0, lo: r.x0, hi: r.x1 }); bars.push(Seg { at: r.y1, lo: r.x0, hi: r.x1 }) }
+    bars.sort_by { x, y => order(x.at, y.at) }
+    bars
+}
+
+/// Whether the space between two lines holds words in several columns, or none. `below` says that the space above it does. Adds its pieces to `ids`.
+@overflow(wrap)
+priv fn holds_cells(l: Layout, a: Seg, z: Seg, below: bool, mut ids: Vec<u32>) -> bool {
+    let from = ids.len()
+    let inside: u64 = 0
+    for i in 0..l.pieces.len() {
+        let p = l.pieces[i]
+        let y = p.base - 0.3 * p.size
+        if y <= a.at || y >= z.at { continue }
+        if p.x0 > a.lo - 6.0 && p.x1 < a.hi + 6.0 { ids.push(i.to_u32()); inside += 1 }
+    }
+    if inside == 0 { return z.at - a.at < 30.0 }
+    // Some lines must hold more than one piece. Under the head of a table, its first column alone may
+    // be filled in.
+    let lines: u64 = 0
+    let several: u64 = 0
+    // Lines of running text, with nothing beside it.
+    let full: u64 = 0
+    let alone = false
+    let plain = true
+    let head = below
+    let last: f32 = -1.0e9
+    let own: Vec<u32> = ids[from..].to_vec()
+    sort_pieces(l, mut own)
+    // Where the second cell of the first line starts, and whether all other lines keep to its left or its right.
+    let second: f32 = 1.0e9
+    let clean = below
+    // The title of the next table parts it from the one above.
+    if below { for i in own { if names_table(l, l.pieces[i.to_u64()]) { ids.truncate(from); return false } } }
+    for i in 0..own.len() {
+        let p = l.pieces[own[i].to_u64()]
+        let parts = i > 0 && p.base - last <= 0.4 * p.size
+        if !parts { lines += 1; last = p.base; alone = false } else if alone { full -= 1; alone = false }
+        for w in p.first.to_u64() + 1..p.end.to_u64() { if l.words[w].x0 - l.words[w - 1].x1 > 0.5 * p.size { parts = true; break } }
+        if lines == 1 { if parts { second = f32_max(p.x0, l.pieces[own[0].to_u64()].x0) } }
+        else if p.x0 < second - 3.0 && p.x1 > second - 3.0 { clean = false }
+        if !parts && p.chars > 60 && p.x0 < a.lo + 0.08 * (a.hi - a.lo) && p.x1 - p.x0 > 0.6 * (a.hi - a.lo) { full += 1; alone = true }
+        if parts { several += 1; if lines == 1 { head = true } }
+        else if (lines > 1 || below) && (p.x0 > a.lo + 0.2 * (a.hi - a.lo) || p.chars > 40) { plain = false }
+    }
+    if !below && lines > 12 && full * (if head { 3 } else { 4 }) > lines { ids.truncate(from); return false }
+    if several * 4 >= lines || head && plain || clean && second < 1.0e8 { return true }
+    ids.truncate(from)
+    false
+}

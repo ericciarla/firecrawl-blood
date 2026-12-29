@@ -1,0 +1,149 @@
+/// What the tags of a file say about its headings.
+namespace fcb.pdf
+
+/// Headings by the page and the marked content their text is in.
+@derive(std.Default)
+priv struct Tags {
+    /// (the page's object number above the mark, the heading), in order.
+    marks: Vec<(u64, u32)> = []
+    /// The level of each heading, or 0 when its tag names none. The first entry stands for no heading.
+    levels: Vec<u8> = []
+}
+
+/// A part of the structure whose own parts are still to be read.
+@derive(Copy)
+priv struct Branch { num: u32, page: u32, heading: u32, depth: u32 }
+
+priv const MAX_TAGS: u64 = 3_000_000
+priv const NO_LEVEL: u8 = 9
+priv const K_S: u64 = k("S")
+priv const K_KID: u64 = k("K")
+priv const K_PG: u64 = k("Pg")
+
+/// Reads the structure tree. Each object is read once, whatever the tree says.
+@overflow(wrap)
+priv fn read_tags(mut f: File) -> Tags {
+    let out = Tags { levels: [0] }
+    let h = hold(f)
+    let root = root_of(mut f)
+    let tree = get(mut f, root, k("StructTreeRoot"))
+    if !is_dict(tree) { return out }
+    let roles = heading_roles(mut f, get(mut f, tree, k("RoleMap")))
+    let todo: Vec<Branch> = []
+    let kids = get(mut f, tree, K_KID)
+    if is_array(kids) { let n = count(kids); for i in 0..n { if item(f.arena, kids, n - 1 - i) is .Ref(num) { todo.push(Branch { num, page: 0, heading: 0, depth: 0 }) } } }
+    else if raw(f.arena, tree, K_KID) is .Ref(num) { todo.push(Branch { num, page: 0, heading: 0, depth: 0 }) }
+    release(mut f, h)
+    let seen: Vec<bool> = Vec.filled(f.places.len(), false)
+    let read: u64 = 0
+    while todo.len() > 0 && read < MAX_TAGS && spend(mut f.budget, 16) {
+        let part = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let i = part.num.to_u64()
+        if i >= seen.len() || seen[i] || part.depth > 200 { continue }
+        seen[i] = true
+        read += 1
+        let held = hold(f)
+        // Parts written inside others are read along with them.
+        let inner: Vec<(Obj, Branch)> = [(load(mut f, i), part)]
+        while inner.len() > 0 && read < MAX_TAGS && spend(mut f.budget, 16 + roles.len()) {
+            let (o, p) = inner[inner.len() - 1]
+            inner.truncate(inner.len() - 1)
+            read += 1
+            if raw(f.arena, o, K_PG) is .Ref(num) { p.page = num }
+            if raw(f.arena, o, K_S) is .Name { key, .. } {
+                let level = level_by(roles, key)
+                if level != 0 && p.heading == 0 && out.levels.len() < 1_000_000 { p.heading = out.levels.len().to_u32(); out.levels.push(if level == NO_LEVEL { 0 } else { level }) }
+            }
+            p.depth += 1
+            let own = raw(f.arena, o, K_KID)
+            if own is .Ref(num) {
+                // An array may stand in an object of its own. Many elements can name the same one.
+                let x = num.to_u64()
+                if x >= seen.len() || seen[x] { continue }
+                let v = load(mut f, x)
+                if is_array(v) { own = v; seen[x] = true }
+            }
+            let n = if is_array(own) { count(own) } else { 1 }
+            if !spend(mut f.budget, n * 4) { break }
+            for j in 0..n {
+                let kid = if is_array(own) { item(f.arena, own, n - 1 - j) } else { own }
+                match kid {
+                    .Ref(num) => todo.push(Branch { num, ..p }),
+                    .Int(mark) => note_mark(mut out, p, mark),
+                    _ => {
+                        if !is_dict(kid) { continue }
+                        if raw(f.arena, kid, K_MCID) is .Int(mark) {
+                            // Marks in a form are counted by themselves.
+                            if !is_null(raw(f.arena, kid, k("Stm"))) { continue }
+                            if raw(f.arena, kid, K_PG) is .Ref(num) { note_mark(mut out, Branch { page: num, ..p }, mark) } else { note_mark(mut out, p, mark) }
+                        } else if p.depth < 200 { inner.push((kid, p)) }
+                    },
+                }
+            }
+        }
+        release(mut f, held)
+    }
+    out.marks.sort_by { x, y => x.0.cmp(y.0) }
+    out
+}
+
+@overflow(wrap)
+priv fn note_mark(mut t: Tags, p: Branch, mark: i64) {
+    if p.heading == 0 || p.page == 0 || mark < 0 || mark > 0x7fffffff { return }
+    t.marks.push(((p.page.to_u64() << 32) | mark.to_u64(), p.heading))
+}
+
+/// The heading that marked content on a page belongs to, or 0.
+@overflow(wrap)
+priv fn heading_at(t: Tags, page: u32, mark: i32) -> u32 {
+    if mark < 0 || t.marks.len() == 0 { return 0 }
+    let key = (page.to_u64() << 32) | mark.to_u64()
+    let lo: u64 = 0
+    let hi = t.marks.len()
+    while lo < hi { let m = (lo + hi) / 2; if t.marks[m].0 < key { lo = m + 1 } else { hi = m } }
+    if lo < t.marks.len() && t.marks[lo].0 == key { t.marks[lo].1 } else { 0 }
+}
+
+/// The names a file gives its own kinds of headings, with the level of each.
+@overflow(wrap)
+priv fn heading_roles(mut f: File, map: Obj) -> Vec<(u64, u8)> {
+    let out: Vec<(u64, u8)> = []
+    let pairs: Vec<(u64, u64)> = []
+    let (from, to) = entries(map)
+    for i in from..lesser(to, from + 5_000) { let x = f.arena.pairs[i]; if x.val is .Name { key: name, .. } { pairs.push((x.key, name)) } }
+    if !spend(mut f.budget, pairs.len() * 16) { return out }
+    for (key, name) in pairs {
+        if own_level(key) != 0 { continue }
+        let to = name
+        for _ in 0..6 {
+            if own_level(to) != 0 { break }
+            let next = to
+            for x in pairs { if x.0 == to { next = x.1; break } }
+            if next == to { break }
+            to = next
+        }
+        if own_level(to) != 0 && out.len() < 200 { out.push((key, own_level(to))) }
+    }
+    out
+}
+
+/// The level of a kind of heading that every reader knows.
+priv fn own_level(key: u64) -> u8 {
+    if key == K_H1 || key == K_TITLE { 1 } else if key == K_H2 { 2 } else if key == K_H3 { 3 } else if key == K_H4 { 4 } else if key == K_H5 { 5 } else if key == K_H6 { 6 } else if key == K_H { NO_LEVEL } else { 0 }
+}
+priv const K_H: u64 = k("H")
+priv const K_H1: u64 = k("H1")
+priv const K_H2: u64 = k("H2")
+priv const K_H3: u64 = k("H3")
+priv const K_H4: u64 = k("H4")
+priv const K_H5: u64 = k("H5")
+priv const K_H6: u64 = k("H6")
+priv const K_TITLE: u64 = k("Title")
+
+priv fn level_by(roles: Vec<(u64, u8)>, key: u64) -> u8 {
+    let own = own_level(key)
+    if own != 0 { return own }
+    for x in roles { if x.0 == key { return x.1 } }
+    0
+}

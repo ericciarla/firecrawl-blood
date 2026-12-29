@@ -1,0 +1,187 @@
+/// Character maps: the ones that say which characters codes stand for, and the ones that say
+/// which glyphs they choose.
+namespace fcb.pdf
+
+/// Codes `lo` to `hi` stand for `to` and what follows it.
+@derive(Copy)
+priv struct Range { lo: u32, hi: u32, to: u32 }
+
+/// Codes of `bytes` bytes from `lo` to `hi` exist.
+@derive(Copy)
+priv struct Space { bytes: u32, lo: u32, hi: u32 }
+
+/// Marks a `Range.to` that names an entry of `longs` and not a character.
+priv const LONG: u32 = 0x80000000
+
+priv struct Cmap {
+    /// Sorted, and none overlaps another.
+    ranges: Vec<Range> = []
+    /// Where the characters of a code that stands for more than one lie in `text`.
+    longs: Vec<(u32, u32)> = []
+    text: Vec<u32> = []
+    spaces: Vec<Space> = []
+    vertical: bool = false
+    /// The map this one builds on, by `key_of` its name, or 0.
+    base: u64 = 0
+}
+
+priv const K_BEGINBFCHAR: u64 = k("beginbfchar")
+priv const K_BEGINBFRANGE: u64 = k("beginbfrange")
+priv const K_BEGINCIDCHAR: u64 = k("begincidchar")
+priv const K_BEGINCIDRANGE: u64 = k("begincidrange")
+priv const K_BEGINSPACE: u64 = k("begincodespacerange")
+priv const K_USECMAP: u64 = k("usecmap")
+priv const K_WMODE: u64 = k("WMode")
+
+@derive(Copy, Eq)
+priv enum Part { Outside, BfChar, BfRange, CidChar, CidRange, Spaces }
+
+/// Reads a CMap, skipping what makes no sense in it.
+@overflow(wrap)
+priv fn read_cmap(d: [u8], mut b: Budget) -> Cmap {
+    let m = Cmap {}
+    let a = new_arena()
+    let p: u64 = 0
+    let part: Part = .Outside
+    let codes: [u32; 2] = [0, 0]
+    let have: u64 = 0
+    let bytes: u32 = 0
+    // Inside the array of a bfrange, the code its next element is for.
+    let in_array = false
+    let next: u32 = 0
+    let last: Obj = .Null
+    let wmode = false
+    while m.ranges.len() < MAX_RANGES && m.text.len() < MAX_RANGES {
+        let before = p
+        a.pool.truncate(0)
+        let t = token(d, mut p, mut a)
+        if !spend(mut b, 4 + ((p - before) >> 4)) { break }
+        match t {
+            .End => break,
+            .Word { key, .. } => {
+                have = 0
+                in_array = false
+                part = .Outside
+                if key == K_BEGINBFCHAR { part = .BfChar }
+                else if key == K_BEGINBFRANGE { part = .BfRange }
+                else if key == K_BEGINCIDCHAR { part = .CidChar }
+                else if key == K_BEGINCIDRANGE { part = .CidRange }
+                else if key == K_BEGINSPACE { part = .Spaces }
+                else if key == K_USECMAP { m.base = name_key(last) }
+            },
+            .ArrayOpen => { if part == .BfRange && have == 2 { in_array = true; next = codes[0] } },
+            .ArrayClose => { if in_array { in_array = false; have = 0 } },
+            .Value(v) => {
+                last = v
+                if wmode { m.vertical = int(v, 0) == 1; wmode = false }
+                if part == .Outside { wmode = name_key(v) == K_WMODE; continue }
+                if in_array {
+                    if next <= codes[1] { add_text(mut m, next, next, text_of(a, v)) }
+                    next += 1
+                    continue
+                }
+                let pair = part == .BfRange || part == .CidRange || part == .Spaces
+                let want: u64 = if pair { 2 } else { 1 }
+                if have < want {
+                    let s = text_of(a, v)
+                    codes[have] = code_value(s)
+                    bytes = s.len().to_u32()
+                    have += 1
+                    if !pair { codes[1] = codes[0] }
+                    if part == .Spaces && have == 2 {
+                        if m.spaces.len() < 256 { m.spaces.push(Space { bytes: lesser(bytes.to_u64(), 4).to_u32(), lo: codes[0], hi: codes[1] }) }
+                        have = 0
+                    }
+                    continue
+                }
+                have = 0
+                if codes[1] < codes[0] { continue }
+                if part == .CidChar || part == .CidRange {
+                    m.ranges.push(Range { lo: codes[0], hi: codes[1], to: natural(v, 0).to_u32() })
+                } else if v is .Str { .. } { add_text(mut m, codes[0], codes[1], text_of(a, v)) }
+                else if v is .Name { .. } {
+                    let c = char_of_name(text_of(a, v))
+                    if c != 0 { m.ranges.push(Range { lo: codes[0], hi: codes[1], to: c }) }
+                }
+            },
+            _ => {},
+        }
+    }
+    settle(mut m)
+    m
+}
+
+/// The number a code of up to four bytes spells.
+priv fn code_value(s: [u8]) -> u32 {
+    let x: u32 = 0
+    for i in 0..lesser(s.len(), 4) { x = (x << 8) | s[i].to_u32() }
+    x
+}
+
+/// Says that codes `lo` to `hi` stand for a UTF-16 string, the last character of which grows with
+/// the code.
+@overflow(wrap)
+priv fn add_text(mut m: Cmap, lo: u32, hi: u32, s: [u8]) {
+    if s.len() == 0 { return }
+    let start = m.text.len()
+    if s.len() == 1 { if s[0] != 0 || hi > lo { m.text.push(s[0].to_u32()) } }
+    else {
+        let i: u64 = 0
+        while i + 1 < s.len() && m.text.len() < start + 64 {
+            let c = be16(s, i).to_u32()
+            i += 2
+            if c >= 0xd800 && c < 0xdc00 && i + 1 < s.len() {
+                let low = be16(s, i).to_u32()
+                if low >= 0xdc00 && low < 0xe000 { c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00); i += 2 }
+            }
+            // Ranges that start at 0 are common in maps that leave every code as it is.
+            if is_char(c) || c == 0 && hi > lo { m.text.push(c) }
+        }
+    }
+    let n = m.text.len() - start
+    // Acrobat writes some letters of formulas twice for one glyph.
+    if n == 2 && m.text[start] >= 0x1d400 && m.text[start] < 0x1d800 && m.text[start] == m.text[start + 1] { m.text.truncate(start + 1); n = 1 }
+    if n == 1 {
+        let c = m.text[start]
+        m.text.truncate(start)
+        m.ranges.push(Range { lo, hi, to: c })
+        return
+    }
+    if n == 0 { return }
+    // A range over strings is rare and short; each code gets its own copy.
+    for code in lo..(lo + lesser((hi - lo).to_u64(), 255).to_u32() + 1) {
+        let from = if code == lo { start } else {
+            let from = m.text.len()
+            for j in 0..n { let c = m.text[start + j]; m.text.push(c) }
+            m.text[from + n - 1] += code - lo
+            from
+        }
+        m.longs.push((from.to_u32(), n.to_u32()))
+        m.ranges.push(Range { lo: code, hi: code, to: LONG | (m.longs.len() - 1).to_u32() })
+    }
+}
+
+/// Sorts the ranges and cuts the ones that run into the next.
+@overflow(wrap)
+priv fn settle(mut m: Cmap) {
+    let sorted = for i in 1..m.ranges.len() { if m.ranges[i].lo <= m.ranges[i - 1].lo { break false } } else { true }
+    if !sorted { m.ranges.sort_by { x, y => x.lo.cmp(y.lo) } }
+    for i in 1..m.ranges.len() {
+        let lo = m.ranges[i].lo
+        if m.ranges[i - 1].hi >= lo { m.ranges[i - 1].hi = if lo > m.ranges[i - 1].lo { lo - 1 } else { lo } }
+    }
+}
+
+/// What a code maps to, or `.None`.
+@overflow(wrap)
+priv fn mapped(m: Cmap, code: u32) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = m.ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.ranges[mid].hi < code { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= m.ranges.len() || m.ranges[lo].lo > code { return .None }
+    let r = m.ranges[lo]
+    .Some(if r.to >= LONG { r.to } else { r.to + (code - r.lo) })
+}

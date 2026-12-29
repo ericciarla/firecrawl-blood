@@ -1,0 +1,139 @@
+/// The page tree, and what pages inherit from it.
+namespace fcb.pdf
+
+/// A page or a group of pages, and the group it is in (its own place for the root).
+@derive(Copy)
+priv struct Node { num: u32, parent: u32 }
+
+priv struct Tree {
+    nodes: Vec<Node> = []
+    /// The nodes that are pages, in order.
+    pages: Vec<u32> = []
+}
+
+/// A point to go back to once the objects read since are no longer needed.
+@derive(Copy)
+priv struct Held { mark: Mark, loaded: u64, rebuilt: bool }
+
+priv fn hold(f: File) -> Held { Held { mark: arena_mark(f.arena), loaded: f.loaded.len(), rebuilt: f.rebuilt } }
+
+/// Forgets what was read after `h`, unless the file was rebuilt in between.
+priv fn release(mut f: File, h: Held) {
+    if f.rebuilt != h.rebuilt || f.loaded.len() < h.loaded { return }
+    for j in h.loaded..f.loaded.len() {
+        let i = f.loaded_num[j].to_u64()
+        if i < f.slots.len() { f.slots[i] = 0 }
+    }
+    f.loaded.truncate(h.loaded)
+    f.loaded_num.truncate(h.loaded)
+    arena_release(mut f.arena, h.mark)
+}
+
+priv const K_PAGE: u64 = k("Page")
+priv const K_PAGES: u64 = k("Pages")
+priv const K_CATALOG: u64 = k("Catalog")
+priv const K_KIDS: u64 = k("Kids")
+
+/// The pages in their order.
+priv fn read_tree(mut f: File) -> Tree {
+    let whole = f.rebuilt
+    let t = walk_tree(mut f)
+    // On the way it may have shown that the objects are not where the file says, so that some were missed.
+    if f.rebuilt && !whole { t = walk_tree(mut f) }
+    if t.pages.len() == 0 { find_pages(mut f, mut t) }
+    t
+}
+
+priv fn walk_tree(mut f: File) -> Tree {
+    let t = Tree {}
+    let root = root_of(mut f)
+    let top = raw(f.arena, root, K_PAGES)
+    let seen: Vec<bool> = Vec.filled(f.places.len(), false)
+    let todo: Vec<Node> = []
+    if top is .Ref(n) { todo.push(Node { num: n, parent: 0 }) }
+    while todo.len() > 0 && t.pages.len() < MAX_PAGES && spend(mut f.budget, 16) {
+        let node = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let i = node.num.to_u64()
+        if i >= seen.len() || seen[i] { continue }
+        seen[i] = true
+        let h = hold(f)
+        let o = load(mut f, i)
+        let kids = get(mut f, o, K_KIDS)
+        let place = t.nodes.len().to_u32()
+        if is_array(kids) && name_key(get(mut f, o, K_TYPE)) != K_PAGE {
+            t.nodes.push(node)
+            // Many nodes can name the same list, so each list is read once.
+            if raw(f.arena, o, K_KIDS) is .Ref(list) {
+                let x = list.to_u64()
+                if x < seen.len() { if seen[x] { release(mut f, h); continue }; seen[x] = true }
+            }
+            let n = count(kids)
+            for j in 0..n { if item(f.arena, kids, n - 1 - j) is .Ref(kid) { todo.push(Node { num: kid, parent: place }) } }
+        } else if is_dict(o) && name_key(get(mut f, o, K_TYPE)) != K_PAGES && name_key(get(mut f, o, K_TYPE)) != K_CATALOG {
+            t.nodes.push(node)
+            t.pages.push(place)
+        }
+        release(mut f, h)
+    }
+    if t.pages.len() >= MAX_PAGES { f.budget.full = true }
+    t
+}
+
+/// Every object that says it is a page, for files whose tree is lost.
+priv fn find_pages(mut f: File, mut t: Tree) {
+    // Reading an object can make the list of places longer or shorter.
+    for i in 1..object_limit(f) {
+        if i >= f.places.len() { break }
+        if f.places[i] == 0 { continue }
+        if t.pages.len() >= MAX_PAGES || !spend(mut f.budget, 64) { return }
+        let h = hold(f)
+        let o = load(mut f, i)
+        if is_dict(o) && !is_stream(o) && name_key(get(mut f, o, K_TYPE)) == K_PAGE {
+            let place = t.nodes.len().to_u32()
+            t.nodes.push(Node { num: i.to_u32(), parent: place })
+            t.pages.push(place)
+        }
+        release(mut f, h)
+    }
+}
+
+/// A key of a page, or of the nearest group above it that has the key.
+priv fn inherited(mut f: File, t: Tree, page: u64, key: u64) -> Obj {
+    let i = page
+    for _ in 0..64 {
+        let node = t.nodes[i]
+        let o = load(mut f, node.num.to_u64())
+        let v = get(mut f, o, key)
+        if !is_null(v) { return v }
+        if node.parent.to_u64() == i { break }
+        i = node.parent.to_u64()
+    }
+    .Null
+}
+
+/// A rectangle with its corners in order.
+@derive(Copy)
+priv struct Box { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+@inline priv fn box_of(a: f64, b: f64, c: f64, d: f64) -> Box { Box { x0: fmin(a, c), y0: fmin(b, d), x1: fmax(a, c), y1: fmax(b, d) } }
+@inline priv fn wide_of(b: Box) -> f64 { b.x1 - b.x0 }
+@inline priv fn high_of(b: Box) -> f64 { b.y1 - b.y0 }
+
+priv fn read_box(mut f: File, o: Obj) -> Option<Box> {
+    if count(o) < 4 { return .None }
+    let v = [0.0f64; 4]
+    for i in 0..4 { v[i] = sane(num(elem(mut f, o, i), 0.0)) }
+    let b = box_of(v[0], v[1], v[2], v[3])
+    if wide_of(b) < 1.0 || high_of(b) < 1.0 { .None } else { .Some(b) }
+}
+
+/// The part of a page that shows: its crop box within its media box.
+priv fn visible_box(mut f: File, t: Tree, page: u64) -> Box {
+    let whole = read_box(mut f, inherited(mut f, t, page, k("MediaBox"))) ?? Box { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 }
+    if read_box(mut f, inherited(mut f, t, page, k("CropBox"))) is .Some(c) {
+        let b = Box { x0: fmax(whole.x0, c.x0), y0: fmax(whole.y0, c.y0), x1: fmin(whole.x1, c.x1), y1: fmin(whole.y1, c.y1) }
+        if wide_of(b) >= 1.0 && high_of(b) >= 1.0 { return b }
+    }
+    whole
+}

@@ -1,0 +1,1051 @@
+/// Tables whose cells are drawn: by lines, or by the edges of coloured boxes.
+namespace fcb.pdf
+
+/// A stretch of a line: level ones lie at `y = at` from `lo` to `hi`, upright ones at `x = at`.
+@derive(Copy)
+priv struct Seg { at: f32, lo: f32, hi: f32 }
+
+/// The words of a cell are `Grid.words[first..end]`; it covers `rows` rows and `cols` columns.
+@derive(Copy)
+priv struct Cell { row: u32, col: u32, rows: u32, cols: u32, first: u32, end: u32 }
+
+priv struct Grid {
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    rows: u32
+    cols: u32
+    cells: Vec<Cell> = []
+    /// Each word, and the piece it stood in.
+    words: Vec<(u32, u32)> = []
+    /// Whether lines or boxes drew it.
+    ruled: bool
+}
+
+/// The straight parts of a page's drawing, in the frame of the text: lines, and coloured boxes.
+/// `before` holds the wide lines of the page before.
+@derive(std.Default)
+priv struct Lines { level: Vec<Seg> = [], upright: Vec<Seg> = [], boxes: Vec<Rule> = [], cuts: Vec<Cut> = [], before: Vec<Seg> = [] }
+
+/// How far apart two lines may be and still touch.
+priv const TOUCH: f32 = 3.0
+priv const SAME_LINE: f32 = 3.5
+
+@overflow(wrap)
+priv fn gather_lines(page: Page, turn: u8, mut b: Budget) -> Lines {
+    let out = Lines {}
+    let w = page.width.to_f32()
+    let h = page.height.to_f32()
+    for r in page.rules {
+        let t = turned_rule(r, turn, w, h)
+        if t.x1 - t.x0 >= t.y1 - t.y0 { out.level.push(Seg { at: (t.y0 + t.y1) / 2.0, lo: t.x0, hi: t.x1 }) }
+        else { out.upright.push(Seg { at: (t.x0 + t.x1) / 2.0, lo: t.y0, hi: t.y1 }) }
+    }
+    for p in page.panels {
+        if !p.filled || out.boxes.len() >= 20_000 { continue }
+        let t = turned_rule(Rule { x0: p.x0, y0: p.y0, x1: p.x1, y1: p.y1, thick: 0.0 }, turn, w, h)
+        let wide = t.x1 - t.x0
+        let high = t.y1 - t.y0
+        if wide >= 6.0 && high >= 6.5 && wide * high <= 0.6 * w * h { out.boxes.push(t) }
+    }
+    let none: Vec<Cut> = []
+    out.level = merged(out.level, mut out.cuts, mut b)
+    out.upright = merged(out.upright, mut none, mut b)
+    out
+}
+
+/// Joins stretches of the same line that touch or nearly do, as dashes and cell borders do, and notes
+/// in `cuts` where long ones met.
+@overflow(wrap)
+priv fn merged(all: Vec<Seg>, mut cuts: Vec<Cut>, mut b: Budget) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    if !spend(mut b, all.len() * 12) { return out }
+    let s = all.clone()
+    s.sort_by { x, y => order(x.at, y.at) }
+    let i: u64 = 0
+    let same: Vec<Seg> = []
+    while i < s.len() {
+        same.clear()
+        let at = s[i].at
+        while i < s.len() && s[i].at - at <= 1.2 { same.push(s[i]); i += 1 }
+        if same.len() == 0 { i += 1; continue }
+        same.sort_by { x, y => order(x.lo, y.lo) }
+        let open = same[0]
+        for j in 1..same.len() {
+            let n = same[j]
+            if off(n.lo, open.hi) < 1.5 && n.hi - n.lo > 8.0 && same[j - 1].hi - same[j - 1].lo > 8.0 { cuts.push(Cut { at, x: (n.lo + open.hi) / 2.0 }) }
+            if n.lo <= open.hi + 3.0 { open.hi = f32_max(open.hi, n.hi) }
+            else { if open.hi - open.lo >= 5.0 { out.push(open) }; open = n }
+        }
+        if open.hi - open.lo >= 5.0 { out.push(open) }
+    }
+    out
+}
+
+/// Whether the edges of two boxes, or of a box and a line, meet: one well inside the other does not count.
+@inline @overflow(wrap)
+priv fn edges_meet(a: Rule, b: Rule) -> bool {
+    if a.x0 > b.x1 + TOUCH || b.x0 > a.x1 + TOUCH || a.y0 > b.y1 + TOUCH || b.y0 > a.y1 + TOUCH { return false }
+    !(a.x0 > b.x0 + TOUCH && a.x1 < b.x1 - TOUCH && a.y0 > b.y0 + TOUCH && a.y1 < b.y1 - TOUCH
+        || b.x0 > a.x0 + TOUCH && b.x1 < a.x1 - TOUCH && b.y0 > a.y0 + TOUCH && b.y1 < a.y1 - TOUCH)
+}
+
+/// Sorts everything drawn into groups that hang together.
+@overflow(wrap)
+priv fn group_lines(l: Lines, mut b: Budget) -> Vec<Lines> {
+    let out: Vec<Lines> = []
+    // The shape, and what it is: 0 a level line, 1 an upright one, 2 a box.
+    let all: Vec<(Rule, u8)> = []
+    for s in l.level { all.push((Rule { x0: s.lo, y0: s.at, x1: s.hi, y1: s.at, thick: 0.0 }, 0)) }
+    for s in l.upright { all.push((Rule { x0: s.at, y0: s.lo, x1: s.at, y1: s.hi, thick: 0.0 }, 1)) }
+    for r in l.boxes { all.push((r, 2)) }
+    let n = all.len()
+    if n < 3 || n > 60_000 || !spend(mut b, n * 12) { return out }
+    all.sort_by { x, y => order(x.0.y0, y.0.y0) }
+    let root: Vec<u32> = Vec.from_fn(n) { i => i.to_u32() }
+    let open: Vec<u32> = []
+    for i in 0..n {
+        let r = all[i].0
+        let k: u64 = 0
+        for j in 0..open.len() {
+            let o = open[j]
+            if all[o.to_u64()].0.y1 + TOUCH < r.y0 { continue }
+            if edges_meet(all[o.to_u64()].0, r) { unite(mut root, o.to_u64(), i) }
+            open[k] = o
+            k += 1
+        }
+        open.truncate(k)
+        open.push(i.to_u32())
+        if !spend(mut b, k + 1) { return out }
+    }
+    let number: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..n {
+        let r = root_at(mut root, i)
+        if number[r] == 0 { out.push(Lines {}); number[r] = out.len().to_u32() }
+        let g = number[r].to_u64() - 1
+        let s = all[i].0
+        if all[i].1 == 0 { out[g].level.push(Seg { at: s.y0, lo: s.x0, hi: s.x1 }) }
+        else if all[i].1 == 1 { out[g].upright.push(Seg { at: s.x0, lo: s.y0, hi: s.y1 }) }
+        else { out[g].boxes.push(s) }
+    }
+    out
+}
+
+/// Whether boxes are the bars of a chart: as wide as each other, on one level, apart, and not equally high.
+@overflow(wrap)
+priv fn is_chart(boxes: Vec<Rule>) -> bool {
+    if boxes.len() < 3 || boxes.len() > 2000 { return false }
+    for i in 0..lesser(boxes.len(), 40) {
+        let a = boxes[i]
+        let up: u64 = 0
+        let along: u64 = 0
+        for j in 0..boxes.len() {
+            let o = boxes[j]
+            if j == i { continue }
+            if off(o.y1, a.y1) < 1.0 && off(o.x1 - o.x0, a.x1 - a.x0) < 1.0 && off(o.y0, a.y0) > 1.5 && (o.x0 > a.x1 + 2.0 || a.x0 > o.x1 + 2.0) { up += 1 }
+            if off(o.x0, a.x0) < 1.0 && off(o.y1 - o.y0, a.y1 - a.y0) < 1.0 && off(o.x1, a.x1) > 1.5 && (o.y0 > a.y1 + 2.0 || a.y0 > o.y1 + 2.0) { along += 1 }
+        }
+        if up >= 2 || along >= 2 { return true }
+    }
+    false
+}
+
+/// The boxes that do not lie inside another one: the text of a cell may have a colour of its own.
+@overflow(wrap)
+priv fn outer_boxes(v: Vec<Rule>, mut b: Budget) -> Vec<Rule> {
+    if v.len() < 2 || v.len() > 3000 || !spend(mut b, v.len() * v.len()) { return v.clone() }
+    let out: Vec<Rule> = []
+    for i in 0..v.len() {
+        let r = v[i]
+        let inside = for j in 0..v.len() {
+            let o = v[j]
+            if j == i || r.x0 < o.x0 - 0.6 || r.x1 > o.x1 + 0.6 || r.y0 < o.y0 - 0.6 || r.y1 > o.y1 + 0.6 { continue }
+            // Of two alike, the first stays.
+            if o.x1 - o.x0 > r.x1 - r.x0 + 1.2 || o.y1 - o.y0 > r.y1 - r.y0 + 1.2 || j < i { break true }
+        } else { false }
+        if !inside { out.push(r) }
+    }
+    out
+}
+
+/// Whether the coloured boxes of a group are the bars of a chart.
+priv fn has_bars(g: Lines, mut b: Budget) -> bool {
+    if !is_chart(g.boxes) || fills_cells(g, g.boxes) { return false }
+    let v = outer_boxes(g.boxes, mut b)
+    is_chart(v) && !fills_cells(g, v) && !share_edges(v, mut b)
+}
+
+/// Whether nearly all boxes start and end where boxes above or below them do, as cells do and bars do not.
+@overflow(wrap)
+priv fn share_edges(v: Vec<Rule>, mut b: Budget) -> bool {
+    if v.len() < 6 || v.len() > 3000 || !spend(mut b, v.len() * v.len()) { return false }
+    let n: u64 = 0
+    for r in v {
+        let left = false
+        let right = false
+        let top = false
+        let bottom = false
+        for o in v {
+            if o.y0 >= r.y1 - 1.0 || o.y1 <= r.y0 + 1.0 {
+                if off(o.x0, r.x0) < 1.5 || off(o.x1, r.x0) < 1.5 { left = true }
+                if off(o.x0, r.x1) < 1.5 || off(o.x1, r.x1) < 1.5 { right = true }
+            } else if off(o.x1, r.x0) < 2.5 || off(o.x0, r.x1) < 2.5 {
+                if off(o.y0, r.y0) < 1.5 { top = true }
+                if off(o.y1, r.y1) < 1.5 { bottom = true }
+            }
+            if left && right && top && bottom { n += 1; break }
+        }
+    }
+    n * 10 >= v.len() * 9
+}
+
+/// Whether nearly all boxes stand side by side with another, as cells do.
+@overflow(wrap)
+priv fn stand_together(v: Vec<Rule>) -> bool {
+    let n: u64 = 0
+    for r in v { for o in v { if off(o.y0, r.y0) < 1.5 && (off(o.x1, r.x0) < 2.5 || off(o.x0, r.x1) < 2.5) { n += 1; break } } }
+    n * 10 >= v.len() * 9
+}
+
+/// Puts groups below each other together when their columns are the same: a table may colour only
+/// some of its rows.
+@overflow(wrap)
+priv fn join_groups(mut groups: Vec<Lines>, mut b: Budget) {
+    // Top, bottom, usual height of a box, and the group.
+    let order_by: Vec<(f32, f32, f32, u32)> = []
+    let edges: Vec<Vec<f32>> = []
+    for i in 0..groups.len() {
+        let g = groups[i]
+        edges.push([])
+        if g.boxes.len() < 2 || g.boxes.len() > 2000 || !spend(mut b, g.boxes.len() * (g.boxes.len() + 8)) || !stand_together(g.boxes) { continue }
+        let xs: Vec<f32> = []
+        let y0: f32 = 1.0e9
+        let y1: f32 = -1.0e9
+        let high: f32 = 1.0e9
+        for r in g.boxes { xs.push(r.x0); xs.push(r.x1); y0 = f32_min(y0, r.y0); y1 = f32_max(y1, r.y1); high = f32_min(high, r.y1 - r.y0) }
+        edges[i] = places(xs)
+        if edges[i].len() >= 3 { order_by.push((y0, y1, high, i.to_u32())) }
+    }
+    if order_by.len() < 2 || order_by.len() > 2000 || !spend(mut b, order_by.len() * 40) { return }
+    order_by.sort_by { x, y => order(x.0, y.0) }
+    let host = order_by[0]
+    for k in 1..order_by.len() {
+        let n = order_by[k]
+        let a = host.3.to_u64()
+        let z = n.3.to_u64()
+        let same = n.0 >= host.1 - TOUCH && n.0 - host.1 < 3.5 * f32_max(host.2, n.2)
+        if same {
+            let few: Vec<f32> = if edges[a].len() < edges[z].len() { edges[a].clone() } else { edges[z].clone() }
+            let many: Vec<f32> = if edges[a].len() < edges[z].len() { edges[z].clone() } else { edges[a].clone() }
+            for x in few { if !is_near(many, x) { same = false; break } }
+            if many.len() > few.len() * 2 || off(few[0], many[0]) > SAME_LINE || off(few[few.len() - 1], many[many.len() - 1]) > SAME_LINE { same = false }
+            if same { edges[a] = many.clone() }
+        }
+        if !same { host = n; continue }
+        let from = std.mem.take(mut groups[z])
+        for s in from.level { groups[a].level.push(s) }
+        for s in from.upright { groups[a].upright.push(s) }
+        for r in from.boxes { groups[a].boxes.push(r) }
+        host = (host.0, f32_max(host.1, n.1), host.2, host.3)
+    }
+}
+
+/// Whether nearly all boxes reach from one upright line to another, as the colours of cells do.
+priv fn fills_cells(g: Lines, boxes: Vec<Rule>) -> bool {
+    if g.upright.len() < 3 || g.level.len() < 3 { return false }
+    let xs: Vec<f32> = []
+    for s in g.upright { xs.push(s.at) }
+    let n: u64 = 0
+    for r in boxes { if is_near(xs, r.x0) && is_near(xs, r.x1) { n += 1 } }
+    n * 10 >= boxes.len() * 9
+}
+
+/// Turns the edges of the boxes that make cells into lines. Where real lines already make cells, a
+/// box counts only when it fills one from side to side: others only colour the text in it.
+@overflow(wrap)
+priv fn trace_boxes(mut g: Lines) {
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    for s in g.upright { xs.push(s.at) }
+    for s in g.level { ys.push(s.at) }
+    let drawn = g.upright.len() >= 2 && g.level.len() >= 2
+    if drawn { for s in g.level { xs.push(s.lo); xs.push(s.hi) }; for s in g.upright { ys.push(s.lo); ys.push(s.hi) } }
+    let boxes = std.mem.take(mut g.boxes)
+    for i in 0..boxes.len() {
+        let r = boxes[i]
+        let flush_x = !drawn || is_near(xs, r.x0) && is_near(xs, r.x1)
+        let flush_y = !drawn || is_near(ys, r.y0) && is_near(ys, r.y1)
+        if i < 3000 {
+            let inside = for o in boxes {
+                if r.y0 < o.y0 - 0.5 || r.y1 > o.y1 + 0.5 { continue }
+                if !drawn { if r.x0 > o.x0 + 1.5 && r.x1 < o.x1 - 1.5 { break true } }
+                else if r.x0 >= o.x0 - 1.0 && r.x1 <= o.x1 + 1.0 && r.y1 - r.y0 < o.y1 - o.y0 - 3.0 && is_near(ys, o.y0) && is_near(ys, o.y1) { break true }
+            } else { false }
+            if inside { continue }
+        }
+        if flush_x { g.level.push(Seg { at: r.y0, lo: r.x0, hi: r.x1 }); g.level.push(Seg { at: r.y1, lo: r.x0, hi: r.x1 }) }
+        if flush_y { g.upright.push(Seg { at: r.x0, lo: r.y0, hi: r.y1 }); g.upright.push(Seg { at: r.x1, lo: r.y0, hi: r.y1 }) }
+    }
+}
+
+priv fn is_near(xs: Vec<f32>, x: f32) -> bool {
+    for v in xs { if off(v, x) <= SAME_LINE { return true } }
+    false
+}
+
+priv fn root_at(mut root: Vec<u32>, i: u64) -> u64 {
+    let r = i
+    while root[r].to_u64() != r { root[r] = root[root[r].to_u64()]; r = root[r].to_u64() }
+    r
+}
+
+priv fn unite(mut root: Vec<u32>, a: u64, b: u64) {
+    let x = root_at(mut root, a)
+    let y = root_at(mut root, b)
+    if x < y { root[y] = x.to_u32() } else { root[x] = y.to_u32() }
+}
+
+/// Where the lines of a group stand, each place once.
+priv fn places(ats: Vec<f32>) -> Vec<f32> { places_within(ats, SAME_LINE) }
+
+@overflow(wrap)
+priv fn places_within(ats: Vec<f32>, near: f32) -> Vec<f32> {
+    let s = ats.clone()
+    s.sort_by { x, y => order(x, y) }
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let first = s[i]
+        let last = first
+        i += 1
+        while i < s.len() && s[i] - first <= near { last = s[i]; i += 1 }
+        out.push((first + last) / 2.0)
+    }
+    out
+}
+
+/// How far apart two level lines of a table may be and still count as one. A page that was made much
+/// smaller has rows no higher than the space between a double line's two.
+@overflow(wrap)
+priv fn nearness(l: Layout, level: Vec<Seg>) -> f32 {
+    let ys: Vec<f32> = []
+    let lo: f32 = 1.0e9
+    let hi: f32 = -1.0e9
+    for s in level { ys.push(s.at); lo = f32_min(lo, s.lo); hi = f32_max(hi, s.hi) }
+    if ys.len() < 8 { return SAME_LINE }
+    ys.sort_by { x, y => order(x, y) }
+    let tiny: u64 = 0
+    let all: u64 = 0
+    for p in l.pieces { if p.x0 > lo && p.x1 < hi && p.base > ys[0] && p.base < ys[ys.len() - 1] { all += 1; if p.size < SAME_LINE { tiny += 1 } } }
+    if tiny * 10 < all * 7 { return SAME_LINE }
+    ys = places_within(ys, 1.0)
+    let steps: u64 = 0
+    for i in 1..ys.len() { if ys[i] - ys[i - 1] <= SAME_LINE { steps += 1 } }
+    if steps >= 8 && steps * 10 >= ys.len() * 7 { 1.0 } else { SAME_LINE }
+}
+
+/// Whether the lines at `at` cover most of the way from `lo` to `hi`.
+@overflow(wrap)
+priv fn is_drawn(segs: Vec<Seg>, at: f32, lo: f32, hi: f32, near: f32) -> bool {
+    let covered: f32 = 0.0
+    for s in segs {
+        if off(s.at, at) > near + 0.1 { continue }
+        let a = f32_max(s.lo, lo)
+        let e = f32_min(s.hi, hi)
+        if e > a { covered += e - a }
+    }
+    covered >= 0.55 * (hi - lo)
+}
+
+/// The tables that lines or coloured boxes draw. Their words leave `l.pieces`.
+@overflow(wrap)
+priv fn find_grids(mut l: Layout, lines: Lines, fonts: Vec<Font>, mut b: Budget) -> Vec<Grid> {
+    let out: Vec<Grid> = []
+    let groups = group_lines(lines, mut b)
+    join_groups(mut groups, mut b)
+    for g in mut groups {
+        if has_bars(g, mut b) || g.level.len() + g.boxes.len() < 2 || g.upright.len() + g.boxes.len() == 0 || !spend(mut b, 64 + g.boxes.len() * lesser(g.boxes.len(), 3000)) { continue }
+        trace_boxes(mut g)
+        if g.level.len() < 2 || g.upright.len() == 0 { continue }
+        let .Some(t) = draw_grid(l, g.level, g.upright, mut b) else { continue }
+        if fill_grid(mut l, mut t, fonts, mut b) { out.push(move t) }
+    }
+    out
+}
+
+/// The cells that a group of touching lines makes.
+@overflow(wrap)
+priv fn draw_grid(l: Layout, level: Vec<Seg>, upright: Vec<Seg>, mut b: Budget) -> Option<Grid> {
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    let x0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    let y0: f32 = 1.0e9
+    let y1: f32 = -1.0e9
+    for s in level { ys.push(s.at); x0 = f32_min(x0, s.lo); x1 = f32_max(x1, s.hi) }
+    for s in upright { xs.push(s.at); y0 = f32_min(y0, s.lo); y1 = f32_max(y1, s.hi) }
+    // Tables are often open at the sides, at the top or at the bottom.
+    xs.push(x0)
+    xs.push(x1)
+    ys.push(y0)
+    ys.push(y1)
+    let near = nearness(l, level)
+    xs = places(xs)
+    ys = places_within(ys, near)
+    let nx = xs.len() - 1
+    let ny = ys.len() - 1
+    if nx == 0 || ny == 0 || nx > 100 || ny > 1000 || nx * ny < 2 || !spend(mut b, nx * ny * (level.len() + upright.len())) { return .None }
+    // Whether a line stands to the left of a cell, and above it.
+    let side: Vec<bool> = Vec.filled(nx * ny, true)
+    let top: Vec<bool> = Vec.filled(nx * ny, true)
+    for r in 0..ny {
+        for c in 0..nx {
+            if c > 0 { side[r * nx + c] = is_drawn(upright, xs[c], ys[r], ys[r + 1], SAME_LINE) }
+            if r > 0 { top[r * nx + c] = is_drawn(level, ys[r], xs[c], xs[c + 1], near) }
+        }
+    }
+    let t = Grid { x0: xs[0], y0: ys[0], x1: xs[nx], y1: ys[ny], rows: ny.to_u32(), cols: nx.to_u32(), ruled: true }
+    let taken: Vec<bool> = Vec.filled(nx * ny, false)
+    for r in 0..ny {
+        for c in 0..nx {
+            if taken[r * nx + c] { continue }
+            let ce = c + 1
+            while ce < nx && !side[r * nx + ce] && !taken[r * nx + ce] { ce += 1 }
+            let re = r + 1
+            while re < ny {
+                let open = for x in c..ce { if top[re * nx + x] || taken[re * nx + x] || x > c && side[re * nx + x] { break false } } else { true }
+                if open && ce < nx && !side[re * nx + ce] { open = false }
+                if open && c > 0 && !side[re * nx + c] { open = false }
+                if !open { break }
+                re += 1
+            }
+            for y in r..re { for x in c..ce { taken[y * nx + x] = true } }
+            t.cells.push(Cell { row: r.to_u32(), col: c.to_u32(), rows: (re - r).to_u32(), cols: (ce - c).to_u32(), first: 0, end: 0 })
+        }
+    }
+    .Some(with_edges(move t, xs, ys))
+}
+
+/// Notes where the cells of a grid lie: `Grid.words` holds the edges until `fill_grid` reads them.
+@overflow(wrap)
+priv fn with_edges(move t: Grid, xs: Vec<f32>, ys: Vec<f32>) -> Grid {
+    for x in xs { t.words.push((x.to_bits(), 0)) }
+    for y in ys { t.words.push((y.to_bits(), 0)) }
+    t
+}
+
+/// Whether a word is only a row of dots that leads the eye to the next column.
+@overflow(wrap)
+priv fn are_dots(l: Layout, w: Word) -> bool {
+    if w.end - w.first < 3 { return false }
+    for j in w.first.to_u64()..w.end.to_u64() { if l.letters[j] != '.' && l.letters[j] != 0x2026 { return false } }
+    true
+}
+
+/// Whether a word is a row of dots that is wider than three dots in a sentence are.
+@overflow(wrap)
+priv fn is_leader(l: Layout, w: Word) -> bool { are_dots(l, w) && w.x1 - w.x0 > f32_min(1.4, 0.42 * (w.end - w.first).to_f32()) * w.size }
+
+/// How many dots a word ends in, if there are more than three.
+@overflow(wrap)
+priv fn trailing_dots(l: Layout, w: Word) -> u32 {
+    let n: u32 = 0
+    while w.first + n < w.end && l.letters[(w.end - 1 - n).to_u64()] == '.' { n += 1 }
+    if n > 3 { n } else { 0 }
+}
+
+@inline
+priv fn track_of(edges: Vec<f32>, x: f32) -> u64 {
+    let i: u64 = 0
+    while i + 2 < edges.len() && x >= edges[i + 1] { i += 1 }
+    i
+}
+
+/// Puts the words inside a grid into its cells. Answers whether what comes out is a table; if not,
+/// the words stay where they were.
+@overflow(wrap)
+priv fn fill_grid(mut l: Layout, mut t: Grid, fonts: Vec<Font>, mut b: Budget) -> bool {
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    for i in 0..t.words.len() { let v = std.f32.from_bits(t.words[i].0); if i <= t.cols.to_u64() { xs.push(v) } else { ys.push(v) } }
+    t.words.clear()
+    let nx = t.cols.to_u64()
+    let ny = t.rows.to_u64()
+    let owner: Vec<u32> = Vec.filled(nx * ny, 0)
+    for i in 0..t.cells.len() {
+        let c = t.cells[i]
+        for y in c.row.to_u64()..(c.row + c.rows).to_u64() { for x in c.col.to_u64()..(c.col + c.cols).to_u64() { owner[y * nx + x] = i.to_u32() } }
+    }
+    // (cell, word, piece)
+    let put: Vec<(u32, u32, u32)> = []
+    // How many words the edges of cells cut through, and in how many pieces of lines there is text.
+    let torn: u64 = 0
+    let held: u64 = 0
+    for i in 0..l.pieces.len() {
+        let p = l.pieces[i]
+        let y = p.base - 0.3 * p.size
+        if y < t.y0 || y > t.y1 || p.x1 < t.x0 || p.x0 > t.x1 { continue }
+        let row = track_of(ys, y)
+        if !spend(mut b, (p.end - p.first).to_u64() * 4 + 4) { return false }
+        let w = p.first.to_u64()
+        held += 1
+        while w < p.end.to_u64() {
+            let e = w + 1
+            while e < p.end.to_u64() && l.words[e].glued { e += 1 }
+            let x = (l.words[w].x0 + l.words[e - 1].x1) / 2.0
+            if x >= t.x0 && x <= t.x1 {
+                let cell = owner[row * nx + track_of(xs, x)]
+                let slack = f32_max(1.5, 0.2 * (l.words[e - 1].x1 - l.words[w].x0))
+                if owner[row * nx + track_of(xs, l.words[w].x0 + slack)] != cell || owner[row * nx + track_of(xs, l.words[e - 1].x1 - slack)] != cell { torn += 1 }
+                if !are_dots(l, l.words[w]) { for j in w..e { put.push((cell, j.to_u32(), i.to_u32())) } }
+            }
+            w = e
+        }
+    }
+    if torn >= 3 && torn * 5 > held { return false }
+    let ps = l.pieces.clone()
+    let ws = l.words.clone()
+    put.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else if x.2 == y.2 { x.1.cmp(y.1) } else if off(ps[x.2.to_u64()].base, ps[y.2.to_u64()].base) > 0.3 * ps[x.2.to_u64()].size { order(ps[x.2.to_u64()].base, ps[y.2.to_u64()].base) } else { order(ws[x.1.to_u64()].x0, ws[y.1.to_u64()].x0) } }
+    split_cells(l, xs, mut t, mut put)
+    let i: u64 = 0
+    let full: u64 = 0
+    let long: u64 = 0
+    while i < put.len() {
+        let c = put[i].0.to_u64()
+        t.cells[c].first = t.words.len().to_u32()
+        let chars: u32 = 0
+        while i < put.len() && put[i].0.to_u64() == c {
+            t.words.push((put[i].1, put[i].2))
+            let w = l.words[put[i].1.to_u64()]
+            chars += w.end - w.first
+            i += 1
+        }
+        t.cells[c].end = t.words.len().to_u32()
+        full += 1
+        if chars > 700 { long += 1 }
+    }
+    drop_edges(mut t, mut ys)
+    split_rows(l, mut t, xs, ys, mut b)
+    let cols = t.cols
+    split_columns(l, mut t, mut xs, mut b)
+    if t.cols > cols { split_rows(l, mut t, xs, [], mut b) }
+    drop_text(l, mut t)
+    squeeze(mut t)
+    join_twins(mut t)
+    // Cells that a line in another row cut in two are whole columns only now.
+    cols = t.cols
+    xs = edges_of(l, t)
+    split_columns(l, mut t, mut xs, mut b)
+    if t.cols > cols { split_rows(l, mut t, xs, [], mut b); squeeze(mut t) }
+    full = 0
+    for c in t.cells { if c.end > c.first { full += 1 } }
+    if t.rows < 2 || t.cols == 1 && t.rows < 3 || full < 2 || full * 6 < t.cells.len() || long * 2 > full { return false }
+    if t.cols == 1 && full < 3 || t.cols > 1 && !has_neighbours(t) { return false }
+    if !is_listing(l, t) && (is_layout(l, t, if full <= t.rows.to_u64() + 1 { 60 } else { 92 }) || swallows_rows(l, t, mut b) || are_fields(l, t, mut b)) { return false }
+    extend_rows(l, mut t, mut b)
+    take_words(mut l, t, fonts)
+    true
+}
+
+/// The columns that the pieces of a line stand under, one each, or nothing. `spans` says where the
+/// text of each column begins and ends.
+@overflow(wrap)
+priv fn columns_under(l: Layout, line: [(f32, u32)], spans: Vec<(f32, f32)>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let long: u32 = 0
+    for (_, id) in line {
+        let p = l.pieces[id.to_u64()]
+        if l.words[p.end.to_u64() - 1].end - l.words[p.first.to_u64()].first > 24 { long += 1 }
+        let at: u32 = 0
+        let hits: u32 = 0
+        for k in 0..spans.len() { if p.x0 < spans[k].1 - 0.5 && p.x1 > spans[k].0 + 0.5 { at = k.to_u32(); hits += 1 } }
+        if hits != 1 { return [] }
+        for (k, _) in out { if k == at { return [] } }
+        out.push((at, id))
+    }
+    // Text in columns below a table is not a part of it.
+    if long > 1 { [] } else { out }
+}
+
+/// Adds the rows that stand above the first line of a table and below its last one: a head that only
+/// has a line under it, or rows that go on where the lines end.
+@overflow(wrap)
+priv fn extend_rows(l: Layout, mut t: Grid, mut b: Budget) {
+    let cols = t.cols.to_u64()
+    if cols < 3 || t.rows < 2 || !spend(mut b, l.pieces.len() + t.words.len()) { return }
+    let spans: Vec<(f32, f32)> = Vec.filled(cols, (1.0e9, -1.0e9))
+    for c in t.cells {
+        if c.cols > 1 { continue }
+        for i in c.first.to_u64()..c.end.to_u64() {
+            let w = l.words[t.words[i].0.to_u64()]
+            let s = spans[c.col.to_u64()]
+            spans[c.col.to_u64()] = (f32_min(s.0, w.x0), f32_max(s.1, w.x1))
+        }
+    }
+    // With names to the left of its rows it is part of something larger.
+    for p in l.pieces { let y = p.base - 0.3 * p.size; if y > t.y0 && y < t.y1 && p.x1 <= t.x0 - 5.0 && p.x1 > t.x0 - 60.0 { return } }
+    for below in [true, false] {
+        let rows: Vec<Vec<(u32, u32)>> = []
+        // The base of each line that may follow, counted from the table.
+        let next: Vec<(f32, u32)> = []
+        for i in 0..l.pieces.len() {
+            let p = l.pieces[i]
+            let y = p.base - 0.3 * p.size
+            let away = if below { y - t.y1 } else { t.y0 - y }
+            if away >= 0.0 && away < 400.0 && p.x1 > t.x0 - 5.0 && p.x0 < t.x1 + 5.0 { next.push((if below { p.base } else { 0.0 - p.base }, i.to_u32())) }
+        }
+        next.sort_by { x, y => if x.0 != y.0 { order(x.0, y.0) } else { x.1.cmp(y.1) } }
+        let edge = if below { t.y1 } else { t.y0 }
+        let title: Option<u32> = .None
+        let i: u64 = 0
+        while i < next.len() {
+            let p = l.pieces[next[i].1.to_u64()]
+            let e = i + 1
+            while e < next.len() && next[e].0 - next[i].0 < 0.3 * p.size { e += 1 }
+            if (if below { p.base - 0.8 * p.size - edge } else { edge - p.base }) > 1.8 * p.size { break }
+            // Lines this close together are those of one label beside a number.
+            if e < next.len() && next[e].0 - next[i].0 < 1.02 * p.size || i > 0 && next[i].0 - next[i - 1].0 < 1.02 * p.size { rows.clear(); break }
+            let line = columns_under(l, next[i..e], spans)
+            // With names to the left, the numbers are part of something larger.
+            for q in l.pieces { if q.x1 <= t.x0 - 5.0 && off(q.base, p.base) < 0.3 * p.size { line = [] } }
+            if line.len() == 1 && title is .None && line[0].0 == 0 && off(p.x0, spans[0].0) < 3.0 { title = .Some(next[i].1) }
+            else if line.len() >= 3 {
+                if title is .Some(id) { rows.push([(0, id)]); title = .None }
+                rows.push(line)
+            } else { if e - i >= 3 { rows.clear() }; break }
+            edge = if below { p.base + 0.2 * p.size } else { p.base - 0.8 * p.size }
+            i = e
+        }
+        for r in rows { add_row(l, mut t, r, below) }
+    }
+}
+
+/// Puts pieces into a new row above or below a table, each in the column told with it.
+@overflow(wrap)
+priv fn add_row(l: Layout, mut t: Grid, line: Vec<(u32, u32)>, below: bool) {
+    if !below { for i in 0..t.cells.len() { t.cells[i].row += 1 } }
+    let row = if below { t.rows } else { 0 }
+    t.rows += 1
+    for (col, id) in line {
+        let p = l.pieces[id.to_u64()]
+        let first = t.words.len().to_u32()
+        for w in p.first..p.end { t.words.push((w, id)) }
+        t.cells.push(Cell { row, col, rows: 1, cols: 1, first, end: t.words.len().to_u32() })
+        t.y0 = f32_min(t.y0, p.y0)
+        t.y1 = f32_max(t.y1, p.y1)
+        t.x0 = f32_min(t.x0, p.x0)
+        t.x1 = f32_max(t.x1, p.x1)
+    }
+    t.cells.sort_by { x, y => if x.row != y.row { x.row.cmp(y.row) } else { x.col.cmp(y.col) } }
+}
+
+/// Whether two cells with words start in the same row, as they do in any table; boxes on a poster need not.
+@overflow(wrap)
+priv fn has_neighbours(t: Grid) -> bool {
+    let seen: Vec<bool> = Vec.filled(t.rows.to_u64(), false)
+    for c in t.cells {
+        if c.end == c.first { continue }
+        if seen[c.row.to_u64()] { return true }
+        seen[c.row.to_u64()] = true
+    }
+    false
+}
+
+/// Whether a column of boxes holds only the numbers of the lines beside it, as in a form.
+@overflow(wrap)
+priv fn are_fields(l: Layout, t: Grid, mut b: Budget) -> bool {
+    if t.cols > 1 || t.rows < 2 || !spend(mut b, l.pieces.len() * t.cells.len()) { return false }
+    let level: u64 = 0
+    let all: u64 = 0
+    let x0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    for (w, _) in t.words { x0 = f32_min(x0, l.words[w.to_u64()].x0); x1 = f32_max(x1, l.words[w.to_u64()].x1) }
+    if x1 - x0 > 40.0 { return false }
+    for c in t.cells {
+        if c.end == c.first { continue }
+        let w = l.words[t.words[c.first.to_u64()].0.to_u64()]
+        if c.end - c.first > 2 || w.end - w.first > 4 { return false }
+        all += 1
+        for p in l.pieces { if off(p.base, w.base) < 0.25 * w.size && (p.x1 < x0 || p.x0 > x1) { level += 1; break } }
+    }
+    level * 10 >= all * 8
+}
+
+/// Whether the lines of one cell stand level with cells in several other rows, as in a form whose
+/// lines are drawn only around the fields.
+@overflow(wrap)
+priv fn swallows_rows(l: Layout, t: Grid, mut b: Budget) -> bool {
+    for i in 0..t.cells.len() {
+        let c = t.cells[i]
+        if c.end - c.first < 30 { continue }
+        let own = lines_in(l, t, i)
+        if own.len() < 5 || !spend(mut b, t.cells.len() * 2 + own.len() * 8) { continue }
+        let rows: Vec<u32> = []
+        for o in t.cells {
+            if o.row == c.row || o.end == o.first || rows.contains(o.row) { continue }
+            let p = l.pieces[t.words[o.first.to_u64()].1.to_u64()]
+            if p.base < own[0].base - 1.0 || p.base > own[own.len() - 1].base + 1.0 { continue }
+            for x in own { if off(x.base, p.base) < 0.15 * x.size { rows.push(o.row); break } }
+        }
+        if rows.len() >= 3 { return true }
+    }
+    false
+}
+
+/// Whether at least `share` percent of the text of a table is in cells that hold whole paragraphs.
+@overflow(wrap)
+priv fn is_layout(l: Layout, t: Grid, share: u32) -> bool {
+    let all: u32 = 0
+    let long: u32 = 0
+    for c in t.cells {
+        let chars: u32 = 0
+        for i in c.first.to_u64()..c.end.to_u64() { let w = l.words[t.words[i].0.to_u64()]; chars += w.end - w.first }
+        all += chars
+        if chars > 240 { long += chars }
+    }
+    long * 100 >= all * share
+}
+
+/// Takes a cell over several columns apart where its words keep to the columns.
+@overflow(wrap)
+priv fn split_cells(l: Layout, xs: Vec<f32>, mut t: Grid, mut put: Vec<(u32, u32, u32)>) {
+    let i: u64 = 0
+    let moved = false
+    while i < put.len() {
+        let e = i
+        let id = put[i].0
+        while e < put.len() && put[e].0 == id { e += 1 }
+        let c = t.cells[id.to_u64()]
+        if c.cols > 1 {
+            // The columns, from the first of the cell, at which words end and new ones start.
+            let cuts: Vec<u64> = []
+            for k in 1..c.cols.to_u64() {
+                let x = xs[c.col.to_u64() + k]
+                let left = false
+                let right = false
+                let crossed = false
+                let j = i
+                while j < e {
+                    let m = j
+                    let x0 = l.words[put[j].1.to_u64()].x0
+                    let x1 = x0
+                    while m < e && put[m].2 == put[j].2 { x1 = f32_max(x1, l.words[put[m].1.to_u64()].x1); x0 = f32_min(x0, l.words[put[m].1.to_u64()].x0); m += 1 }
+                    if x1 <= x + 8.0 && x0 < x - 1.0 { left = true } else if x0 >= x - 8.0 { right = true } else if numbers_part(l, put, j, m, x) { left = true; right = true } else { crossed = true }
+                    j = m
+                }
+                if left && right && !crossed { cuts.push(k) }
+            }
+            if cuts.len() > 0 {
+                let last = c.cols.to_u64()
+                for n in 0..cuts.len() {
+                    let k = cuts[cuts.len() - 1 - n]
+                    let fresh = t.cells.len().to_u32()
+                    t.cells.push(Cell { col: c.col + k.to_u32(), cols: (last - k).to_u32(), ..c })
+                    for j in i..e { let w = l.words[put[j].1.to_u64()]; if put[j].0 == id && w.x0 >= xs[c.col.to_u64() + k] - 8.0 { put[j] = (fresh, put[j].1, put[j].2) } }
+                    last = k
+                }
+                t.cells[id.to_u64()].cols = last.to_u32()
+                moved = true
+            }
+        }
+        i = e
+    }
+    if moved { put.sort_by { x, y => x.0.cmp(y.0) } }
+}
+
+/// Whether two numbers with a clear gap between them stand on either side of `x`.
+@overflow(wrap)
+priv fn numbers_part(l: Layout, put: Vec<(u32, u32, u32)>, from: u64, to: u64, x: f32) -> bool {
+    for i in from + 1..to {
+        let a = l.words[put[i - 1].1.to_u64()]
+        let z = l.words[put[i].1.to_u64()]
+        if z.x0 < x - 4.0 { continue }
+        return a.x1 <= x + 4.0 && z.x0 - a.x1 > 0.45 * a.size && is_number(l.letters[a.end.to_u64() - 1]) && !is_small(l.letters[z.first.to_u64()]) && !is_capital(l.letters[z.first.to_u64()])
+    }
+    false
+}
+
+/// Leaves paragraphs above the first row out of a table whose lines reach around them.
+@overflow(wrap)
+priv fn drop_text(l: Layout, mut t: Grid) {
+    if t.cols < 2 { return }
+    let top: u32 = 0
+    while top + 3 < t.rows {
+        let n: u64 = 0
+        let chars: u32 = 0
+        let deep = false
+        for c in t.cells {
+            if c.row != top || c.first == c.end { continue }
+            n += 1
+            if c.rows > 1 { deep = true }
+            for i in c.first.to_u64()..c.end.to_u64() { let w = l.words[t.words[i].0.to_u64()]; chars += w.end - w.first }
+        }
+        if deep || n > 1 || n == 1 && chars < 200 { break }
+        top += 1
+    }
+    if top == 0 { return }
+    // Without words, a row goes away and its text stays where it was.
+    let kept: Vec<(u32, u32)> = []
+    for i in 0..t.cells.len() {
+        let c = t.cells[i]
+        let from = kept.len().to_u32()
+        if c.row >= top { for j in c.first.to_u64()..c.end.to_u64() { kept.push(t.words[j]) } }
+        t.cells[i].first = from
+        t.cells[i].end = kept.len().to_u32()
+    }
+    t.words = move kept
+    let y: f32 = 1.0e9
+    for (w, _) in t.words { let x = l.words[w.to_u64()]; y = f32_min(y, x.base - x.size) }
+    t.y0 = f32_max(t.y0, y)
+}
+
+/// Makes one column of two neighbours that never both hold a cell of their own, when a cell covers them both.
+@overflow(wrap)
+priv fn join_twins(mut t: Grid) {
+    let c: u32 = 0
+    while c + 1 < t.cols {
+        // Rows with a cell that starts in the left column, in the right one, and cells over both.
+        let left: Vec<bool> = Vec.filled(t.rows.to_u64(), false)
+        let both = false
+        let apart = false
+        for x in t.cells { if x.col == c { left[x.row.to_u64()] = true; if x.cols > 1 { both = true } else if x.rows > 1 { apart = true } } }
+        for x in t.cells { if x.col == c + 1 && left[x.row.to_u64()] { apart = true; break } }
+        if !both || apart { c += 1; continue }
+        for i in 0..t.cells.len() {
+            let x = t.cells[i]
+            if x.col > c { t.cells[i].col = x.col - 1 } else if x.col + x.cols > c + 1 { t.cells[i].cols = x.cols - 1 }
+        }
+        t.cols -= 1
+    }
+}
+
+/// Where the columns begin and end, as far as their words show it.
+@overflow(wrap)
+priv fn edges_of(l: Layout, t: Grid) -> Vec<f32> {
+    let xs: Vec<f32> = Vec.filled(t.cols.to_u64() + 1, t.x1)
+    for c in t.cells { for i in c.first.to_u64()..c.end.to_u64() { xs[c.col.to_u64()] = f32_min(xs[c.col.to_u64()], l.words[t.words[i].0.to_u64()].x0) } }
+    xs[0] = t.x0
+    xs
+}
+
+/// Drops the edges between rows that only cells without words have, as a grey strip beside the text may:
+/// what stands level then tells the rows apart.
+@overflow(wrap)
+priv fn drop_edges(mut t: Grid, mut ys: Vec<f32>) {
+    let used: Vec<bool> = Vec.filled(t.rows.to_u64() + 1, false)
+    used[0] = true
+    used[t.rows.to_u64()] = true
+    for c in t.cells { if c.end > c.first { used[c.row.to_u64()] = true; used[(c.row + c.rows).to_u64()] = true } }
+    if !used.contains(false) || ys.len() != used.len() { return }
+    let at: Vec<u32> = []
+    let n: u32 = 0
+    let kept: Vec<f32> = []
+    for i in 0..used.len() { at.push(n); if used[i] { n += 1; kept.push(ys[i]) } }
+    let old = std.mem.take(mut t.cells)
+    for c in old {
+        let end = c.row + c.rows
+        if c.end == c.first && !(used[c.row.to_u64()] && used[end.to_u64()]) { continue }
+        t.cells.push(Cell { row: at[c.row.to_u64()], rows: at[end.to_u64()] - at[c.row.to_u64()], ..c })
+    }
+    t.rows = n - 1
+    ys = move kept
+}
+
+/// Drops the rows and columns in which no cell with words starts.
+@overflow(wrap)
+priv fn squeeze(mut t: Grid) {
+    let col_used: Vec<bool> = Vec.filled(t.cols.to_u64() + 1, false)
+    let row_used: Vec<bool> = Vec.filled(t.rows.to_u64() + 1, false)
+    // Only words make a row or a column: an empty one tells the reader nothing.
+    for c in t.cells { if c.end > c.first { col_used[c.col.to_u64()] = true; row_used[c.row.to_u64()] = true } }
+    let col_at: Vec<u32> = []
+    let n: u32 = 0
+    for u in col_used { col_at.push(n); if u { n += 1 } }
+    let row_at: Vec<u32> = []
+    let m: u32 = 0
+    for u in row_used { row_at.push(m); if u { m += 1 } }
+    let old = std.mem.take(mut t.cells)
+    for c in old {
+        if c.end == c.first { continue }
+        let col = col_at[c.col.to_u64()]
+        let row = row_at[c.row.to_u64()]
+        let cols = col_at[(c.col + c.cols).to_u64()] - col
+        let rows = row_at[(c.row + c.rows).to_u64()] - row
+        t.cells.push(Cell { row, col, rows: if rows == 0 { 1 } else { rows }, cols: if cols == 0 { 1 } else { cols }, ..c })
+    }
+    t.cols = n
+    t.rows = m
+}
+
+/// Takes the words of a table out of the lines they stood in.
+@overflow(wrap)
+priv fn take_words(mut l: Layout, t: Grid, fonts: Vec<Font>) {
+    let gone: Vec<bool> = Vec.filled(l.words.len(), false)
+    let hit: Vec<bool> = Vec.filled(l.pieces.len(), false)
+    for (w, p) in t.words { gone[w.to_u64()] = true; hit[p.to_u64()] = true }
+    let old = std.mem.take(mut l.pieces)
+    for i in 0..old.len() {
+        if !hit[i] { l.pieces.push(old[i]); continue }
+        let p = old[i]
+        let w = p.first.to_u64()
+        while w < p.end.to_u64() {
+            if gone[w] { w += 1; continue }
+            let e = w + 1
+            while e < p.end.to_u64() && !gone[e] { e += 1 }
+            add_piece(mut l, fonts, w, e)
+            w = e
+        }
+    }
+}
+
+/// The text of a cell, with its lines joined.
+priv fn cell_text(mut out: Vec<u8>, mut l: Layout, t: Grid, c: Cell) {
+    if l.rtl { return cell_leftward(mut out, mut l, t, c) }
+    write_cell(mut out, l, t.words, c.first.to_u64(), c.end.to_u64())
+}
+
+/// The same with the words of each line in the order they are read in.
+@overflow(wrap)
+priv fn cell_leftward(mut out: Vec<u8>, mut l: Layout, t: Grid, c: Cell) {
+    let words: Vec<(u32, u32)> = []
+    let i = c.first.to_u64()
+    while i < c.end.to_u64() {
+        let e = i + 1
+        while e < c.end.to_u64() && t.words[e].1 == t.words[i].1 && t.words[e].0 == t.words[e - 1].0 + 1 { e += 1 }
+        let (a, z) = in_order(mut l, t.words[i].0.to_u64(), t.words[e - 1].0.to_u64() + 1)
+        for w in a..z { words.push((w.to_u32(), t.words[i].1)) }
+        i = e
+    }
+    write_cell(mut out, l, words, 0, words.len())
+}
+
+@overflow(wrap)
+priv fn write_cell(mut out: Vec<u8>, l: Layout, words: Vec<(u32, u32)>, from: u64, to: u64) {
+    let last: u32 = 0
+    let link: u32 = 0
+    for i in from..to {
+        let (w, p) = words[i]
+        let x = l.words[w.to_u64()]
+        if i > from && is_leader(l, x) { continue }
+        if link != 0 && x.link != link { put_link(mut out, 0) }
+        if i > from && (p != last || !x.glued) {
+            if p != last { join_line(mut out, l.letters[x.first.to_u64()], false) } else { out.push(' ') }
+        }
+        last = p
+        if x.link != link { link = x.link; if link != 0 { put_link(mut out, link) } }
+        let digits_only = x.raised != 0 && all_digits(l.letters, x)
+        for j in x.first.to_u64()..(x.end - trailing_dots(l, x)).to_u64() {
+            let g = l.letters[j]
+            if g == '|' { out.push('\\') }
+            put_utf8(mut out, if digits_only { small_digit(g, x.raised) } else { g })
+        }
+    }
+    if link != 0 { put_link(mut out, 0) }
+}
+
+/// How many characters a table holds, and the size of most of them.
+@overflow(wrap)
+priv fn table_type(l: Layout, t: Grid) -> (u32, f32) {
+    let sizes: Vec<f32> = []
+    let chars: u32 = 0
+    for (w, _) in t.words { let x = l.words[w.to_u64()]; sizes.push(x.size); chars += x.end - x.first }
+    if sizes.len() == 0 { return (0, 0.0) }
+    sizes.sort_by { x, y => order(x, y) }
+    (chars, sizes[sizes.len() / 2])
+}
+
+/// Whether a table is a program with the numbers of its lines beside it.
+@overflow(wrap)
+priv fn is_listing(l: Layout, t: Grid) -> bool {
+    if t.cols != 2 || t.words.len() < 6 { return false }
+    let numbers: u64 = 0
+    let last: u64 = 0
+    let mono: u64 = 0
+    let others: u64 = 0
+    for c in t.cells {
+        if c.cols > 1 { return false }
+        for i in c.first.to_u64()..c.end.to_u64() {
+            let w = l.words[t.words[i].0.to_u64()]
+            if c.col == 1 { others += 1; if w.style & MONO != 0 { mono += 1 }; continue }
+            if w.end - w.first > 6 || !all_digits(l.letters, w) { return false }
+            let n: u64 = 0
+            for j in w.first.to_u64()..w.end.to_u64() { n = n * 10 + (l.letters[j] - '0').to_u64() }
+            if numbers > 0 && n != last + 1 { return false }
+            last = n
+            numbers += 1
+        }
+    }
+    numbers >= 2 && mono * 10 >= others * 9
+}
+
+/// Writes the lines of a program as they stand, without their numbers.
+@overflow(wrap)
+priv fn write_listing(mut out: Vec<u8>, l: Layout, t: Grid) {
+    let ids: Vec<u32> = []
+    let left: f32 = 1.0e9
+    let width: f32 = 0.0
+    let chars: u32 = 0
+    for c in t.cells {
+        if c.col == 0 { continue }
+        for i in c.first.to_u64()..c.end.to_u64() {
+            let w = l.words[t.words[i].0.to_u64()]
+            ids.push(t.words[i].0)
+            left = f32_min(left, w.x0)
+            width += w.x1 - w.x0
+            chars += w.end - w.first
+        }
+    }
+    if chars == 0 { return }
+    ids.sort_by { a, b => {
+        let x = l.words[a.to_u64()]
+        let y = l.words[b.to_u64()]
+        if off(x.base, y.base) > 0.4 * x.size { order(x.base, y.base) } else { order(x.x0, y.x0) }
+    } }
+    let step = f32_max(width / chars.to_f32(), 1.0)
+    out.push_bytes(b"```\n")
+    // How many characters the line has so far.
+    let at: u64 = 0
+    for i in 0..ids.len() {
+        let w = l.words[ids[i].to_u64()]
+        if i > 0 {
+            let p = l.words[ids[i - 1].to_u64()]
+            let down = (w.base - p.base) / f32_max(p.size, 1.0)
+            if down > 0.4 { out.push('\n'); at = 0; if down > 2.1 { out.push('\n') } }
+        }
+        let to = lesser(((w.x0 - left) / step + 0.5).to_u64(), 160)
+        while at < to { out.push(' '); at += 1 }
+        for j in w.first.to_u64()..w.end.to_u64() { put_utf8(mut out, l.letters[j]) }
+        at += (w.end - w.first).to_u64()
+    }
+    out.push_bytes(b"\n```")
+}
+
+/// Writes a table with a bar between its cells. A cell over several columns or rows has its text in the first.
+@overflow(wrap)
+priv fn write_table(mut out: Vec<u8>, mut l: Layout, t: Grid) {
+    if is_listing(l, t) { return write_listing(mut out, l, t) }
+    let nx = t.cols.to_u64()
+    let ny = t.rows.to_u64()
+    let owner: Vec<u32> = Vec.filled(nx * ny, 0)
+    for i in 0..t.cells.len() {
+        let c = t.cells[i]
+        let at = c.row.to_u64() * nx + c.col.to_u64()
+        if at < owner.len() { owner[at] = i.to_u32() + 1 }
+    }
+    for y in 0..ny {
+        out.push('|')
+        for x in 0..nx {
+            let o = owner[y * nx + if l.mostly_rtl { nx - 1 - x } else { x }]
+            if o != 0 { cell_text(mut out, mut l, t, t.cells[o.to_u64() - 1]) }
+            out.push('|')
+        }
+        out.push('\n')
+        if y == 0 {
+            out.push('|')
+            for _ in 0..nx { out.push_bytes(b"---|") }
+            out.push('\n')
+        }
+    }
+    if out.len() > 0 && out[out.len() - 1] == '\n' { out.truncate(out.len() - 1) }
+}

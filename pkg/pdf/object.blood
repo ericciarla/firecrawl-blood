@@ -1,0 +1,120 @@
+/// PDF values, and the arena that holds them.
+namespace fcb.pdf
+
+/// A PDF value. Composite ones point into the arena they were parsed into.
+@derive(Copy)
+priv enum Obj {
+    Null
+    Bool(bool)
+    Int(i64)
+    Real(f64)
+    Name { key: u64, at: u32, len: u32 }
+    Str { at: u32, len: u32 }
+    Array { at: u32, len: u32 }
+    Dict { at: u32, len: u32 }
+    Ref(u32)
+    /// A dictionary followed by data, which starts at byte `start` of the file.
+    Stream { at: u32, len: u32, start: u64, num: u32 }
+}
+
+@derive(Copy)
+priv struct Pair { key: u64, name_at: u32, name_len: u32, val: Obj }
+
+@derive(Copy)
+priv struct Frame { dict: bool, base: u32 }
+
+priv struct Arena {
+    items: Vec<Obj> = []
+    pairs: Vec<Pair> = []
+    /// The bytes of names and strings, end to end.
+    pool: std.bytes.Bytes
+    tmp: Vec<Obj> = []
+    frames: Vec<Frame> = []
+}
+
+@derive(Copy)
+priv struct Mark { items: u64, pairs: u64, pool: u64 }
+
+priv fn new_arena() -> Arena { Arena { pool: std.bytes.Bytes.new() } }
+
+priv fn arena_mark(a: Arena) -> Mark { Mark { items: a.items.len(), pairs: a.pairs.len(), pool: a.pool.len() } }
+
+priv fn arena_release(mut a: Arena, m: Mark) {
+    a.items.truncate(m.items)
+    a.pairs.truncate(m.pairs)
+    a.pool.truncate(m.pool)
+}
+
+@inline
+priv fn is_full(a: Arena) -> bool {
+    a.items.len() + a.pairs.len() + a.tmp.len() >= MAX_VALUES || a.pool.len() >= MAX_POOL
+}
+
+/// The bytes of a name or a string; empty for anything else.
+priv fn text_of(a: Arena, o: Obj) -> [u8] {
+    if o is .Str { at, len } { return cut(a.pool.view_of(), at.to_u64(), at.to_u64() + len.to_u64()) }
+    if o is .Name { at, len, .. } { return cut(a.pool.view_of(), at.to_u64(), at.to_u64() + len.to_u64()) }
+    a.pool.view_of()[0..0]
+}
+
+/// How many elements an array has; 0 for anything else.
+@inline
+priv fn count(o: Obj) -> u64 { if o is .Array { len, .. } { len.to_u64() } else { 0 } }
+
+/// Element `i` of an array, not followed if it is a reference.
+@inline
+priv fn item(a: Arena, o: Obj, i: u64) -> Obj {
+    if o is .Array { at, len } {
+        let j = at.to_u64() + i
+        if i < len.to_u64() && j < a.items.len() { return a.items[j] }
+    }
+    .Null
+}
+
+/// Where the entries of a dictionary or a stream's dictionary lie in `pairs`.
+@inline
+priv fn entries(o: Obj) -> (u64, u64) {
+    if o is .Dict { at, len } { return (at.to_u64(), at.to_u64() + len.to_u64()) }
+    if o is .Stream { at, len, .. } { return (at.to_u64(), at.to_u64() + len.to_u64()) }
+    (0, 0)
+}
+
+/// The value of a key, not followed if it is a reference. When a key is there twice, the last one counts.
+priv fn raw(a: Arena, o: Obj, key: u64) -> Obj {
+    let (from, to) = entries(o)
+    let i = lesser(to, a.pairs.len())
+    while i > from {
+        i -= 1
+        if a.pairs[i].key == key { return a.pairs[i].val }
+    }
+    .Null
+}
+
+@inline
+priv fn number_of(o: Obj) -> Option<f64> {
+    if o is .Int(n) { return .Some(n.to_f64()) }
+    if o is .Real(x) { return .Some(x) }
+    .None
+}
+
+@inline priv fn num(o: Obj, or: f64) -> f64 { if number_of(o) is .Some(x) { x } else { or } }
+
+@inline
+priv fn int(o: Obj, or: i64) -> i64 {
+    if o is .Int(n) { return n }
+    if o is .Real(x) { return x.to_i64() }
+    or
+}
+
+/// An integer that is not negative, or `or`.
+@inline
+priv fn natural(o: Obj, or: u64) -> u64 {
+    let n = int(o, -1)
+    if n < 0 { or } else { n.to_u64() }
+}
+
+@inline priv fn name_key(o: Obj) -> u64 { if o is .Name { key, .. } { key } else { 0 } }
+@inline priv fn is_null(o: Obj) -> bool { o is .Null }
+@inline priv fn is_dict(o: Obj) -> bool { o is .Dict { .. } || o is .Stream { .. } }
+@inline priv fn is_stream(o: Obj) -> bool { o is .Stream { .. } }
+@inline priv fn is_array(o: Obj) -> bool { o is .Array { .. } }

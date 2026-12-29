@@ -1,0 +1,157 @@
+/// Reads one page at a time.
+namespace fcb.pdf
+
+priv fn new_reader(move f: File) -> Reader {
+    let r = Reader { f: move f, scratch: new_arena() }
+    r.hidden = switched_off(mut r.f)
+    r
+}
+
+/// The optional-content groups that are off when the file is opened.
+priv fn switched_off(mut f: File) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let root = root_of(mut f)
+    let all = get(mut f, root, k("OCProperties"))
+    let plan = get(mut f, all, k("D"))
+    let off = get(mut f, plan, k("OFF"))
+    for i in 0..lesser(count(off), 10_000) { if item(f.arena, off, i) is .Ref(n) { out.push(n) } }
+    if name_key(get(mut f, plan, k("BaseState"))) == k("OFF") {
+        let on = get(mut f, plan, k("ON"))
+        let groups = get(mut f, all, k("OCGs"))
+        for i in 0..lesser(count(groups), 10_000) {
+            if item(f.arena, groups, i) is .Ref(n) {
+                let shown = false
+                for j in 0..lesser(count(on), 1000) { if item(f.arena, on, j) is .Ref(m) { if m == n { shown = true } } }
+                if !shown { out.push(n) }
+            }
+        }
+    }
+    out
+}
+
+/// The matrix from a page's own space to a frame whose origin is the top left corner as shown.
+priv fn page_matrix(b: Box, turned: u64) -> Matrix {
+    match turned {
+        1 => Matrix { a: 0.0, b: 1.0, c: 1.0, d: 0.0, e: 0.0 - b.y0, f: 0.0 - b.x0 },
+        2 => Matrix { a: -1.0, b: 0.0, c: 0.0, d: 1.0, e: b.x1, f: 0.0 - b.y0 },
+        3 => Matrix { a: 0.0, b: -1.0, c: -1.0, d: 0.0, e: b.y1, f: b.x1 },
+        _ => Matrix { a: 1.0, b: 0.0, c: 0.0, d: -1.0, e: 0.0 - b.x0, f: b.y1 },
+    }
+}
+
+/// Reads a page. With a direction of slanted text, the page is turned until that text is level.
+@overflow(wrap)
+priv fn read_page(mut r: Reader, t: Tree, index: u64, lean_x: f64, lean_y: f64) -> Page {
+    let place = t.pages[index].to_u64()
+    let o = load(mut r.f, t.nodes[place].num.to_u64())
+    let area = visible_box(mut r.f, t, place)
+    let turned = (int(inherited(mut r.f, t, place, k("Rotate")), 0) / 90 % 4 + 4) % 4
+    let page = Page { width: wide_of(area), height: high_of(area) }
+    if turned % 2 == 1 { page.width = high_of(area); page.height = wide_of(area) }
+    let resources = inherited(mut r.f, t, place, k("Resources"))
+    let state = State { ctm: page_matrix(area, turned.to_u64()) }
+    if lean_x != 0.0 || lean_y != 0.0 {
+        let m = Matrix { a: lean_x, b: 0.0 - lean_y, c: lean_y, d: lean_x }
+        let w = page.width
+        let h = page.height
+        m.e = 0.0 - fmin(fmin(0.0, w * m.a), fmin(h * m.c, w * m.a + h * m.c))
+        m.f = 0.0 - fmin(fmin(0.0, w * m.b), fmin(h * m.d, w * m.b + h * m.d))
+        page.width = m.e + fmax(fmax(0.0, w * m.a), fmax(h * m.c, w * m.a + h * m.c))
+        page.height = m.f + fmax(fmax(0.0, w * m.b), fmax(h * m.d, w * m.b + h * m.d))
+        state.ctm = then(state.ctm, m)
+    }
+    r.f.budget.ops_left = MAX_OPS
+    let contents = get(mut r.f, o, k("Contents"))
+    let bytes: Vec<u8> = []
+    if is_stream(contents) { bytes = stream_bytes(mut r.f, contents) }
+    else {
+        for i in 0..lesser(count(contents), 100_000) {
+            let part = elem(mut r.f, contents, i)
+            let more = stream_bytes(mut r.f, part)
+            bytes.push_bytes(more)
+            bytes.push('\n')
+            if bytes.len() > MAX_STREAM { break }
+        }
+    }
+    let u = Runner { resources }
+    run_content(mut r, mut page, bytes, mut u, state)
+    draw_notes(mut r, mut page, o, state)
+    if page.chars.len() >= MAX_GLYPHS { r.f.budget.full = true }
+    page
+}
+
+priv const K_LINK: u64 = k("Link")
+priv const MAX_LINKS: u64 = 200_000
+
+/// Notes a link that leads to an address on the web or of a person.
+@overflow(wrap)
+priv fn note_link(mut r: Reader, mut page: Page, a: Obj, m: Matrix) {
+    let deed = get(mut r.f, a, k("A"))
+    let target = get(mut r.f, deed, k("URI"))
+    if !(target is .Str { .. }) || page.links.len() >= 5_000 || !spend(mut r.f.budget, 64 + r.urls.len()) { return }
+    let url = clean_url(text_of(r.f.arena, target))
+    if url.len() == 0 { return }
+    let area = read_box(mut r.f, get(mut r.f, a, k("Rect"))) ?? Box { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    let b = box_of(px(m, area.x0, area.y0), py(m, area.x0, area.y0), px(m, area.x1, area.y1), py(m, area.x1, area.y1))
+    if wide_of(b) <= 0.0 || high_of(b) <= 0.0 { return }
+    let at = r.urls.len()
+    for i in 0..r.urls.len() { let j = r.urls.len() - 1 - i; if i >= 64 { break }; if r.urls[j] == url { at = j; break } }
+    if at == r.urls.len() { if at >= MAX_LINKS { return }; r.urls.push(url) }
+    page.links.push(Area { x0: b.x0.to_f32(), y0: b.y0.to_f32(), x1: b.x1.to_f32(), y1: b.y1.to_f32(), link: at.to_u32() + 1 })
+}
+
+/// An address fit for a Markdown link, or nothing when it leads elsewhere than the web or a mailbox.
+@overflow(wrap)
+priv fn clean_url(d: [u8]) -> str {
+    let s = d
+    while s.len() > 0 && s[0] <= 32 { s = s[1..] }
+    while s.len() > 0 && s[s.len() - 1] <= 32 { s = s[0..s.len() - 1] }
+    if s.len() < 5 || s.len() > 4_000 { return "" }
+    let known = false
+    for scheme in ["http://", "https://", "mailto:", "ftp://"] {
+        if s.len() <= scheme.len() { continue }
+        let same = for i in 0..scheme.len() { let c = s[i]; if c >= 'A' && c <= 'Z' { c += 32 }; if c != scheme.byte(i) { break false } } else { true }
+        if same { known = true }
+    }
+    let out: Vec<u8> = []
+    if !known { if s.starts_with(b"www.") { out.push_bytes(b"http://") } else { return "" } }
+    for c in s {
+        if c <= 32 || c >= 127 || c == '(' || c == ')' || c == '<' || c == '>' || c == '|' || c == '"' || c == '\\' {
+            out.push('%')
+            for h in [c >> 4, c & 15] { out.push(if h < 10 { '0' + h } else { 'A' + h - 10 }) }
+        } else { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Draws what form fields, stamps and typed notes look like.
+@overflow(wrap)
+priv fn draw_notes(mut r: Reader, mut page: Page, o: Obj, s: State) {
+    let notes = get(mut r.f, o, k("Annots"))
+    for i in 0..lesser(count(notes), 20_000) {
+        if !spend(mut r.f.budget, 4) { break }
+        let a = elem(mut r.f, notes, i)
+        let kind = name_key(get(mut r.f, a, K_SUBTYPE))
+        if kind == K_LINK { note_link(mut r, mut page, a, s.ctm); continue }
+        if kind != k("Widget") && kind != k("FreeText") && kind != k("Stamp") { continue }
+        let flags = natural(get(mut r.f, a, k("F")), 0)
+        if flags & 0x22 != 0 || !spend(mut r.f.budget, 64) { continue }
+        let look = get(mut r.f, get(mut r.f, a, k("AP")), k("N"))
+        if is_dict(look) && !is_stream(look) {
+            let state = name_key(get(mut r.f, a, k("AS")))
+            look = get(mut r.f, look, state)
+        }
+        if !is_stream(look) { continue }
+        let area = read_box(mut r.f, get(mut r.f, a, k("Rect"))) ?? Box { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+        let own = read_box(mut r.f, get(mut r.f, look, k("BBox"))) ?? Box { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+        if wide_of(area) <= 0.0 || wide_of(own) <= 0.0 { continue }
+        let m = read_matrix(mut r.f, get(mut r.f, look, k("Matrix")))
+        let p = box_of(px(m, own.x0, own.y0), py(m, own.x0, own.y0), px(m, own.x1, own.y1), py(m, own.x1, own.y1))
+        if wide_of(p) <= 0.0 || high_of(p) <= 0.0 { continue }
+        let sx = wide_of(area) / wide_of(p)
+        let sy = high_of(area) / high_of(p)
+        let fit = Matrix { a: sx, b: 0.0, c: 0.0, d: sy, e: area.x0 - p.x0 * sx, f: area.y0 - p.y0 * sy }
+        let u = Runner { resources: Obj.Null }
+        run_form(mut r, mut page, mut u, State { ctm: then(fit, s.ctm), whole: true }, look)
+    }
+}
