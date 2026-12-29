@@ -582,7 +582,8 @@ priv fn relation(st: Story, start: u64, i: u64) -> u8 {
     if n_bold && p.bold * 10 < p.chars * 3 && (short || done) { return NEW_BLOCK }
     if p_bold && n_bold && p.italic * 10 >= p.chars * 9 != n.italic * 10 >= n.chars * 9 && short { return NEW_BLOCK }
     if st.lines[start].mark != 0 && n.x0 < st.lines[start].x0 - 0.8 * size {
-        // Only the first line of a numbered paragraph may be indented.
+        // Only the first line of a numbered paragraph may be indented. The lines after it stand in one place.
+        if i - 1 > start && !short && st.lines[start].mark == NUMBER && off(n.x0, p.x0) < 0.4 * size { return GOES_ON }
         return if i - 1 == start && !short && !done && st.lines[start].mark == NUMBER && is_small(n.lead) && n.x0 > st.lines[start].x0 - 5.0 * size { GOES_ON } else { NEW_BLOCK }
     }
     // Centred lines are short on both sides.

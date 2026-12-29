@@ -325,3 +325,14 @@ test "titles at the top of pages stay though they look alike, and headers whose 
     let rest = doc.markdown.replace("GAZETTE OF THE HARBOUR\n\n# Article 1.", "")
     assert !doc.markdown.contains("Page ") && !rest.contains("GAZETTE")
 }
+
+test "a numbered paragraph with an indented first line stays whole" {
+    let text = ""
+    text.push(put("F", 10, 90, 700, "1. Every vessel that enters the harbour shall give its name, its port and the"))
+    text.push(put("F", 10, 72, 688, "weight of its cargo to the harbour master, who enters them into the ledger on the"))
+    text.push(put("F", 10, 72, 676, "day of arrival, as long as the ledger remains open to the public."))
+    text.push(put("F", 10, 90, 660, "2. The master of the vessel pays the fee within a week."))
+    let out = text_from(text)
+    assert out.contains("its port and the weight of its cargo") && out.contains("into the ledger on the day of arrival")
+    assert out.contains("public.\n") && out.contains("2. The master of the vessel")
+}
