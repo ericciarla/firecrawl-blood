@@ -28,7 +28,7 @@ This is a personal experiment, not an official release. **For the supported Rust
 
 The bars replay [request timestamps](bench/results/0.3.0/macos-m5max/crawl_c8.json) from the local server. The clocks stop when each process exits. Local also writes the site's 404 pages. At 32 workers the gap narrows to 1.53 s vs 0.25 s.
 
-The video, the chart and the speeds here are from 0.3.0. On the same saved pages, 0.4.0 answers 11,946 pages/s, 2% fewer than 0.3.3 next to it: [later versions](BENCHMARKS.md#040-next-to-033).
+The video, the chart and the speeds here are from 0.3.0. On the same saved pages, 0.4.0 answers 11,998 pages/s, as many as 0.3.3 next to it: [later versions](BENCHMARKS.md#040-next-to-033).
 
 ## What about the live web?
 

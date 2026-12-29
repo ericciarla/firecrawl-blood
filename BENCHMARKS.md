@@ -82,28 +82,28 @@ The API row is the median of ten rounds of 1,478 requests, and the saved-page cr
 
 ## 0.4.0 next to 0.3.3
 
-December 28, 2026. Same M5 Max and same saved pages, with nothing else busy. 0.3.3 and 0.4.0, both built with Blood 0.0.25, took turns.
+December 29, 2026. Same M5 Max and same saved pages, with nothing else busy. 0.3.3 and 0.4.0, both built with Blood 0.0.25, took turns.
 
 | M5 Max | fcb 0.3.3 | fcb 0.4.0 |
 |---|---:|---:|
-| Scrape API, 64 in flight | 12,198 pages/s | 11,946 pages/s |
-| CPU per page | 569 µs | 595 µs |
-| Server RSS, after load | 36.5 MiB | 41.2 MiB |
+| Scrape API, 64 in flight | 11,999 pages/s | 11,998 pages/s |
+| CPU per page | 574 µs | 598 µs |
+| Server RSS, after load | 35.1 MiB | 47.5 MiB |
 | Binary | 3.4 MB | 8.7 MB |
 
-Medians of six rounds of 4,434 requests; RSS is the last round's. [All results](bench/results/0.4.0/macos-m5max/serve.txt). 0.4.0 builds a tree of each page and collects much more metadata, for about 5% more CPU. The machine was busy for the tables of 0.3.1, so don't compare across them.
+Medians of six rounds of 4,434 requests; RSS is the last round's. [All results](bench/results/0.4.0/macos-m5max/serve.txt). 0.4.0 builds a tree of each page and collects much more metadata, for about 4% more CPU. In a run a few hours earlier, a build with the same HTML code was 2% slower than 0.3.3. The machine was busy for the tables of 0.3.1, so don't compare across them.
 
 **PDFs.** 95 public PDFs through the Scrape API on a 4-core Linux VM, four at a time:
 
 | | fcb 0.4.0 | Local 0.1.1 |
 |---|---:|---:|
-| All 95 | 0.9 s | 7.4 s |
-| Slowest file | 0.2 s | 6.5 s |
-| Peak RSS | 139 MiB | 583 MiB |
+| All 95 | 1.2 s | 9.7 s |
+| Slowest file | 0.3 s | 8.6 s |
+| Peak RSS | 141 MiB | 599 MiB |
 
-One file takes up most of Local's time. One at a time, it was 3.6 s against 20.0 s. [All results](bench/results/0.4.0/linux-vm/pdf.txt). This is about speed only: the two don't find the same tables and headings.
+One file takes up most of Local's time. One at a time, it was 4.2 s against 23.5 s. [All results](bench/results/0.4.0/linux-vm/pdf.txt). This is about speed only: the two don't find the same tables and headings.
 
-**Homepages.** Of the 300, counted without error pages, fcb 0.4.0 read 124 and 123 in two runs and Local 151 and 150. With `--tls12` it was 145 and 146 against 149 and 151. Most of the gap is sites without TLS 1.3, which fcb reads only when you [turn that on](GUIDE.md#limits).
+**Homepages.** Of the 300, counted without error pages, fcb 0.4.0 read 128 and 127 in two runs and Local 153 both times. With `--tls12` it was 148 and 149 against 153 and 152. Most of the gap is sites without TLS 1.3, which fcb reads only when you [turn that on](GUIDE.md#limits).
 
 ## Run it yourself
 

@@ -1,10 +1,16 @@
 0.4.0 and Firecrawl Local 0.1.1 on a 4-core Linux VM, December 29, 2026. Cloud off.
 95 public PDFs (72 MB: forms, laws, papers, manuals, slides, invoices) served from memory over loopback, through POST /v2/scrape.
+Every line is a new server. fcb and Local took turns. "Later" is 2.5 s after the last answer.
 
-4 at a time, twice
-fcb    0.9 s, 0.9 s   slowest file 0.2 s   peak 139 MiB, 57 MiB 2.5 s later
-Local  7.4 s, 7.5 s   slowest file 6.5 s   peak 583 MiB, 242 MiB 2.5 s later
+4 at a time; fcb reads all files twice
+fcb    1.1 s, 1.2 s   slowest file 0.3 s   peak 135 MiB, later 59 MiB
+Local  9.6 s          slowest file 8.2 s   peak 599 MiB, later 222 MiB
+fcb    1.2 s, 1.1 s   slowest file 0.2 s   peak 141 MiB, later 54 MiB
+Local  10.8 s         slowest file 9.5 s   peak 608 MiB, later 238 MiB
+fcb    1.2 s, 1.2 s   slowest file 0.3 s   peak 142 MiB, later 53 MiB
+Local  9.7 s          slowest file 8.6 s   peak 575 MiB, later 227 MiB
 
 One at a time
-fcb    3.6 s, 3.4 s   slowest file 0.2 s   peak 102 MiB, 60 MiB 2.5 s later
-Local  20.0 s         slowest file 6.1 s   peak 374 MiB, 135 MiB 2.5 s later
+fcb    4.3 s          slowest file 0.3 s   peak 73 MiB, later 45 MiB
+fcb    4.0 s          slowest file 0.2 s   peak 82 MiB, later 46 MiB
+Local  23.5 s         slowest file 6.5 s   peak 355 MiB, later 145 MiB

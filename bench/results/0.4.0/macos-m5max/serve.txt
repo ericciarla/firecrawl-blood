@@ -1,18 +1,18 @@
-0.3.3 (port 3911) and 0.4.0 (port 3912), Blood 0.0.25, macOS 27.2.1, December 28, 2026, 23:59 ET.
+0.3.3 (port 3911) and 0.4.0 (port 3912), Blood 0.0.25, macOS 27.2.1, December 29, 2026, 02:33 ET.
 Nothing else busy at the start and the end. Each line: three rounds of the 1,478 saved pages, 64 in flight.
 rps is the middle one of the three, cpu_us the server's CPU time per page, rss its memory afterwards.
 
-3911 pages=4434 cpu_us=568 rps=12172 rss= 30816K
-3912 pages=4434 cpu_us=599 rps=11899 rss= 38992K
-3911 pages=4434 cpu_us=579 rps=11882 rss= 34384K
-3912 pages=4434 cpu_us=590 rps=12148 rss= 40416K
-3911 pages=4434 cpu_us=563 rps=11994 rss= 36592K
-3912 pages=4434 cpu_us=595 rps=11978 rss= 40960K
-3911 pages=4434 cpu_us=568 rps=12226 rss= 36832K
-3912 pages=4434 cpu_us=595 rps=11791 rss= 41552K
-3911 pages=4434 cpu_us=572 rps=12223 rss= 37376K
-3912 pages=4434 cpu_us=593 rps=12040 rss= 41728K
-3911 pages=4434 cpu_us=570 rps=12241 rss= 37408K
-3912 pages=4434 cpu_us=599 rps=11913 rss= 42144K
+3911 pages=4434 cpu_us=570 rps=12246 rss= 31728K
+3912 pages=4434 cpu_us=599 rps=12016 rss= 42128K
+3911 pages=4434 cpu_us=572 rps=12287 rss= 33392K
+3912 pages=4434 cpu_us=590 rps=12173 rss= 45856K
+3911 pages=4434 cpu_us=604 rps=11011 rss= 34752K
+3912 pages=4434 cpu_us=622 rps=11324 rss= 47376K
+3911 pages=4434 cpu_us=599 rps=11345 rss= 34960K
+3912 pages=4434 cpu_us=599 rps=11064 rss= 48192K
+3911 pages=4434 cpu_us=575 rps=11752 rss= 35872K
+3912 pages=4434 cpu_us=597 rps=11979 rss= 48464K
+3911 pages=4434 cpu_us=568 rps=12358 rss= 35936K
+3912 pages=4434 cpu_us=590 rps=12096 rss= 48640K
 
-bytes: 0.3.3 3420611, 0.4.0 8722723
+bytes: 0.3.3 3420611, 0.4.0 8739251
