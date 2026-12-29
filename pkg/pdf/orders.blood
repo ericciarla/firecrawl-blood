@@ -1,6 +1,6 @@
 /// The numbers that Office's fonts give their glyphs. Many files keep these numbers and say nothing
 /// about the letters, so that only who knows the fonts can tell what such text says. Read from the
-/// fonts and character maps in some two thousand public PDFs.
+/// fonts and character maps in 1,372 public PDFs.
 namespace fcb.pdf
 
 @derive(Copy, Eq)
