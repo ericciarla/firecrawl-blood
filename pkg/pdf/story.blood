@@ -348,7 +348,7 @@ priv fn write_words(mut out: Vec<u8>, l: Layout, from: u64, to: u64, spaced: boo
         }
         for j in i..e {
             let w = l.words[j]
-            let digits_only = w.raised != 0 && all_digits(l.letters, w)
+            let digits_only = w.raised != 0 && all_digits(l.letters, w) && !is_cents(l, j)
             for x in w.first.to_u64()..w.end.to_u64() {
                 let c = l.letters[x]
                 // A soft hyphen shows only where it ends a line.
@@ -376,6 +376,28 @@ priv fn all_digits(letters: Vec<u32>, w: Word) -> bool {
         if is_number(c) { any = true } else if c != ',' && c != '-' && c != 0x2013 && c != '+' && c != 0x2212 { return false }
     }
     any
+}
+
+/// Whether the word at `i` is the cents of a price: two raised digits after a point that is smaller than the
+/// number before it, or whose currency sign is raised as well. Elsewhere, as in `$24,000.⁴⁶`, they are a note.
+@overflow(wrap)
+priv fn is_cents(l: Layout, i: u64) -> bool {
+    let w = l.words[i]
+    if w.raised != 1 || !w.glued || i == 0 || w.end != w.first + 2 || !is_number(l.letters[w.first.to_u64()]) || !is_number(l.letters[w.end.to_u64() - 1]) { return false }
+    let at = i - 1
+    let point = l.words[at]
+    if point.end == point.first || point.raised != 0 { return false }
+    let c = l.letters[point.end.to_u64() - 1]
+    if c != '.' && c != ',' { return false }
+    if point.end == point.first + 1 {
+        if !point.glued || at == 0 { return false }
+        at -= 1
+        let q = l.words[at]
+        if q.end == q.first || q.raised != 0 || !is_number(l.letters[q.end.to_u64() - 1]) { return false }
+        if point.size < 0.95 * q.size { return true }
+    } else if !is_number(l.letters[point.end.to_u64() - 2]) { return false }
+    if at == 0 || !l.words[at].glued { return false }
+    l.words[at - 1].raised == 1 && is_currency(l, l.words[at - 1])
 }
 
 /// A digit or sign as a superscript or a subscript.

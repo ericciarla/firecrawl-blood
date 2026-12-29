@@ -336,3 +336,18 @@ test "a numbered paragraph with an indented first line stays whole" {
     assert out.contains("its port and the weight of its cargo") && out.contains("into the ledger on the day of arrival")
     assert out.contains("public.\n") && out.contains("2. The master of the vessel")
 }
+
+test "small raised figures belong to the line they rise from" {
+    let menu = ""
+    for (name, whole, cents, y) in [("Herring", "3", "29", 700u64), ("Smoked eel", "7", "85", 688), ("Rye bread", "2", "49", 676), ("Apple cake", "4", "69", 664)] {
+        menu.push(put("F", 9, 72, y, "$name ........................................"))
+        menu.push("BT /F 7.6 Tf 330 ${y + 2}.5 Td ($) Tj ET BT /F 12.8 Tf 334.5 $y Td ($whole) Tj ET BT /F 8.8 Tf 341.6 $y Td (.) Tj ET BT /F 7.6 Tf 343.5 ${y + 3}.2 Td ($cents) Tj ET\n")
+    }
+    let out = text_from(menu)
+    for price in ["$3.29", "$7.85", "$2.49", "$4.69"] { assert out.contains(price) }
+    // After a sum in running text such figures are the number of a note.
+    let note = put("F", 10, 72, 700, "The median wealth was about $24,000.")
+    note.push("BT /F 6.5 Tf 246.6 704 Td (46) Tj ET\n")
+    note.push(put("F", 10, 72, 688, "For other families it was much less than that."))
+    assert text_from(note).contains("$24,000.\u{2074}\u{2076}")
+}

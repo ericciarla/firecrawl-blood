@@ -934,7 +934,7 @@ priv fn write_cell(mut out: Vec<u8>, l: Layout, words: Vec<(u32, u32)>, from: u6
         }
         last = p
         if x.link != link { link = x.link; if link != 0 { put_link(mut out, link) } }
-        let digits_only = x.raised != 0 && all_digits(l.letters, x)
+        let digits_only = x.raised != 0 && all_digits(l.letters, x) && !is_cents(l, w.to_u64())
         for j in x.first.to_u64()..(x.end - trailing_dots(l, x)).to_u64() {
             let g = l.letters[j]
             if g == '|' { out.push('\\') }

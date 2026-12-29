@@ -974,7 +974,7 @@ priv fn join_small(mut out: Layout, over_raised: bool, mut b: Budget) -> bool {
         let i = order_by[a].to_u64()
         let p = ps[i]
         let best = n
-        let best_gap: f32 = 1.0e9
+        let best_far: f32 = 1.0e9
         if !spend(mut b, 16) { return false }
         for side in 0..2 {
             for step in 1..64 {
@@ -996,10 +996,14 @@ priv fn join_small(mut out: Layout, over_raised: bool, mut b: Budget) -> bool {
                 if smaller && (p.chars > 40 || q.chars == 1 && p.chars > 3 && q.size > 1.7 * p.size) { continue }
                 let gap = if p.x0 >= q.x1 { p.x0 - q.x1 } else if q.x0 >= p.x1 { q.x0 - p.x1 } else { 0.0 }
                 let near = if smaller { 0.35 } else { 0.7 } * q.size
-                if gap > near || gap >= best_gap { continue }
+                // Between two lines, small letters are far more often raised from the lower one than sunk from the upper
+                // one. Parts of one line are only told apart by how near they stand.
+                let same = !smaller && (p.size > 0.95 * q.size || off(p.base, q.base) < 0.25 * q.size)
+                let far = if same { gap } else if p.base > q.base { gap + 2.0 * (p.base - q.base) } else { gap + q.base - p.base }
+                if gap > near || far >= best_far { continue }
                 if gap == 0.0 && !fits_between(out.words, q, p) { continue }
                 best = j
-                best_gap = gap
+                best_far = far
             }
         }
         if best < n { into[i] = best.to_u32(); any = true }
