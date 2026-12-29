@@ -37,3 +37,12 @@ test "--include and --exclude filter a map as they do a crawl" {
     }
     assert parse_args(["map", "https://e.com/", "--out", "x"]).idle_flags() == ["--out"]
 }
+
+test "--no-sitemap is for crawl and map" {
+    for cmd in ["crawl", "map"] {
+        let a = parse_args([cmd.clone(), "https://e.com/", "--no-sitemap"])
+        assert a.bad == "" && a.idle_flags() == []
+        assert a.site_options().object() == "{\"sitemap\":\"skip\"}"
+    }
+    assert parse_args(["scrape", "https://e.com/", "--no-sitemap"]).idle_flags() == ["--no-sitemap"]
+}
