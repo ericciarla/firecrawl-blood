@@ -300,3 +300,28 @@ test "rows of a tiny table stay apart" {
     for i in 0u64..12 { for j in 0u64..3 { c.push(put("F", 2, 74 + 40 * j, 698 - 3 * i, "${100 + 17 * i + 301 * j}")) } }
     assert text_from(c).contains("|117|418|719|\n|134|435|736|\n|151|452|753|\n")
 }
+
+test "titles at the top of pages stay though they look alike, and headers whose number is the page's go" {
+    let pages: Vec<str> = []
+    let titles: Vec<str> = []
+    let n: u64 = 1
+    for p in 0..12 {
+        let c = put("F", 9, 230, 760, "GAZETTE OF THE HARBOUR")
+        c.push(put("F", 8, 280, 30, "Page ${p + 1}"))
+        let y: u64 = 720
+        for i in 0..2 + p % 3 {
+            c.push(put("B", 10, 72, y, "Article $n."))
+            c.push(put("F", 10, 72, y - 18, "The harbour master keeps ledger $n in the tower for as many as ${n * 7} years, and"))
+            c.push(put("F", 10, 72, y - 30, "whoever asks for page ${n * 3} of it may read it there on the first day of the week."))
+            titles.push("Article $n.")
+            y -= 90
+            n += 1
+        }
+        pages.push(c)
+    }
+    let doc = read_whole(pages_with(pages, [], "", ""))
+    for t in titles { assert doc.markdown.contains(t) }
+    // The first page may keep its header.
+    let rest = doc.markdown.replace("GAZETTE OF THE HARBOUR\n\n# Article 1.", "")
+    assert !doc.markdown.contains("Page ") && !rest.contains("GAZETTE")
+}

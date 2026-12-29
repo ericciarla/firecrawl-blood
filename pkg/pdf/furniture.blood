@@ -3,19 +3,25 @@ namespace fcb.pdf
 
 /// A line near the edge of its page that may come back on other pages.
 @derive(Copy)
-priv struct Edge { key: u64, line: u32, page: u32, y: f32, value: u32, only_number: bool, deep: bool }
+priv struct Edge { key: u64, line: u32, page: u32, y: f32, numbers: Numbers, only_number: bool, deep: bool }
+
+/// The first numbers of a line and its last one, and whether the line ends with a number and a stop.
+/// Two lines with the same key have as many numbers.
+@derive(Copy, Eq)
+priv struct Numbers { n: u8, stopped: bool, first: [u32; 5], last: u32 }
+priv const NO_NUMBERS: Numbers = Numbers { n: 0, stopped: false, first: [0; 5], last: 0 }
 
 /// How many lines from each edge of a page are looked at.
 priv const EDGE_LINES: u64 = 4
 /// How many when they come back on every page, as the address block of a letter does.
 priv const DEEP_LINES: u64 = 12
 
-/// A line without its styles and with every number as `#`, as one integer; its last number; and
-/// whether it has nothing but numbers. `before` is the integer of what stands left of it.
+/// A line without its styles and with every number as `#`, as one integer; its numbers after those of
+/// what stands left of it; and whether it has nothing but numbers. `before` is the integer of what stands left.
 @overflow(wrap)
-priv fn edge_key(st: Story, l: Line, before: u64) -> (u64, u32, bool) {
+priv fn edge_key(st: Story, l: Line, before: u64, left: Numbers) -> (u64, Numbers, bool) {
     let h = before
-    let value: u32 = 0
+    let all = left
     let j = l.text.to_u64()
     let e = lesser(l.end.to_u64(), j + 400)
     let words = false
@@ -24,8 +30,11 @@ priv fn edge_key(st: Story, l: Line, before: u64) -> (u64, u32, bool) {
         let skip = mark_length(c)
         if skip > 0 { j += skip; continue }
         if is_digit(c) {
-            value = 0
+            let value: u32 = 0
             while j < e && is_digit(st.text[j]) { value = value * 10 + (st.text[j] - '0').to_u32(); j += 1 }
+            if all.n < 5 { all.first[all.n.to_u64()] = value; all.n += 1 }
+            all.last = value
+            all.stopped = j + 1 == l.end.to_u64() && (st.text[j] == '.' || st.text[j] == ':')
             h = (h ^ 35) * 0x100000001b3
             continue
         }
@@ -35,7 +44,7 @@ priv fn edge_key(st: Story, l: Line, before: u64) -> (u64, u32, bool) {
         if is_letter(c) { words = true }
         h = (h ^ c.to_u64()) * 0x100000001b3
     }
-    (h, value, !words)
+    (h, all, !words)
 }
 
 /// Takes out the lines that come back at the top or the bottom of page after page. On the first
@@ -43,8 +52,10 @@ priv fn edge_key(st: Story, l: Line, before: u64) -> (u64, u32, bool) {
 @overflow(wrap)
 priv fn drop_furniture(mut st: Story, mut b: Budget) {
     if !spend(mut b, st.lines.len() * 4) { return }
-    let marked: Vec<bool> = Vec.filled(st.lines.len(), false)
+    let marked: Vec<u8> = Vec.filled(st.lines.len(), STAYS)
     let edges: [Vec<Edge>; 2] = [[], []]
+    // The keys of the lines with numbers that stand in the middle of a page.
+    let inner: Vec<u64> = []
     let from: u64 = 0
     let n = st.lines.len()
     while from < n {
@@ -73,15 +84,15 @@ priv fn drop_furniture(mut st: Story, mut b: Budget) {
                 let l = st.lines[near[0].1.to_u64()]
                 let wide = if l.turn % 2 == 0 { f.width } else { f.height }
                 let placed = off((l.x0 + l.x1) / 2.0, wide / 2.0) < 0.06 * wide || l.x0 < 0.2 * wide || l.x1 > 0.8 * wide
-                if near[0].0 < 0.13 * high && placed && f.letters > 200 && l.size < 1.3 * st.body && says_page(st, l) { marked[near[0].1.to_u64()] = true }
+                if near[0].0 < 0.13 * high && placed && f.letters > 200 && l.size < 1.3 * st.body && says_page(st, l) { marked[near[0].1.to_u64()] = GOES }
             }
             let rows: u64 = 0
             let last: f32 = -1.0e9
             for (y, i) in near {
                 if y - last > 3.0 { rows += 1; last = y }
                 if rows > DEEP_LINES { break }
-                let (key, value, only_number) = edge_key(st, st.lines[i.to_u64()], HASH_START)
-                edges[side].push(Edge { key: key ^ st.lines[i.to_u64()].turn.to_u64(), line: i, page, y, value, only_number, deep: rows > EDGE_LINES })
+                let (key, numbers, only_number) = edge_key(st, st.lines[i.to_u64()], HASH_START, NO_NUMBERS)
+                edges[side].push(Edge { key: key ^ st.lines[i.to_u64()].turn.to_u64(), line: i, page, y, numbers, only_number, deep: rows > EDGE_LINES })
             }
             // What is one line on some pages may be two that stand level on others.
             let a: u64 = 0
@@ -93,16 +104,21 @@ priv fn drop_furniture(mut st: Story, mut b: Budget) {
                     for (_, i) in near[a..z] { level.push((st.lines[i.to_u64()].x0, i)) }
                     level.sort_by { x, y => order(x.0, y.0) }
                     let whole = HASH_START
-                    let number: u32 = 0
+                    let numbers = NO_NUMBERS
                     let bare = true
-                    for (_, i) in level { let (key, value, only_number) = edge_key(st, st.lines[i.to_u64()], whole); whole = key; if value != 0 { number = value }; bare = bare && only_number }
-                    if !bare { for (y, i) in near[a..z] { edges[side].push(Edge { key: whole ^ st.lines[i.to_u64()].turn.to_u64(), line: i, page, y, value: number, only_number: false, deep: false }) } }
+                    for (_, i) in level { let (key, all, only_number) = edge_key(st, st.lines[i.to_u64()], whole, numbers); whole = key; numbers = all; bare = bare && only_number }
+                    if !bare { for (y, i) in near[a..z] { edges[side].push(Edge { key: whole ^ st.lines[i.to_u64()].turn.to_u64(), line: i, page, y, numbers, only_number: false, deep: false }) } }
                 }
                 a = z
             }
         }
+        for i in from..to {
+            let l = st.lines[i]
+            if l.table == 0 && l.base > 0.2 * high && l.base < 0.8 * high { let (key, numbers, _) = edge_key(st, l, HASH_START, NO_NUMBERS); if numbers.n > 0 { inner.push(key ^ l.turn.to_u64()) } }
+        }
         from = to
     }
+    inner.sort_by { x, y => x.cmp(y) }
     for v in mut edges {
         if !spend(mut b, v.len() * 24) { return }
         v.sort_by { x, y => if x.key != y.key { x.key.cmp(y.key) } else if x.page != y.page { x.page.cmp(y.page) } else { x.line.cmp(y.line) } }
@@ -110,23 +126,27 @@ priv fn drop_furniture(mut st: Story, mut b: Budget) {
         while a < v.len() {
             let z = a
             while z < v.len() && v[z].key == v[a].key { z += 1 }
-            mark_repeats(st, v[a..z], mut marked, mut b)
+            mark_repeats(st, v[a..z], has_key(inner, v[a].key), mut marked, mut b)
             a = z
         }
-        // A line only goes when everything between it and the edge goes as well.
+        // A line only goes when everything between it and the edge goes as well. One that stands on nearly
+        // every page also goes from behind a title whose number is another one each time.
         v.sort_by { x, y => if x.page != y.page { x.page.cmp(y.page) } else { order(x.y, y.y) } }
         let i: u64 = 0
         while i < v.len() {
             let page = v[i].page
             let blocked: f32 = 1.0e9
+            let titled: f32 = 1.0e9
             while i < v.len() && v[i].page == page {
-                if v[i].y > blocked + 3.0 { marked[v[i].line.to_u64()] = false }
-                else if !marked[v[i].line.to_u64()] && blocked > 1.0e8 { blocked = v[i].y }
+                let x = v[i].line.to_u64()
+                if marked[x] == TITLE { titled = f32_min(titled, v[i].y) }
+                else if v[i].y > blocked + 3.0 || v[i].y > titled + 3.0 && marked[x] != GOES_EVERYWHERE { marked[x] = STAYS }
+                if marked[x] == STAYS { blocked = f32_min(blocked, v[i].y) }
                 i += 1
             }
         }
     }
-    for i in 0..n { if marked[i] { st.lines[i].gone = true } }
+    for i in 0..n { if marked[i] == GOES || marked[i] == GOES_EVERYWHERE { st.lines[i].gone = true } }
     drop_stamps(mut st, mut b)
 }
 
@@ -206,42 +226,92 @@ priv fn says_page(st: Story, l: Line) -> bool {
     numbers == 1 || numbers == 2 && parted
 }
 
-/// Marks those of the lines `v`, all with the same words, that stand in one place on pages close together.
+/// Whether a sorted list has a key at least twice.
 @overflow(wrap)
-priv fn mark_repeats(st: Story, v: [Edge], mut marked: Vec<bool>, mut b: Budget) {
+priv fn has_key(list: Vec<u64>, key: u64) -> bool {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi { let m = (lo + hi) / 2; if list[m] < key { lo = m + 1 } else { hi = m } }
+    lo + 1 < list.len() && list[lo] == key && list[lo + 1] == key
+}
+
+/// What becomes of a line near an edge. A title has the words of other lines there, but its own number.
+priv const STAYS: u8 = 0
+priv const GOES: u8 = 1
+priv const GOES_EVERYWHERE: u8 = 2
+priv const TITLE: u8 = 3
+
+/// How a line can come back: with the same numbers, with one that grows by 1 or by 2 a page, as page
+/// numbers do, or with any numbers.
+priv const SAME: u32 = 0
+priv const ANY: u32 = 13
+
+/// Whether line `o` is line `e` once more. `way` is `SAME`, or two for each number: `1 + 2 * which + (step - 1)`.
+@inline @overflow(wrap)
+priv fn comes_back(e: Edge, o: Edge, way: u32) -> bool {
+    if way == SAME { return o.numbers == e.numbers }
+    if way == ANY { return true }
+    let at = ((way - 1) / 2).to_u64()
+    let step = (way - 1) % 2 + 1
+    let from = if at < 5 { e.numbers.first[at] } else { e.numbers.last }
+    let to = if at < 5 { o.numbers.first[at] } else { o.numbers.last }
+    to - from == step * (o.page - e.page)
+}
+
+/// Marks those of the lines `v`, all with the same words, that stand in one place on pages close together.
+/// `titles` says that such lines also stand in the middle of pages, as the titles of articles do.
+/// A title at the top of a page has another number each time, but not one that goes with the pages; nor
+/// does the number of a page end with a stop, as in `Table 3.`.
+@overflow(wrap)
+priv fn mark_repeats(st: Story, v: [Edge], titles: bool, mut marked: Vec<u8>, mut b: Budget) {
     if v.len() < 2 { return }
     let pages = st.pages.len()
     let often = v.len() * 5 >= pages * 2
+    let least: u64 = if pages == 2 { 2 } else { 3 }
     for i in 0..v.len() {
         let e = v[i]
         if !spend(mut b, 32) { return }
         let l = st.lines[e.line.to_u64()]
         let count: u64 = 1
         let steady: u64 = 1
-        for dir in 0..2 {
-            let last = e
-            let j = i
-            while count < 4 {
-                if dir == 0 { if j == 0 { break }; j -= 1 } else { j += 1; if j >= v.len() { break } }
-                let o = v[j]
-                let apart = if o.page > last.page { o.page - last.page } else { last.page - o.page }
-                if apart > 4 { break }
-                if apart == 0 || off(o.y, e.y) > 6.0 { continue }
-                count += 1
-                // Page numbers go up by one from page to page.
-                if o.value.wrapping_sub(e.value) == o.page.wrapping_sub(e.page) { steady += 1 }
-                last = o
+        let title = false
+        for way in SAME..ANY + 1 {
+            // A line of nothing but numbers is judged by its last one, below.
+            if e.only_number && way != ANY || way > SAME && e.numbers.n == 0 { continue }
+            if way > SAME && way < ANY && (titles || way < 11 && (way - 1) / 2 >= e.numbers.n.to_u32()) { continue }
+            if e.numbers.stopped && way < ANY && (way + 1) / 2 >= e.numbers.n.to_u32() { continue }
+            if way == ANY && !e.only_number { if count >= least { break }; title = true }
+            if !spend(mut b, 16) { return }
+            let found: u64 = 1
+            let paged: u64 = 1
+            for dir in 0..2 {
+                let last = e
+                let j = i
+                while found < 4 {
+                    if dir == 0 { if j == 0 { break }; j -= 1 } else { j += 1; if j >= v.len() { break } }
+                    let o = v[j]
+                    if !spend(mut b, 1) { return }
+                    let apart = if o.page > last.page { o.page - last.page } else { last.page - o.page }
+                    if apart > 4 { break }
+                    if apart == 0 || off(o.y, e.y) > 6.0 || !comes_back(e, o, way) { continue }
+                    found += 1
+                    // Page numbers go up by one from page to page.
+                    if o.numbers.last.wrapping_sub(e.numbers.last) == o.page.wrapping_sub(e.page) { paged += 1 }
+                    last = o
+                }
             }
+            if found > count || found == count && paged > steady { count = found; steady = paged }
+            if count >= 4 && steady >= 2 { break }
         }
         if e.deep && v.len() < pages { continue }
-        let enough = count >= 3 || pages == 2 && count == 2
-        if !enough { continue }
-        if e.only_number { if steady >= 2 && (steady == count || steady >= 3) { marked[e.line.to_u64()] = true }; continue }
+        if count < least { continue }
+        if e.only_number { if steady >= 2 && (steady == count || steady >= 3) { marked[e.line.to_u64()] = GOES }; continue }
         // The titles of slides and chapters come back too, but not all the time.
         let f = st.pages[e.page.to_u64()]
         if !often && (l.size > 1.25 * st.body || f.width > f.height && l.size > 0.95 * st.body) { continue }
+        if title { if marked[e.line.to_u64()] == STAYS { marked[e.line.to_u64()] = TITLE }; continue }
         if e.page == 0 && steady < 2 { continue }
-        marked[e.line.to_u64()] = true
+        marked[e.line.to_u64()] = if v.len() * 10 >= pages * 9 { GOES_EVERYWHERE } else { GOES }
     }
 }
 
