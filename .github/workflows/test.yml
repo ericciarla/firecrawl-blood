@@ -10,6 +10,8 @@ permissions:
 
 env:
   BLOOD_VERSION: 0.0.25
+  # Without this the Linux files only start on glibc 2.36 and newer.
+  BLOOD_NO_RELR: 1
   FIRECRAWL_CLOUD: "off"
 
 jobs:
@@ -71,6 +73,14 @@ jobs:
       - run: blood test
       - run: blood lint
       - run: blood build -o "$FCB" ${{ matrix.build }}
+
+      - name: The Linux file needs no more than glibc 2.34
+        if: runner.os == 'Linux'
+        run: |
+          # GLIBC_ABI_DT_RELR, which only glibc 2.36 and newer have, sorts last.
+          needs=$(readelf -W --version-info "$FCB" | grep -o 'GLIBC_[A-Za-z0-9_.]*' | sort -Vu)
+          echo "$needs"
+          [[ $(printf '%s\n' "$needs" GLIBC_2.34 | sort -V | tail -1) == GLIBC_2.34 ]]
 
       - name: Fetch a page over HTTPS
         run: |
