@@ -94,6 +94,7 @@ jobs:
           python3 --version || python=python
           $python tests/crawl_hostile.py "$FCB"
           $python tests/serve_hostile.py "$FCB"
+          $python tests/ca_file.py "$FCB"
           # Not tried on Windows yet.
           if [[ $RUNNER_OS != Windows ]]; then
             $python tests/tls12_hostile.py "$FCB"
