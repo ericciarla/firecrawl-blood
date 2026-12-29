@@ -69,7 +69,7 @@ priv struct Printed {
     error: str = ""
 }
 
-priv fn scrape_one(url: str, a: Args, c: api.Config, cloud: CloudCfg) -> Printed needs { Web, Uplink, http.HostLookup } {
+priv fn scrape_one(url: str, a: Args, c: api.Config, cloud: CloudCfg) -> Printed needs { Converter, Web, Uplink, http.HostLookup } {
     let o = a.page_options()
     o.text("url", url)
     match call_of(c, "/v2/scrape", o) {
@@ -91,7 +91,7 @@ priv fn error_in(body: str) -> str {
     text_at(v, "error")
 }
 
-priv fn cmd_scrape(a: Args) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+priv fn cmd_scrape(a: Args) -> u8 needs { Converter, Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     let cloud = cloud_cfg()
     let c = api_config()
     let done = std.tasks.for_n_bounded(a.targets.len(), std.num.min(std.num.max(a.concurrency ?? 16, 1), 64)) { i => scrape_one(a.targets[i], a, c, cloud) }
@@ -117,7 +117,7 @@ priv fn cmd_scrape(a: Args) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.
     if failed { 1 } else { 0 }
 }
 
-priv fn cmd_map(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Random } {
+priv fn cmd_map(a: Args) -> u8 needs { Converter, Web, http.HostLookup, std.sys.Stdio, std.sys.Random } {
     let o = a.site_options()
     o.text("url", a.targets[0])
     match move call_of(api_config(), "/v2/map", o) {
@@ -135,7 +135,7 @@ priv fn cmd_map(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.
     }
 }
 
-priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn cmd_crawl(a: Args) -> u8 needs { Converter, Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let o = a.site_options()
     o.text("url", a.targets[0])
     o.raw("scrapeOptions", a.page_options().object())
@@ -256,7 +256,7 @@ priv fn with_environment(mut a: Args) needs { std.sys.Env } {
     if !a.allow_private { a.allow_private = !one_of(["", "0", "f", "false", "n", "no", "off"][..], std.text.lower(env_or("FIRECRAWL_LOCAL_ALLOW_PRIVATE", ""))) }
 }
 
-priv fn run(a: Args) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn run(a: Args) -> u8 needs { Converter, Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return 0 }
     if a.help || a.cmd == "help" { say(HELP); return 0 }
     if a.bad.len() > 0 { std.sys.Stdio.eprintln(a.bad); say(HELP); return 2 }
@@ -279,7 +279,7 @@ priv fn run(a: Args) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, 
 }
 
 /// `run`, with the caller's User-Agent in place of this program's own when there is one.
-priv fn run_as(a: Args) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn run_as(a: Args) -> u8 needs { Converter, Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     if a.user_agent.len() == 0 { return run(a) }
     provide { CalledBy(a.user_agent.clone()) } { run(a) }
 }
@@ -300,10 +300,13 @@ pub fn main() -> u8 {
         let own_roots = env_or("SSL_CERT_FILE", "")
         let built_in = std.os.target() is .MacOs && own_roots.len() == 0 && env_or("FCB_KEYCHAIN", "") != "1"
         let login = login_path()
+        provide { GlibcHeap } { let _ = keep_less() }
         try {
-            provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, RootsIn(own_roots), http.Client.Reactor(cfg), Direct, Tls12Sites(open), OrOlder(a.tls12), Patient } {
-                if !built_in { return provide { ToCloud(login, !open) } { run_as(a) } }
-                provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter, OlderOrOuter(open), OrOlder(a.tls12), Patient, ToCloud(login, !open) } { run_as(a) }
+            provide { std.tasks.PoolTasks } {
+                provide { GlibcHeap, InTurn(std.tasks.Tasks.width()), http.DnsLookup, Guarded, RootsIn(own_roots), http.Client.Reactor(cfg), Direct, Tls12Sites(open), OrOlder(a.tls12), Patient } {
+                    if !built_in { return provide { ToCloud(login, !open) } { run_as(a) } }
+                    provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter, OlderOrOuter(open), OrOlder(a.tls12), Patient, ToCloud(login, !open) } { run_as(a) }
+                }
             }
         } catch {
             e => { std.sys.Stdio.eprintln("cannot set up host lookups: ${std.text.show(e)}"); 1 }

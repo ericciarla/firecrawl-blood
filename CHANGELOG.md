@@ -11,6 +11,7 @@ fcb now does most of what Firecrawl Local does: the whole local part of the Fire
 - `fcb mcp` gives Firecrawl's tools to AI agents, and `fcb init` adds them to Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex.
 - `fcb search`, `fcb find-tools`, `fcb data` and `fcb login` for what only Firecrawl Cloud can do. `serve` passes on the parts of the API that run there.
 - Scrapes return HTML, the page's own HTML and its links besides Markdown (`--format`), take the elements you name (`--include-tags`, `--exclude-tags`), send your headers (`--header`), and read several URLs side by side.
+- Word, PowerPoint, Excel, OpenDocument, RTF and EPUB files are read as Markdown, on this machine.
 - Much more metadata: every meta tag, the language, icon, author and canonical address, headings and JSON-LD.
 - `crawl --include` and `--exclude` filter addresses with regular expressions, and `--delay` sets the seconds between pages.
 - A TLS 1.2 client for sites that can't do TLS 1.3, which `--tls12` and `--no-tls12` turn on and off. It is hand-written and has not been audited.

@@ -18,7 +18,7 @@ priv fn cloud_for_tools(cfg: CloudCfg) -> (fcb.mcp.Cloud, str) needs { Uplink } 
     (if who.key.len() > 0 { fcb.mcp.Cloud.Account } else { fcb.mcp.Cloud.Open }, "")
 }
 
-priv layer ForTools(d: Desk, cloud: fcb.mcp.Cloud): fcb.mcp.Host needs { Web, Uplink, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv layer ForTools(d: Desk, cloud: fcb.mcp.Cloud): fcb.mcp.Host needs { Converter, Web, Uplink, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     fn call(r: api.Request) -> api.Reply { d.answer(r) }
     fn cloud() -> fcb.mcp.Cloud { cloud }
     fn cloud_tool(message: str) -> api.Reply { hosted(message, d.cloud) }
@@ -60,7 +60,7 @@ priv fn text_page(move text: str, at: str, ctype: str, spec: api.ScrapeSpec) -> 
 }
 
 /// Reads a document on this machine, as a scrape reads one from the web.
-priv fn parse_file(d: Desk, path: str, content_type: str, options: str) -> api.Reply needs { std.sys.Fs } {
+priv fn parse_file(d: Desk, path: str, content_type: str, options: str) -> api.Reply needs { Converter, std.sys.Fs } {
     let v = std.json.Value.parse(options) catch { std.json.Bad { .. } => return failed_reply("BAD_REQUEST", "The options must be JSON.") }
     let std.json.Value.Object { keys, values } = v else { return failed_reply("BAD_REQUEST", "The options must be a JSON object.") }
     // The options are a scrape's, so they are read as one's, for an address that stands for the file.
@@ -92,7 +92,7 @@ priv fn parse_file(d: Desk, path: str, content_type: str, options: str) -> api.R
 }
 
 /// `fcb mcp`. `max_bytes` 0 means answers of any size.
-priv fn cmd_mcp(max_bytes: u64) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+priv fn cmd_mcp(max_bytes: u64) -> u8 needs { Converter, Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
     let cfg = cloud_cfg()
     let (cloud, no_cloud) = cloud_for_tools(cfg)
     if no_cloud == ELSEWHERE { std.sys.Stdio.eprintln("fcb mcp: FIRECRAWL_API_URL is not Firecrawl Cloud, so only the tools that run on this machine are listed") }
@@ -102,14 +102,17 @@ priv fn cmd_mcp(max_bytes: u64) -> u8 needs { Web, Uplink, http.HostLookup, std.
     code
 }
 
-priv fn serve_tools(d: Desk, cloud: fcb.mcp.Cloud, options: fcb.mcp.ServeOptions) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+priv fn serve_tools(d: Desk, cloud: fcb.mcp.Cloud, options: fcb.mcp.ServeOptions) -> u8 needs { Converter, Web, Uplink, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
     scope {
         let clock = fork { d.keep_time() }
+        let tidy = fork { Converter.tidy() }
         let code = provide { ForTools(d, cloud) } { fcb.mcp.serve(options) }
         // Nobody is left to ask for a crawl that still runs.
         std.sys.Process.exit(code)
         d.later.close()
+        Converter.close()
         clock.join_ok()
+        tidy.join_ok()
         code
     }
 }

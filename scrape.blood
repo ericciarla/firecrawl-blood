@@ -161,7 +161,7 @@ priv fn failed(code: str, error: str) -> Landing { Landing { got: .Failed(api.Fa
 
 /// Scrapes `url` on this machine. `follow` goes where redirects lead; without it the first one ends
 /// the scrape, as `Landing.moved`. `want_links` is for a crawl, whatever the formats.
-pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bool) -> Landing needs { Web } {
+pub fn scrape_local(url: str, spec: api.ScrapeSpec, follow: bool, want_links: bool) -> Landing needs { Converter, Web } {
     let how = conversion_of(spec, want_links) catch { b => return Landing { got: .Failed(selector_fault(b)) } }
     let deadline = deadline_in(spec.timeout_ms)
     let at = url.clone()
@@ -291,7 +291,7 @@ priv fn document_json(url: str, spec: api.ScrapeSpec, got: api.Scraped) -> str {
 priv fn worth_another_try(code: str) -> bool { code != "BLOCKED_TARGET" && code != "BAD_REQUEST" }
 
 /// Scrapes `url` here, and through Firecrawl cloud when this machine was refused and `cloud` is on.
-pub fn scrape_page(url: str, spec: api.ScrapeSpec, cloud: CloudCfg) -> api.Scraped needs { Web, Uplink, http.HostLookup } {
+pub fn scrape_page(url: str, spec: api.ScrapeSpec, cloud: CloudCfg) -> api.Scraped needs { Converter, Web, Uplink, http.HostLookup } {
     let l = scrape_local(url, spec, true, false)
     let blocked = match l.got {
         .Page(p) => p.blocked,

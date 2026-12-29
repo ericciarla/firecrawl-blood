@@ -2,6 +2,7 @@ Package {
     name: "fcb"
     version: "0.4.0"
     entry: "fcb.main"
+    ffi: Ffi { symbols: ["mallopt", "malloc_trim"] }
     deps: [
         Dep { name: "fcb.api", source: .Path { path: "pkg/api" }, caps: [] }
         Dep { name: "fcb.charset", source: .Path { path: "pkg/charset" }, caps: [] }

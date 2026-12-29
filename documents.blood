@@ -31,8 +31,8 @@ priv fn code_of(r: doc.Reason) -> str {
     }
 }
 
-priv fn scrape_document(kind: doc.Kind, move body: Vec<u8>, at: str, status: u16, ctype: str, spec: api.ScrapeSpec, deadline_ns: u64) -> api.Scraped {
-    let .Some(got) = convert_document(kind, body, mime_of(ctype), url_extension(at), doc.Limits { deadline_ns }) else {
+priv fn scrape_document(kind: doc.Kind, move body: Vec<u8>, at: str, status: u16, ctype: str, spec: api.ScrapeSpec, deadline_ns: u64) -> api.Scraped needs { Converter } {
+    let .Some(got) = Converter.convert(kind, body, mime_of(ctype), url_extension(at), doc.Limits { deadline_ns }) else {
         return .Failed(api.Fault { code: "UNSUPPORTED_CONTENT_TYPE", error: "fcb does not parse '${mime_of(ctype)}' on this machine." })
     }
     match move got {

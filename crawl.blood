@@ -31,7 +31,7 @@ priv fn sitemap_text(mut r: http.ClientResponse) -> str {
 
 /// Scrapes a page. When the site has none at an address that ends in a slash, the same without it
 /// may be one.
-priv fn scrape_stop(t: api.Task, spec: api.ScrapeSpec) -> Landing needs { Web } {
+priv fn scrape_stop(t: api.Task, spec: api.ScrapeSpec) -> Landing needs { Converter, Web } {
     let l = scrape_local(t.url, spec, t.follow, t.want_links)
     let status = match l.got { .Page(p) => p.status, _ => 0u16 }
     let bare = api.canonical(t.url)
@@ -43,7 +43,7 @@ priv fn scrape_stop(t: api.Task, spec: api.ScrapeSpec) -> Landing needs { Web } 
 
 /// Fetches what one task of a crawl, a batch or a map asks for. With `strict`, a page that is not
 /// there is an error; otherwise it is what the site answered.
-pub fn run_task(t: api.Task, spec: api.ScrapeSpec, strict: bool) -> (api.Landed, Option<Landing>) needs { Web, http.HostLookup } {
+pub fn run_task(t: api.Task, spec: api.ScrapeSpec, strict: bool) -> (api.Landed, Option<Landing>) needs { Converter, Web, http.HostLookup } {
     match t.purpose {
         .Robots => {
             let r = fetch(t.url, t.timeout_ms) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return (.Robots(api.Robots {}), .None) }
@@ -116,7 +116,7 @@ priv fn page_made(t: api.Task, spec: api.ScrapeSpec, move l: Landing, as_json: b
     out
 }
 
-priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spec: api.ScrapeSpec, strict: bool, as_json: bool) needs { Web, http.HostLookup, std.sys.Clock, std.sys.Stdio } {
+priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spec: api.ScrapeSpec, strict: bool, as_json: bool) needs { Converter, Web, http.HostLookup, std.sys.Clock, std.sys.Stdio } {
     loop {
         let t = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
         let (landed, page) = run_task(t, spec, strict)
@@ -129,7 +129,7 @@ priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spe
 
 /// Runs a crawl or a batch to its end, each page fetched and converted by a thread of its own. Pages
 /// come back in the order they were queued.
-pub fn run_crawl(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOutcome needs { Web, http.HostLookup, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_crawl(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOutcome needs { Converter, Web, http.HostLookup, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let width = crawl.width()
     let spec = crawl.page_spec()
     let ch: std.sync.Channel<api.Task> = std.sync.Channel.unbounded()
@@ -147,7 +147,7 @@ pub fn run_crawl(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOut
 }
 
 /// Runs a map: its steps come one after another. Adds to `warnings` why its page could not be read.
-pub fn run_map(move crawl: api.Crawl, search: str, mut warnings: Vec<str>) -> Vec<str> needs { Web, http.HostLookup } {
+pub fn run_map(move crawl: api.Crawl, search: str, mut warnings: Vec<str>) -> Vec<str> needs { Converter, Web, http.HostLookup } {
     let spec = api.ScrapeSpec {}
     while crawl.next(now_ms()) is .Fetch(t) {
         let (landed, _) = run_task(t, spec, true)

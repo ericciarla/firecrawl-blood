@@ -19,6 +19,13 @@ priv fn scope_prefix(path: str) -> str { api.scope_prefix(path) }
 priv fn test_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]) }
 
 /// Goes to the cloud the way it goes to sites, without a login.
+/// Converts whatever comes, at once.
+priv layer AtOnce: Converter {
+    fn convert(kind: doc.Kind, body: [u8], mime: str, ext: str, limits: doc.Limits) -> Option<doc.Converted> { convert_document(kind, body, mime, ext, limits) }
+    fn tidy() {}
+    fn close() {}
+}
+
 priv layer Beside: Uplink needs { Web } {
     fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } { Web.send(req, false)? }
     fn saved() -> Saved { Saved {} }
@@ -26,7 +33,7 @@ priv layer Beside: Uplink needs { Web } {
 
 priv fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -> ScrapedPage needs { Web, http.HostLookup } {
     let spec = api.ScrapeSpec { only_main_content: main_only, timeout_ms }
-    let r = api.scrape_reply(url, spec, provide { Beside } { scrape_page(url, spec, cloud) })
+    let r = api.scrape_reply(url, spec, provide { Beside, AtOnce } { scrape_page(url, spec, cloud) })
     let v = std.json.Value.parse(r.body) catch { std.json.Bad { .. } => return ScrapedPage {} }
     let .Some(d) = v.get_view("data") else { return ScrapedPage { error: text_at(v, "error") } }
     ScrapedPage { markdown: text_at(d, "markdown"), data_json: d.encode(), warning: text_at(d, "warning") }
@@ -43,18 +50,18 @@ priv layer Still: std.sys.Clock {
 priv fn crawl_site(url: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.HostLookup, std.tasks.Tasks } {
     let spec = api.CrawlSpec { url: url.clone(), limit: o.limit, max_depth: o.max_depth, concurrency: o.concurrency }
     let c = api.Crawl.new(move spec, test_key()) catch { api.Fault { .. } => return CrawlOutcome {} }
-    provide { Still, std.sys.Stdio.Null } { run_crawl(move c, true, false) }
+    provide { Still, AtOnce, std.sys.Stdio.Null } { run_crawl(move c, true, false) }
 }
 
 priv fn map_site(url: str, limit: u64, search: str) -> Vec<str> needs { Web, http.HostLookup } {
     let c = api.Crawl.map(api.MapSpec { url: url.clone(), limit }, test_key()) catch { api.Fault { .. } => return [] }
-    run_map(move c, search, mut [])
+    provide { AtOnce } { run_map(move c, search, mut []) }
 }
 
 /// What the API answers to a scrape, as a caller sees it.
 priv fn ask_scrape(body: str) -> api.Reply needs { Web, http.HostLookup } {
     match read_call(api.Config { seed: [1u8; 32] }, api.Request { method: "POST", path: "/v2/scrape", body: body.clone() }) {
-        .Scrape { url, spec } => api.scrape_reply(url, spec, provide { Beside } { scrape_page(url, spec, CloudCfg { on: false }) }),
+        .Scrape { url, spec } => api.scrape_reply(url, spec, provide { Beside, AtOnce } { scrape_page(url, spec, CloudCfg { on: false }) }),
         .Reply(r) => r,
         _ => api.Reply { status: 0 },
     }

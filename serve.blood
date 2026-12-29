@@ -66,7 +66,7 @@ priv fn Desk.pump(d: Desk, id: str) needs { std.sys.Clock } {
 }
 
 /// Runs the tasks of every crawl and batch.
-priv fn Desk.errands(d: Desk) needs { Web, http.HostLookup, std.sys.Clock } {
+priv fn Desk.errands(d: Desk) needs { Converter, Web, http.HostLookup, std.sys.Clock } {
     loop {
         let e = d.work.recv() catch { std.sync.ChannelClosed { .. } => break }
         let found = d.jobs.with { mut j => j.page_spec(e.job) }
@@ -83,7 +83,7 @@ priv fn Desk.errands(d: Desk) needs { Web, http.HostLookup, std.sys.Clock } {
 }
 
 /// Wakes jobs when their crawl delay is over. The threads for errands start with the first job.
-pub fn Desk.keep_time(d: Desk) needs { Web, http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
+pub fn Desk.keep_time(d: Desk) needs { Converter, Web, http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
     let first = d.later.recv() catch { std.sync.ChannelClosed { .. } => return }
     let due: Vec<Later> = [first]
     scope {
@@ -133,9 +133,9 @@ priv fn request_of(req: http.Request, body: str) -> api.Request {
 }
 
 /// Answers one API call, running what it asks for.
-pub fn Desk.answer(d: Desk, r: api.Request) -> api.Reply needs { Web, Uplink, http.HostLookup, std.sys.Clock } { d.run(read_call(d.config, r), r.path) }
+pub fn Desk.answer(d: Desk, r: api.Request) -> api.Reply needs { Converter, Web, Uplink, http.HostLookup, std.sys.Clock } { d.run(read_call(d.config, r), r.path) }
 
-priv fn Desk.run(d: Desk, move call: api.Call, path: str) -> api.Reply needs { Web, Uplink, http.HostLookup, std.sys.Clock } {
+priv fn Desk.run(d: Desk, move call: api.Call, path: str) -> api.Reply needs { Converter, Web, Uplink, http.HostLookup, std.sys.Clock } {
     match move call {
         .Reply(reply) => reply,
         .Scrape { url, spec } => api.scrape_reply(url, spec, scrape_page(url, spec, d.cloud)),
@@ -227,7 +227,7 @@ priv layer ApiRoutes(d: Desk): http.Exchange needs { std.sys.Clock } {
 }
 
 /// Runs each call on a worker thread, so a slow site holds up nobody else.
-priv layer ApiWork(d: Desk): http.WorkerHandler needs { Web, Uplink, http.HostLookup, std.sys.Clock } {
+priv layer ApiWork(d: Desk): http.WorkerHandler needs { Converter, Web, Uplink, http.HostLookup, std.sys.Clock } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if d.refusal(req) is .Some(no) { return http.Outcome.Reply(no) }
         let r = request_of(req, std.text.from_utf8_lossy(req.body_bytes()))
@@ -247,7 +247,7 @@ pub struct ServeCfg {
 }
 
 /// Serves until killed.
-pub fn cmd_serve(o: ServeCfg) -> u8 needs { Web, Uplink, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+pub fn cmd_serve(o: ServeCfg) -> u8 needs { Converter, Web, Uplink, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     serve_api(o) catch { ServeError { message } => { std.sys.Stdio.eprintln("serve: $message"); return 1 } }
     0
 }
@@ -299,7 +299,7 @@ priv fn api_config() -> api.Config needs { std.sys.Random } {
     api.Config { version: VERSION, seed, support: api.Support { formats: ["markdown", "html", "rawHtml", "links", "rawBase64"] } }
 }
 
-priv fn serve_api(o: ServeCfg) needs { Web, Uplink, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
+priv fn serve_api(o: ServeCfg) needs { Converter, Web, Uplink, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
     let (ip, here) = bind_address(o.host)?
     if !here && o.gate.token.len() == 0 {
         fail ServeError { message: "other machines can reach ${ip.text()}, so callers need a token. Start it with --token TOKEN or set FIRECRAWL_LOCAL_TOKEN, or leave out --host to serve this machine alone." }
@@ -323,12 +323,13 @@ priv fn serve_api(o: ServeCfg) needs { Web, Uplink, http.HostLookup, std.sys.Env
 }
 
 /// Answers requests until the server stops, and says why it did.
-priv fn run_desk(d: Desk, move srv: http.BoundServer, pool: http.WorkerPool) -> str needs { Web, Uplink, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_desk(d: Desk, move srv: http.BoundServer, pool: http.WorkerPool) -> str needs { Converter, Web, Uplink, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     provide { http.SseHub.None, ApiWork(d) } {
         scope {
             let calls = fork { pool.run() }
             let clock = fork { d.keep_time() }
-            defer { pool.close(); d.later.close() }
+            let tidy = fork { Converter.tidy() }
+            defer { pool.close(); d.later.close(); Converter.close() }
             let ended = provide { http.WorkerLane.FromPool(pool) } {
                 provide { ApiRoutes(d), http.Ticker.None, http.PipeLane.None } {
                     try { srv.run()?; "" } catch { std.sys.IoError { kind, .. } => "$kind", http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => "two routes conflict" }
@@ -336,8 +337,10 @@ priv fn run_desk(d: Desk, move srv: http.BoundServer, pool: http.WorkerPool) -> 
             }
             pool.close()
             d.later.close()
+            Converter.close()
             calls.join_ok()
             clock.join_ok()
+            tidy.join_ok()
             ended
         }
     }

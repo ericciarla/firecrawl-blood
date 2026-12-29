@@ -6,10 +6,70 @@ test "an Office file is read whatever its type says" {
     for ctype in ["application/rtf", "text/html", "application/octet-stream", ""] {
         let kind = file_kind(file, mime_of(ctype), "")
         assert kind == doc.Kind.Office
-        match scrape_document(kind, std.bytes.of_str(file), "http://a.example/x", 200, ctype, api.ScrapeSpec {}, std.u64.MAX) {
+        match provide { AtOnce } { scrape_document(kind, std.bytes.of_str(file), "http://a.example/x", 200, ctype, api.ScrapeSpec {}, std.u64.MAX) } {
             .Page(p) => { assert p.markdown is .Some(m) && m == "One **two**.\n" },
             _ => { assert false },
         }
     }
     assert file_kind(b"PK\x03\x04 not an Office file", "", "zip") == doc.Kind.Web
+}
+
+test "documents over the limit wait their turn, until their deadline" {
+    let file: [u8] = "{\\rtf1 One}"
+    provide { std.sys.Host, GlibcHeap, std.tasks.PoolTasks, InTurn(2) } {
+        let read = std.sync.Atomic.new(0u64)
+        scope {
+            let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..40 {
+                all.push(fork { if Converter.convert(.Office, file, "", "rtf", doc.Limits { deadline_ns: deadline_in(20_000) }) is .Some(.Done(_)) { let _ = read.fetch_add(1, .Relaxed) } })
+            }
+            for t in move all { t.join_ok() }
+        }
+        assert read.load(.Acquire) == 40
+    }
+    provide { std.sys.Host, GlibcHeap, InTurn(0) } {
+        let late = Converter.convert(.Office, file, "", "rtf", doc.Limits { deadline_ns: deadline_in(50) })
+        assert late is .Some(.Refused { reason: doc.Reason.TooSlow, .. })
+        assert Converter.convert(.Web, file, "", "html", doc.Limits {}) is .None
+    }
+}
+
+test "the memory of conversions is given back, and that ends with the program" {
+    provide { std.sys.Host, GlibcHeap, std.tasks.PoolTasks, InTurn(1) } {
+        assert keep_less()
+        scope {
+            let tidy = fork { Converter.tidy() }
+            let _ = Converter.convert(.Office, "{\\rtf1 One}", "", "rtf", doc.Limits { deadline_ns: deadline_in(5000) })
+            Converter.close()
+            tidy.join_ok()
+        }
+    }
+}
+
+test "places go to whoever has waited longest, and not to those who gave up" {
+    let t = Turns.of(1)
+    let order: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let never = std.sync.Latch.new(1)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert t.take(0)
+        assert !t.take(20)
+        scope {
+            let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0..6 {
+                // Someone in the middle of the line gives up.
+                if i == 3 { assert !t.take(1) }
+                all.push(fork { if t.take(20_000) { order.with { mut o => o.push(i) }; t.leave() } })
+                loop {
+                    let waiting = t.places.with { mut w => w.line.len_linear() }
+                    if waiting == i + 1 { break }
+                    let _ = never.wait_timeout(std.time.millis(1))
+                }
+            }
+            t.leave()
+            for x in move all { x.join_ok() }
+        }
+        assert t.take(0)
+    }
+    assert std.sync.Mutex.into_inner(move order) == [0, 1, 2, 3, 4, 5]
+    t.end()
 }
