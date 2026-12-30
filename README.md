@@ -43,7 +43,7 @@ This compares two implementations, not two languages. `fcb` doesn't render JavaS
 
 ## Install
 
-Blood is pre-alpha and its TLS stack is unaudited. Use public pages only. **Firecrawl Cloud is on by default** for web search, Alexandria data providers, and retries on blocked pages or scanned PDFs (private/local addresses are never sent; set `FIRECRAWL_CLOUD=off` to keep everything on this machine). Read the [safety notes](GUIDE.md#safety) before using it.
+Blood is pre-alpha and its TLS stack is unaudited. Use public pages only. **Firecrawl Cloud is on by default** for web search, Alexandria data providers, and retries on blocked pages or scanned PDFs (private/local addresses are never sent; set `FIRECRAWL_CLOUD=off` to keep everything on this machine). `scrape` and `serve` may send the full URL to Firecrawl Cloud on retry. Read the [safety notes](GUIDE.md#safety) before using it.
 
 Download the file for your platform and `SHA256SUMS` from [the v0.5.0 release](https://github.com/kllymx/firecrawl-blood/releases/tag/v0.5.0). [What changed](CHANGELOG.md). No Blood compiler or API key is needed to start scraping or searching.
 
@@ -105,7 +105,9 @@ There is no Windows or Intel Mac download. fcb does [build and run on Windows](G
 
 ## What runs where
 
-Scraping, crawling, mapping, and PDF/Office parsing run on your machine and send nothing to Firecrawl. Three things run on [Firecrawl Cloud](GUIDE.md#firecrawl-cloud) because a laptop does not have the index, the network, or the data providers:
+Scraping, crawling, mapping, and PDF/Office parsing run on your machine. `crawl` and `map` never ask Firecrawl Cloud. When your machine can't get a page or read a file, `scrape` and `serve` send its full URL there and retry. `serve` also passes on the API routes it doesn't run itself, such as `/v2/search` and `/v2/parse`.
+
+Three things run on [Firecrawl Cloud](GUIDE.md#firecrawl-cloud) because a laptop does not have the index, the network, or the data providers:
 
 | Feature | How to use it | Account needed |
 |---|---|---|
